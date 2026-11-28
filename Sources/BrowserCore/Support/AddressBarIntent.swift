@@ -30,6 +30,17 @@ public enum AddressBarIntent {
         return url
     }
 
+    /// The native provider may add its own parameters. Accept only the profile's Google results
+    /// endpoint with exactly the submitted text, including literal plus signs and percent escapes.
+    public static func matchesGoogleSearch(_ url: URL, query: String) -> Bool {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https", parts.host == SearchEngine.google.homeURL.host, parts.percentEncodedPath == "/search",
+              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil else { return false }
+        // Form encoding uses "+" for a space, while URLComponents treats it as a literal plus.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+        return parts.queryItems?.filter { $0.name == "q" } == [URLQueryItem(name: "q", value: query)]
+    }
+
     /// The names an engine's results pages are served under (Safari's own provider list may use a
     /// regional host): "google." matches www.google.com and www.google.ru.
     static func hostWords(of engine: SearchEngine) -> [String] {

@@ -586,17 +586,42 @@ enum SafariChrome {
         return true
     }
 
-    /// Only call a no-argument, object-returning getter supplied by this version of Safari.
-    private static func providerProperty(_ object: NSObject?, _ name: String) -> NSObject? {
+    /// Read an object from this version of Safari, checking its calling convention before dispatch.
+    private static func providerProperty(_ object: NSObject?, _ name: String, with text: NSString? = nil) -> NSObject? {
         let selector = NSSelectorFromString(name)
         guard let object, let method = class_getInstanceMethod(type(of: object), selector),
-              method_getNumberOfArguments(method) == 2 else { return nil }
+              method_getNumberOfArguments(method) == (text == nil ? 2 : 3) else { return nil }
+        if text != nil {
+            guard let argument = method_copyArgumentType(method, 2) else { return nil }
+            defer { free(argument) }
+            guard String(cString: argument) == "@" else { return nil }
+        }
         let encoding = method_copyReturnType(method)
         defer { free(encoding) }
         guard String(cString: encoding).hasPrefix("@") else { return nil }
         var value: NSObject?
-        trySearchSetup(name) { value = object.perform(selector)?.takeUnretainedValue() as? NSObject }
+        trySearchSetup(name) {
+            if let text {
+                value = object.perform(selector, with: text)?.takeUnretainedValue() as? NSObject
+            } else {
+                value = object.perform(selector)?.takeUnretainedValue() as? NSObject
+            }
+        }
         return value
+    }
+
+    /// Resolve only a confirmed Google search in the address bar. The installed provider builds
+    /// its own URL; tab navigation and recovery stay under the profile's control.
+    static func addressBarSearchURL(for text: String) -> URL? {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fallback = WebAddress.searchURL(for: query, engine: profileSearchEngine) else { return nil }
+        guard profileSearchEngine == .google,
+              let provider = providerProperty(searchProviders, "defaultSearchProvider"),
+              providerProperty(provider, "searchEngineIdentifier") as? String == safariSearchProviderIdentifier(.google),
+              providerProperty(provider, "searchURLTemplate") != nil,
+              let url = providerProperty(provider, "searchURLForUserTypedString:", with: query as NSString) as? URL,
+              AddressBarIntent.matchesGoogleSearch(url, query: query) else { return fallback }
+        return url
     }
 
     /// A name alone does not supply the template Safari needs to turn text into a URL.

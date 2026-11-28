@@ -305,7 +305,7 @@ enum AddressBarTyping {
             if !popup.isVisible, let url = SafariChromeHost.frontPage(in: window)?.url,
                AddressBarIntent.isResultsHost(url.host ?? "", of: .google),
                URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "q", value: query)) == true,
-               AddressBarCommit.current?.confirmedSearch == WebAddress.searchURL(for: query, engine: .google),
+               AddressBarCommit.current?.confirmedSearch == url,
                AddressBarCommit.searchesDone == searches + 1, SafariChrome.noticesPresented == notices, faults == 0 {
                 return (true, interruptNativeClick ? "drag cancelled, chosen query opened once before the native failure" : "the chosen query opened once")
             }

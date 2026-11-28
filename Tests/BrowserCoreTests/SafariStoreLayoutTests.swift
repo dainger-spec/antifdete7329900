@@ -151,6 +151,21 @@ final class AddressBarIntentTests: XCTestCase {
         XCTAssertEqual(AddressBarIntent.destination(typed: "гугл", engine: .yandex)?.host, "yandex.ru")
     }
 
+    func testNativeGoogleResultsMustPreserveTheDestinationAndExactQuery() {
+        let endpoint = "https://www.google.com/search"
+        let query = "C++ & 100% # гугл"
+        let encoded = "C%2B%2B+%26+100%25+%23+%D0%B3%D1%83%D0%B3%D0%BB"
+        for value in [encoded, encoded.replacingOccurrences(of: "+", with: "%20")] {
+            XCTAssertTrue(AddressBarIntent.matchesGoogleSearch(URL(string: endpoint + "?lang=en&q=" + value)!, query: query))
+        }
+        for link in [endpoint + "?q=C++", endpoint + "?q=ok&%71=other", endpoint + "?q=ok#fragment",
+                     endpoint + "?other=ok", "http://www.google.com/search?q=ok",
+                     "https://www.google.com.other.test/search?q=ok", "https://www.google.com/url?q=ok"] {
+            XCTAssertFalse(AddressBarIntent.matchesGoogleSearch(URL(string: link)!, query: "ok"), link)
+        }
+        XCTAssertFalse(AddressBarIntent.matchesGoogleSearch(URL(string: endpoint + "?q=C++")!, query: "C++"))
+    }
+
     func testAnAddressIsLoadedAsItIs() {
         XCTAssertEqual(AddressBarIntent.destination(typed: "example.com", engine: .google)?.absoluteString, "https://example.com")
         XCTAssertEqual(AddressBarIntent.destination(typed: "http://example.com/a?b", engine: .google)?.absoluteString, "http://example.com/a?b")

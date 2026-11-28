@@ -224,7 +224,7 @@ enum AddressBarCommit {
 
     @discardableResult
     static func openSearch(_ text: String, in window: NSWindow, eventTimestamp: TimeInterval? = nil) -> Bool {
-        guard let url = WebAddress.searchURL(for: text, engine: SafariChrome.profileSearchEngine) else { return false }
+        guard let url = SafariChrome.addressBarSearchURL(for: text) else { return false }
         confirmSearch(url, text: text, in: window, eventTimestamp: eventTimestamp)
         let tab = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
         if let tab, SafariChrome.load(url, in: tab) {
@@ -292,6 +292,7 @@ enum AddressBarCommit {
             settleLater(intent)
         }
         intent.confirmedSearch = url
+        intent.previousNavigationURLs.remove(url)
         intent.searchEventTimestamp = eventTimestamp ?? NSApp.currentEvent?.timestamp
     }
 
@@ -310,9 +311,9 @@ enum AddressBarCommit {
         current?.observations.removeAll()
         current = intent
         if let page = intent.page {
-            let previousURLs = intent.previousNavigationURLs
-            let started: @MainActor () -> Void = { [weak intent] in
+            let started: @MainActor (URL?) -> Void = { [weak intent] url in
                 guard let intent, current === intent, !intent.navigationStarted else { return }
+                if let url, intent.previousNavigationURLs.contains(url) { return }
                 intent.navigationStarted = true
                 // The commit's own frames, by name: the path from Return to a page loading.
                 AddressBarCommit.lastNavigationFrames = Array(Thread.callStackSymbols.dropFirst(2).prefix(36).map { line in
@@ -321,17 +322,13 @@ enum AddressBarCommit {
             }
             intent.observations = [
                 page.observe(\.url, options: [.old, .new]) { _, change in
-                    guard let url = change.newValue ?? nil, url != (change.oldValue ?? nil),
-                          !previousURLs.contains(url) else { return }
-                    MainActor.assumeIsolated { started() }
+                    guard let url = change.newValue ?? nil, url != (change.oldValue ?? nil) else { return }
+                    MainActor.assumeIsolated { started(url) }
                 },
                 page.observe(\.isLoading, options: [.old, .new]) { page, change in
                     // Cancelling or finishing the previous page is not the start of this request.
                     guard change.oldValue == false, change.newValue == true else { return }
-                    MainActor.assumeIsolated {
-                        if let url = page.url, previousURLs.contains(url) { return }
-                        started()
-                    }
+                    MainActor.assumeIsolated { started(page.url) }
                 },
             ]
         }
