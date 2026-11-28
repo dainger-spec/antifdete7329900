@@ -83,7 +83,7 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
     /// More pages Safari opens at start, after `startURL` (at most `VMProfile.moreStartURLsLimit`).
     public var moreStartURLs: [String]
     /// Names the machine's network answers "no such name" for — a name itself and every name
-    /// under it — beside the app's own list (`VMRequirements.blockedHosts`).
+    /// under it.
     public var blockedHosts: [String]
     /// The machine's window opens full screen.
     public var startsFullScreen: Bool

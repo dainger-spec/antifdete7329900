@@ -52,8 +52,8 @@ it does for a browser profile. The guest's own resolver choice changes nothing: 
   both do), and the QUIC that follows goes to the same name — the same fake address, so the relay
   is asked for the name — or to a name the header gives, which the guest asks here like any other.
 - A name under one of the configuration's blocked suffixes (`blockedHostSuffixes`: the name itself
-  and every subdomain) does not exist (NXDOMAIN). This is how a guest is kept from downloading
-  gigabytes of system updates through a paid proxy.
+  and every subdomain) does not exist (NXDOMAIN). Each profile supplies its own list. macOS update
+  requests follow the same route and rules as other guest traffic.
 - `localhost`, names without a dot and names under `.local` do not exist: they are this machine's
   and the local network's, and are never handed to a proxy. Neither is a name that is not letters,
   digits, hyphens and underscores — it would go into the proxy's request as text.

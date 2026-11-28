@@ -107,8 +107,7 @@ public struct VMNetConfiguration: Sendable {
     public var guestAddress: VMNetIPv4
     public var prefixLength: Int
     public var upstream: VMNetUpstream
-    /// Host names (a name itself and every subdomain) answered NXDOMAIN — e.g. Apple's
-    /// software-update hosts, so a guest never downloads gigabytes of updates through a paid proxy.
+    /// Each profile can block a host and its subdomains. Matching queries receive NXDOMAIN.
     public var blockedHostSuffixes: [String]
     public var mtu: Int
     /// Names the guest was given fake addresses for at an earlier run of this network, with those

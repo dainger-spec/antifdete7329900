@@ -134,14 +134,4 @@ public enum VMRequirements {
 
     /// Cores a machine gets on a Mac with `hostCores`: eight, or all there are.
     public static func cores(hostCores: Int) -> Int { max(2, min(coresWanted, hostCores)) }
-
-    /// Host names the machines' network answers "no such name" for (`VMNetCore`): Apple's software
-    /// update and its downloads. A guest left to itself would fetch gigabytes of updates through a
-    /// proxy that is paid by the gigabyte; no page can tell they were not fetched. Certificate
-    /// checks (ocsp.apple.com) and everything else stay reachable.
-    public static let blockedHosts = [
-        "swscan.apple.com", "swcdn.apple.com", "swdist.apple.com", "swdownload.apple.com",
-        "updates.cdn-apple.com", "updates-http.cdn-apple.com", "gdmf.apple.com", "mesu.apple.com",
-        "appldnld.apple.com", "oscdn.apple.com", "osrecovery.apple.com", "devimages-cdn.apple.com",
-    ]
 }

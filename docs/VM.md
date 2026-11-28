@@ -300,8 +300,7 @@ proxy that does not carry UDP, or one whose UDP leaves from elsewhere, it does n
 QUIC falls back to TCP, WebRTC has no path — and the machine's row says so. Never around the
 proxy. Without a proxy a machine's UDP goes out as this Mac's own, as its TCP does — not while
 the Mac's network settings name a proxy. DNS and the time are answered by Lumen and never leave.
-Apple's software-update hosts are answered "no such name", so a machine does not fetch gigabytes of
-updates through a paid proxy. docs/VM_NETWORK.md has the details and the tests.
+Manual macOS updates use the same network route as other requests from the machine. Guest tools turn off automatic downloads during base setup. Each existing machine updates its own disk. Updating the base supplies the new system to future clones.
 
 Before each start the proxy is checked, as a profile's is: where it comes out, its time zone, and
 whether it carries UDP. A machine whose proxy does not answer is not started. With "time zone and language follow the
@@ -425,7 +424,7 @@ most, off the main thread; anything else is ignored and logged by its kind.
 |---|---|
 | Name, note, colour in the list | the app's own |
 | Proxy | every connection of the machine through it; or none: this Mac's connection |
-| Blocked sites | names the machine's network answers "no such name" for — the whole macOS, not Safari alone — beside the app's own list (Apple's update hosts) |
+| Blocked sites | names the machine's network answers "no such name" for — the whole macOS, not Safari alone |
 | Network card address | the machine's own (MAC), random when it is made; may be written or drawn anew |
 | Time zone, language | with a proxy: from where the proxy comes out, at every start, or set by hand. Without one, the person's choice of three: this Mac's time zone (the language as it is in the machine); those of the country **this Mac's own connection** comes out in — its VPN's, when one is on — found at every start by a request from this Mac to a service that says where an address is, which is why it is a choice and not the rule (no answer: the machine starts with what it had, and its row says so); or set by hand |
 | Region | with a language set by hand: the country whose formats the system uses ("en" in "DE": English as in Germany) |
@@ -782,7 +781,7 @@ said so):
   it costs to draw. The window scales the picture and never changes it
   (`automaticallyReconfiguresDisplay` off).
 - **The guest's background work.** The tools turn off the Spotlight index, sleep, the screen lock
-  and automatic updates (and Apple's update hosts are blocked by the machine's network); the base's
+  and automatic updates; the base's
   setup guide has Location, analytics, Screen Time and Siri off and no Apple ID, so iCloud, Photos'
   and Game Center's work has nothing to do. Nothing else is turned off: what remains is macOS as
   any Mac runs it, and the work in a machine is mostly its pages.
@@ -871,8 +870,8 @@ called off), a file that is not there.
   before every start); with any other proxy a site that needs WebRTC media or HTTP/3 will not have
   them in the machine. A macOS guest's own QUIC and WebRTC through a real provider's relay are
   checked on a Mac (detectme.pro, browserleaks.com/webrtc, cloudflare-quic.com), not in CI.
-- **macOS updates** are off in the machines. Safari in them is the base's until the base is set up
-  again from a newer macOS; machines made before keep theirs.
+- **Manual macOS updates** can be checked and installed in System Settings → General → Software Update
+  inside each machine. Apple determines which versions are available to that virtual Mac.
 - **Two machines at once**, and Apple silicon only. A sandboxed build has no machines.
 - **Apple's license** allows macOS in virtual machines on Apple hardware for development, testing
   and personal non-commercial use (macOS SLA, the section on virtualization). The Help topic says so.

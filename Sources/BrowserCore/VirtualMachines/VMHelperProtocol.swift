@@ -79,7 +79,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
     /// helper before this did for every datagram but DNS and the time. Not in `stamp`: the
     /// network is made anew at each start.
     public var relaysUDP: Bool?
-    /// Names the machine's network answers "no such name" for (`VMRequirements.blockedHosts`).
+    /// Host suffixes blocked by the user for this machine.
     public var blockedHosts: [String]
     /// What the guest plays is heard on this Mac. Off: the machine keeps its speakers, silent.
     public var sound: Bool
@@ -194,7 +194,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
                                       memoryBytes: Int64(profile.memoryGB) * VMRequirements.gibibyte,
                                       display: Display(profile.display), macAddress: profile.macAddress,
                                       network: profile.proxy == nil ? .direct : .proxy, proxy: profile.proxy,
-                                      blockedHosts: VMRequirements.blockedHosts + profile.blockedHosts.compactMap(VMProfile.blockedHost),
+                                      blockedHosts: profile.blockedHosts.compactMap(VMProfile.blockedHost),
                                       sound: profile.soundEnabled, fullScreen: profile.startsFullScreen ? true : nil,
                                       keepsState: profile.instantWake ? true : nil, browserMode: profile.browserMode ? true : nil,
                                       windowTitle: profile.name, texts: texts)

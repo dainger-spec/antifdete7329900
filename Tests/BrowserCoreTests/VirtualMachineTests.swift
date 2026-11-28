@@ -559,7 +559,7 @@ final class VMHelperProtocolTests: XCTestCase {
         XCTAssertEqual(request.memoryBytes, 6 << 30)
         XCTAssertEqual(request.display.pixelsWide, 3024)
         XCTAssertEqual(request.machineDirectory, "/tmp/lib/machines/\(profile.id.uuidString)")
-        XCTAssertEqual(request.blockedHosts, VMRequirements.blockedHosts)
+        XCTAssertEqual(request.blockedHosts, [])
         let line = try request.line()
         XCTAssertFalse(line.contains("\n"))
         XCTAssertEqual(try VMHelperRequest.parse(line), request)
@@ -661,18 +661,33 @@ final class VMMachineSettingsTests: XCTestCase {
         }
     }
 
-    /// The machine's own names to block go to its network after the app's, and its window's
+    /// The machine's own names to block go to its network, and its window's
     /// full screen to the helper.
     func testAMachinesOwnBlockedNamesAndFullScreenReachTheHelper() throws {
         let library = VMLibrary(root: URL(fileURLWithPath: "/tmp/lib"))
         let plain = VMHelperRequest.run(profile: VMProfile(name: "A"), library: library, hostCores: 8, texts: [:])
-        XCTAssertEqual(plain.blockedHosts, VMRequirements.blockedHosts)
+        XCTAssertEqual(plain.blockedHosts, [])
         XCTAssertNil(plain.fullScreen)
         let request = VMHelperRequest.run(profile: VMProfile(name: "A", blockedHosts: ["ads.example.com", "t.example.net"], startsFullScreen: true),
                                           library: library, hostCores: 8, texts: [:])
-        XCTAssertEqual(request.blockedHosts, VMRequirements.blockedHosts + ["ads.example.com", "t.example.net"])
+        XCTAssertEqual(request.blockedHosts, ["ads.example.com", "t.example.net"])
         XCTAssertEqual(request.fullScreen, true)
         XCTAssertEqual(try VMHelperRequest.parse(try request.line()), request)
+    }
+
+    func testSavedProfileCanReachUpdateServersThroughItsConfiguredRoute() throws {
+        let library = VMLibrary(root: URL(fileURLWithPath: "/tmp/lib"))
+        let old = Data(#"{"id":"B5A04ED2-63DA-4D4E-A35B-86AD57B5AD31","name":"Existing"}"#.utf8)
+        var profile = try JSONDecoder().decode(VMProfile.self, from: old)
+        profile.proxy = ProxySettings(kind: .socks5, host: "proxy.example", port: 1080)
+        let request = VMHelperRequest.run(profile: profile, library: library, hostCores: 8, texts: [:])
+        XCTAssertEqual(request.network, .proxy)
+        XCTAssertEqual(request.proxy, profile.proxy)
+        XCTAssertTrue(request.blockedHosts.isEmpty)
+
+        profile.blockedHosts = ["swscan.apple.com"]
+        let restricted = VMHelperRequest.run(profile: profile, library: library, hostCores: 8, texts: [:])
+        XCTAssertEqual(restricted.blockedHosts, ["swscan.apple.com"])
     }
 
     func testTheMemoryAMacIsOfferedAndAMacBooksScrollBars() {
