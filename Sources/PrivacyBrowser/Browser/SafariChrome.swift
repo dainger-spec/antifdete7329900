@@ -580,7 +580,7 @@ enum SafariChrome {
     @discardableResult
     private static func trySearchSetup(_ operation: String, _ action: () -> Void) -> Bool {
         if let error = PBCatchException(action) {
-            log.error("Safari search provider \(operation, privacy: .public): \(error.name.rawValue, privacy: .public)")
+            log.error("Safari search provider \(operation, privacy: .private): \(error.name.rawValue, privacy: .public)")
             return false
         }
         return true

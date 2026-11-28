@@ -265,7 +265,7 @@ enum AddressBarCommit {
                 }
                 guard let result = SearchResult(rawValue: answer), inputs.count == 3, inputs[0] == "@",
                       ["q", "Q", "l", "L", "i", "I"].contains(inputs[1]), inputs[2] == "@" else {
-                    log.notice("Unsupported Safari search signature for \(name, privacy: .public)")
+                    log.notice("Unsupported Safari search signature for \(name, privacy: .private)")
                     continue
                 }
                 found.append((method, result))
