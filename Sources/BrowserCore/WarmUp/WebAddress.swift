@@ -6,7 +6,10 @@ public enum SearchEngine: String, Codable, CaseIterable, Sendable {
     case duckDuckGo, google, bing, yahoo, ecosia, yandex
 
     /// The engine of a profile that names none (every profile from before there was a choice).
-    public static let standard = SearchEngine.duckDuckGo
+    public static let standard = SearchEngine.google
+
+    /// The first tab opens Google's search form for a Google profile. Other engines keep the browser's start tab.
+    public var defaultStartURL: URL? { self == .google ? homeURL : nil }
 
     /// Its own name, as it calls itself.
     public var name: String {

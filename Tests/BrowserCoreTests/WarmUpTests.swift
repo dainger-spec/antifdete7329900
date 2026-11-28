@@ -26,7 +26,7 @@ final class WarmUpPlanTests: XCTestCase {
             """, searchQuery: "  weather berlin ")
         let (pages, problems) = plan.pages()
         XCTAssertEqual(pages.map(\.url.absoluteString), [
-            "https://duckduckgo.com/?q=weather%20berlin", "https://news.example.com/today", "https://example.org",
+            "https://www.google.com/search?q=weather%20berlin", "https://news.example.com/today", "https://example.org",
             "https://example.net/path?q=1", "https://localhost:8080", "http://Example.org",
         ])
         XCTAssertEqual(pages.map(\.kind), [.search, .address, .address, .address, .address, .address])
@@ -75,12 +75,12 @@ final class WarmUpPlanTests: XCTestCase {
         XCTAssertEqual(WebAddress.url(fromAddressBarInput: "http://a.test/x")?.absoluteString, "http://a.test/x")
         XCTAssertEqual(WebAddress.url(fromAddressBarInput: "about:blank")?.absoluteString, "about:blank")
         XCTAssertEqual(WebAddress.url(fromAddressBarInput: "cats & dogs?")?.absoluteString,
-                       "https://duckduckgo.com/?q=cats%20%26%20dogs%3F")
+                       "https://www.google.com/search?q=cats%20%26%20dogs%3F")
         XCTAssertNil(WebAddress.url(fromAddressBarInput: "   "))
     }
 
     /// A profile's search engine: the address bar and the warm-up's search use its results page;
-    /// an address is opened whatever the engine; a profile that names none searches as before.
+    /// an address is opened whatever the engine.
     func testEachSearchEngineSearchesWithItsOwnResultsPage() {
         XCTAssertEqual(WebAddress.url(fromAddressBarInput: "cats & dogs?", engine: .google)?.absoluteString,
                        "https://www.google.com/search?q=cats%20%26%20dogs%3F")
@@ -97,12 +97,12 @@ final class WarmUpPlanTests: XCTestCase {
         }
         XCTAssertEqual(Set(SearchEngine.allCases.map(\.searchURLTemplate)).count, SearchEngine.allCases.count)
 
-        XCTAssertEqual(SearchEngine.standard, .duckDuckGo, "a profile from before the choice searches as it did")
-        XCTAssertEqual(WebAddress.searchURL(for: "x")?.absoluteString, "https://duckduckgo.com/?q=x")
+        XCTAssertEqual(SearchEngine.standard, .google)
+        XCTAssertEqual(WebAddress.searchURL(for: "x")?.absoluteString, "https://www.google.com/search?q=x")
         let plan = WarmUpPlan(addresses: "example.org", searchQuery: "weather berlin")
         XCTAssertEqual(plan.pages(searchEngine: .bing).pages.map(\.url.absoluteString),
                        ["https://www.bing.com/search?q=weather%20berlin", "https://example.org"])
-        XCTAssertEqual(plan.pages().pages.first?.url.absoluteString, "https://duckduckgo.com/?q=weather%20berlin")
+        XCTAssertEqual(plan.pages().pages.first?.url.absoluteString, "https://www.google.com/search?q=weather%20berlin")
     }
 }
 

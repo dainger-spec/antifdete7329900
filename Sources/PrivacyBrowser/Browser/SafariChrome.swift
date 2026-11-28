@@ -402,6 +402,7 @@ enum SafariChrome {
     /// answer with the profile's values, and the account's file is not written.
     static func configureSafarisOwnServices(for configuration: ProfileConfiguration) {
         profileSearchEngine = configuration.searchEngine ?? .standard
+        catalogSearchName = nil
         var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         for (key, value) in servicePreferenceValues(for: configuration) {
             arguments[key] = value
@@ -438,11 +439,9 @@ enum SafariChrome {
     /// Safari's home page, which History › Home opens.
     static let homePageKey = "HomePage"
 
-    /// What History › Home opens in a profile: its start page, or a blank page for a profile
-    /// without one — not Safari's own default, which took a profile's window to Apple's site
-    /// (support.apple.com: the owner's Mac, 31 October).
+    /// History › Home opens the same page as a fresh profile window.
     nonisolated static func homePage(for configuration: ProfileConfiguration) -> String {
-        configuration.startURL?.absoluteString ?? "about:blank"
+        configuration.effectiveStartURL?.absoluteString ?? "about:blank"
     }
 
     private static var servicePreferenceKeys: [String] = []
@@ -504,7 +503,8 @@ enum SafariChrome {
             log.notice("WBSSearchEnginePreferenceObserver has no setUpSharedObserverWithSearchProviderContext:")
             return
         }
-        _ = observer.perform(selector, with: searchProviderContext())
+        let context = searchProviderContext()
+        searchObserverReady = trySearchSetup(NSStringFromSelector(selector)) { _ = observer.perform(selector, with: context) }
     }
 
     /// Safari's search providers. In Safari this object comes up with the app; here it has to be
@@ -513,25 +513,47 @@ enum SafariChrome {
     /// subclass of `WBSSearchProvidersController`, and the observer above takes it as its context.
     private static func searchProviderContext() -> NSObject? {
         guard let cls = NSClassFromString("SearchProvidersController") as? NSObject.Type else {
-            log.notice("No SearchProvidersController: the address bar will not search")
+            log.notice("No native search provider controller; using the profile's search URL")
             return nil
         }
-        let controller = cls.init()
+        var instance: NSObject?
+        trySearchSetup("SearchProvidersController.init") { instance = cls.init() }
+        guard let controller = instance else { return nil }
         for selectorName in ["_loadAllProviders", "reloadProviders"] {
             let selector = NSSelectorFromString(selectorName)
-            if controller.responds(to: selector) {
-                _ = controller.perform(selector)
-                break
+            if controller.responds(to: selector),
+               trySearchSetup(selectorName, { _ = controller.perform(selector) }) { break }
+        }
+        // The setter takes the installed provider's short name. Its UI label can differ
+        // (Yahoo! is displayed as Yahoo), and the list and identifiers vary by region.
+        if let providers = providerProperty(controller, "providerList") as? [NSObject] {
+            let identifier = safariSearchProviderIdentifier(profileSearchEngine)
+            let provider = providers.first { providerProperty($0, "searchEngineIdentifier") as? String == identifier }
+                ?? providers.first {
+                    providerProperty($0, "displayName") as? String == profileSearchEngine.name
+                        || providerProperty($0, "shortName") as? String == profileSearchEngine.name
+                }
+            if let shortName = providerProperty(provider, "shortName") as? String, !shortName.isEmpty {
+                catalogSearchName = shortName
+                var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+                arguments["SearchProviderShortName"] = shortName
+                let actualID = providerProperty(provider, "searchEngineIdentifier") as? String
+                let resolvedID = actualID.flatMap { $0.isEmpty ? nil : $0 } ?? identifier
+                arguments["SearchProviderIdentifier"] = resolvedID
+                UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
             }
         }
         // Safari's chrome also reads the shared controller of the base class; make sure it exists
         // and carries the same engine, or the address bar has a provider list nobody asked.
         if let base: AnyObject = NSClassFromString("WBSSearchProvidersController"),
-           base.responds(to: NSSelectorFromString("shared")),
-           let shared = base.perform(NSSelectorFromString("shared"))?.takeUnretainedValue() as? NSObject {
-            setDefaultSearchEngine(profileSearchEngine.name, on: shared)
+           base.responds(to: NSSelectorFromString("shared")) {
+            var shared: NSObject?
+            trySearchSetup("WBSSearchProvidersController.shared") {
+                shared = base.perform(NSSelectorFromString("shared"))?.takeUnretainedValue() as? NSObject
+            }
+            if let shared, shared !== controller { setDefaultSearchEngine(profileProviderName, on: shared) }
         }
-        setDefaultSearchEngine(profileSearchEngine.name, on: controller)
+        setDefaultSearchEngine(profileProviderName, on: controller)
         // Safari's chrome reaches its providers through +[WBSSearchProvidersController shared],
         // which the base class creates bare: it never loads the provider list, so the suggestions
         // fetcher is handed a provider with no suggestions template and throws on the nil. Our
@@ -543,7 +565,7 @@ enum SafariChrome {
             let replacement: @convention(block) (AnyObject) -> AnyObject? = { _ in searchProviders }
             method_setImplementation(method, imp_implementationWithBlock(replacement))
         }
-        log.notice("Search providers: \(String(describing: controller.value(forKey: "defaultSearchEngineName")), privacy: .private)")
+        log.notice("Search providers: \(searchEngineInUse, privacy: .private)")
         return controller
     }
 
@@ -551,9 +573,40 @@ enum SafariChrome {
     /// Google for every profile whatever its setting said (the owner, 8 November).
     private(set) static var profileSearchEngine = SearchEngine.standard
 
-    /// What Safari's search providers say their default engine is now (the self-test reads it).
+    private(set) static var searchObserverReady = false
+    private static var catalogSearchName: String?
+    static var profileProviderName: String { catalogSearchName ?? profileSearchEngine.name }
+
+    @discardableResult
+    private static func trySearchSetup(_ operation: String, _ action: () -> Void) -> Bool {
+        if let error = PBCatchException(action) {
+            log.error("Safari search provider \(operation, privacy: .public): \(error.name.rawValue, privacy: .public)")
+            return false
+        }
+        return true
+    }
+
+    /// Only call a no-argument, object-returning getter supplied by this version of Safari.
+    private static func providerProperty(_ object: NSObject?, _ name: String) -> NSObject? {
+        let selector = NSSelectorFromString(name)
+        guard let object, let method = class_getInstanceMethod(type(of: object), selector),
+              method_getNumberOfArguments(method) == 2 else { return nil }
+        let encoding = method_copyReturnType(method)
+        defer { free(encoding) }
+        guard String(cString: encoding).hasPrefix("@") else { return nil }
+        var value: NSObject?
+        trySearchSetup(name) { value = object.perform(selector)?.takeUnretainedValue() as? NSObject }
+        return value
+    }
+
+    /// A name alone does not supply the template Safari needs to turn text into a URL.
+    static func hasSearchTemplate(in controller: NSObject?) -> Bool {
+        let provider = providerProperty(controller, "defaultSearchProvider")
+        return providerProperty(provider, "searchURLTemplate") != nil
+    }
+
     static var searchEngineInUse: String {
-        searchProviders.flatMap { $0.value(forKey: "defaultSearchEngineName") as? String } ?? "none"
+        providerProperty(searchProviders, "defaultSearchEngineName") as? String ?? "none"
     }
 
     /// `-setDefaultSearchEngine:forPrivateBrowsing:` takes a `BOOL`, which `perform` cannot pass,
@@ -561,10 +614,20 @@ enum SafariChrome {
     private static func setDefaultSearchEngine(_ name: String, on controller: NSObject) {
         typealias SetEngine = @convention(c) (AnyObject, Selector, NSString, Bool) -> Void
         let selector = NSSelectorFromString("setDefaultSearchEngine:forPrivateBrowsing:")
-        guard let method = class_getInstanceMethod(type(of: controller), selector) else { return }
+        guard let method = class_getInstanceMethod(type(of: controller), selector), method_getNumberOfArguments(method) == 4,
+              let nameType = method_copyArgumentType(method, 2) else { return }
+        defer { free(nameType) }
+        guard let flagType = method_copyArgumentType(method, 3) else { return }
+        defer { free(flagType) }
+        let resultType = method_copyReturnType(method)
+        defer { free(resultType) }
+        guard String(cString: nameType) == "@", ["B", "c"].contains(String(cString: flagType)),
+              String(cString: resultType) == "v" else { return }
         let setEngine = unsafeBitCast(method_getImplementation(method), to: SetEngine.self)
         for privateBrowsing in [false, true] {
-            setEngine(controller, selector, name as NSString, privateBrowsing)
+            trySearchSetup(NSStringFromSelector(selector)) {
+                setEngine(controller, selector, name as NSString, privateBrowsing)
+            }
         }
     }
 
@@ -896,7 +959,7 @@ enum SafariChrome {
     }
 
     /// Safari's providers, kept for the lifetime of the process because `+shared` hands them out.
-    private static var searchProviders: NSObject?
+    private(set) static var searchProviders: NSObject?
 
     /// Notices asked of the profile's window so far (`presentNotice`), shown or not: what the
     /// address bar's typing check reads.
@@ -1318,15 +1381,15 @@ enum SafariChrome {
         _ = NotificationCenter.default.addObserver(forName: NSMenu.didSendActionNotification, object: nil, queue: nil) { _ in
             MainActor.assumeIsolated { lastMenuItem = nil }
         }
-        ExceptionLog.onCaughtInRunLoop = { exception, eventType in
+        ExceptionLog.onCaughtInRunLoop = { exception, event in
             MainActor.assumeIsolated {
                 // Thrown on the way of a Return in the address bar: that Return does what was asked
                 // itself (`AddressBarCommit`), and the window says nothing.
-                if AddressBarCommit.takesCaughtException(exception) {
+                if AddressBarCommit.takesCaughtException(exception, event: event) {
                     log.notice("A caught exception was not announced: the address bar's Return handles it")
                     return
                 }
-                showUnavailable(eventType: eventType)
+                showUnavailable(event: event)
             }
         }
     }
@@ -1359,10 +1422,9 @@ enum SafariChrome {
         return false
     }
 
-    private static func showUnavailable(eventType: NSEvent.EventType?) {
+    private static func showUnavailable(event: ExceptionLog.EventContext) {
         let item = lastMenuItem.flatMap { Date().timeIntervalSince($0.at) < 3 ? $0.title : nil }
-        let responder = (NSApp.keyWindow ?? NSApp.mainWindow)?.firstResponder
-        let cause = noticeCause(eventType: eventType, menuItem: item, responder: responder)
+        let cause = noticeCause(eventType: event.type, menuItem: item, responder: event.responder)
         let decision = noticePolicy.decide(cause)
         switch decision {
         case .logOnly(let reason):

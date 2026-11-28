@@ -134,7 +134,7 @@ enum SafariTabs {
         }
     }
 
-    private static func webView(of item: NSObject) -> WKWebView? {
+    static func webView(of item: NSObject) -> WKWebView? {
         returnsObject(item, "webView") ? object(item, "webView") as? WKWebView : nil
     }
 

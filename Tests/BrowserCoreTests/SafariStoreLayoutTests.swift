@@ -157,6 +157,16 @@ final class AddressBarIntentTests: XCTestCase {
         XCTAssertNil(AddressBarIntent.destination(typed: "   ", engine: .google))
     }
 
+    func testWhichInputsCanBeRetriedAsWebsitesWithoutASearchDecision() {
+        XCTAssertEqual(AddressBarIntent.website(typed: " example.com ")?.absoluteString, "https://example.com")
+        XCTAssertEqual(AddressBarIntent.website(typed: "example.com:8443/a?b=c#d")?.absoluteString, "https://example.com:8443/a?b=c#d")
+        XCTAssertEqual(AddressBarIntent.website(typed: "http://intranet/a")?.absoluteString, "http://intranet/a")
+        XCTAssertEqual(AddressBarIntent.website(typed: "localhost:8080")?.host, "localhost")
+        for input in ["google", "find example.com", "user@example.com", "site:example.com", "file:///a.com", "app.test://open", "https://", "about:blank", "word/a.com"] {
+            XCTAssertNil(AddressBarIntent.website(typed: input), input)
+        }
+    }
+
     func testTheEnginesHostsAsAProxySeesThem() {
         XCTAssertTrue(AddressBarIntent.isResultsHost("www.google.com:443", of: .google))
         XCTAssertTrue(AddressBarIntent.isResultsHost("www.google.ru:443", of: .google))

@@ -1646,7 +1646,7 @@ where this paragraph says otherwise, this paragraph holds.
 
 **⋯ → Warm Up…** visits a list of pages in one profile, one after the other, to give it a
 browsing past (cookies, history, site preferences) before it is used: a search first if one is
-given (with the profile's search engine — DuckDuckGo unless the profile's editor names another;
+given (with the profile's search engine — Google unless the profile's editor names another;
 see **Searches typed** below), then the addresses in their order (http and https
 only, at most 50; other lines are listed with the reason and skipped). For each page it:
 - loads it in **its own tab of the profile** — the profile's data store, proxy (fail-closed as

@@ -194,9 +194,9 @@ enum SafariSweep {
     private static func installRecorders() {
         hookExceptions()
         let previousCaught = ExceptionLog.onCaughtInRunLoop
-        ExceptionLog.onCaughtInRunLoop = { exception, eventType in
-            SweepRecord.add("caught", "\(exception.name.rawValue) while handling \(SafariSweep.eventName(eventType))")
-            previousCaught?(exception, eventType)
+        ExceptionLog.onCaughtInRunLoop = { exception, event in
+            SweepRecord.add("caught", "\(exception.name.rawValue) while handling \(SafariSweep.eventName(event.type))")
+            previousCaught?(exception, event)
         }
         SafariChrome.presentNotice = { title, text in SweepRecord.add("notices", "\(title) — \(text)") }
         SweepMenus.install()

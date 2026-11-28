@@ -339,7 +339,7 @@ struct ProfileEditorForm: View {
             EditorDivider()
             EditorField(L("editor.startURL")) {
                 TextField(L("editor.startURL"), text: $draft.startURL, prompt: Text(verbatim: ""))
-                    .lumenField("https://example.com", isEmpty: draft.startURL.isEmpty)
+                    .lumenField(draft.searchEngine.defaultStartURL?.absoluteString ?? "https://example.com", isEmpty: draft.startURL.isEmpty)
             }
             EditorRow(L("editor.search")) {
                 Picker(L("editor.search"), selection: $draft.searchEngine) {

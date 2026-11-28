@@ -92,9 +92,13 @@ enum ExceptionLog {
             // AppKit hands us, not under `MainActor.assumeIsolated`: on the main thread in AppKit's
             // run loop that check trapped all the same (CI 758, an iPhone view's process under the
             // window's actions: SIGTRAP in this closure, so every exception there became a crash).
-            let current = (application as? NSObject)?.value(forKey: "currentEvent") as? NSObject
-            let event = (current?.value(forKey: "type") as? UInt).flatMap { NSEvent.EventType(rawValue: $0) }
-            DispatchQueue.main.async { ExceptionLog.onCaughtInRunLoop?(exception, event) }
+            let app = application as? NSObject
+            let current = app?.value(forKey: "currentEvent") as? NSObject
+            let type = (current?.value(forKey: "type") as? UInt).flatMap { NSEvent.EventType(rawValue: $0) }
+            let window = current?.value(forKey: "window") as? NSWindow ?? app?.value(forKey: "keyWindow") as? NSWindow
+            let context = EventContext(type: type, window: window, responder: window?.value(forKey: "firstResponder") as? NSResponder,
+                                       timestamp: current?.value(forKey: "timestamp") as? TimeInterval)
+            DispatchQueue.main.async { ExceptionLog.onCaughtInRunLoop?(exception, context) }
             if isAppKits {
                 original(application, selector, exception)
             } else {
@@ -190,9 +194,16 @@ enum ExceptionLog {
         let label = String(cString: __dispatch_queue_get_label(nil))
         return label.isEmpty ? "an unnamed thread" : label
     }
-    /// Called after the event in which the run loop caught an exception, with that event's type: a
-    /// profile's process tells the user (`SafariChrome.installUnavailableNotice`).
-    static var onCaughtInRunLoop: ((NSException, NSEvent.EventType?) -> Void)?
+    /// Capture the original recipient before the event ends. Completing an address can dismiss
+    /// its field editor before the deferred notification runs.
+    struct EventContext {
+        let type: NSEvent.EventType?
+        let window: NSWindow?
+        let responder: NSResponder?
+        var timestamp: TimeInterval? = nil
+        let at = Date()
+    }
+    static var onCaughtInRunLoop: ((NSException, EventContext) -> Void)?
     /// Every exception as it is thrown — its name, its reason cut as the log has it, and the frames
     /// of the throw — for the menu walk, which says which item threw (`SafariMenuWalk`).
     static var onThrown: ((String, String, [String]) -> Void)?

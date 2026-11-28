@@ -696,10 +696,11 @@ SettingsView (Settings scene: ⌘, — and ⋯ → Settings…) ── AppSettin
    │                 confirmQuit → QuitCoordinator(confirm:) — asked after terminate: returns
    │  New profiles   newProfileMatchesConnection → ProfileDraft.matchProxyLocation of ＋;
    │                 newProfileSearchEngine → ProfileDraft.searchEngine of ＋ →
-   │                 ProfileConfiguration.searchEngine (nil = SearchEngine.standard, DuckDuckGo;
+   │                 ProfileConfiguration.searchEngine (nil = SearchEngine.standard, Google;
    │                 one a later build knows reads as nil) → BrowserWindowController.addressURL,
-   │                 WarmUpRobot (WarmUpPlan.pages(searchEngine:)); Safari's own window keeps
-   │                 Safari's engine (SafariChrome's search providers);
+   │                 WarmUpRobot (WarmUpPlan.pages(searchEngine:)) and SafariChrome's provider list.
+   │                 In Safari's window, AddressBarCommit opens a confirmed current-tab web search
+   │                 using the profile engine's results URL through the tab's normal navigation.
    │                 newProfileRandomWindowSize → WindowSize.randomSafe(fitting: visible screen) →
    │                 ProfileConfiguration.windowSize → WindowSizing.apply on each BrowserWindowController
    │                 (and the first window of Safari's chrome): a real frame, never a declared screen;

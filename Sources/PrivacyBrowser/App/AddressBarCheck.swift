@@ -105,19 +105,45 @@ enum AddressBarCheck {
 
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
                               repository: ProfileRepository, port: Int) async -> [String] {
+        let language = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_LANGUAGE"]
+        let firstSearch = engine == .google && language != nil
+        let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
+        let historyURL = "http://www.google.selftest.invalid/search?q=google"
+        let startURL: URL?
+        if firstSearch {
+            startURL = URL(string: "about:blank")
+        } else if engine == .google || engine == .duckDuckGo {
+            startURL = nil
+        } else {
+            startURL = URL(string: historyURL)
+        }
         let profile: ProfileSummary
         do {
             profile = try repository.create(name: "Address bar \(engine.name)", configuration: ProfileConfiguration(
-                // A page whose address and title hold what is typed: what Safari completes from (the
-                // open tab, the page's history, its top hit), as a person's profile would have it.
-                startURL: URL(string: "http://www.google.selftest.invalid/search?q=google"),
+                startURL: startURL,
                 proxy: ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), ephemeral: false,
-                matchProxyLocation: false, searchEngine: engine))
+                matchProxyLocation: false, searchEngine: engine == .google ? nil : engine, languageOverride: language))
+            if restored {
+                // An old engine choice and an interrupted history write, in this check's vault only.
+                let vault = SafariHomeVault(repository: repository)
+                let key = try repository.profileKey(for: profile.id)
+                try vault.prepareForLaunch(profileID: profile.id, key: key)
+                let home = vault.homeDirectory(for: profile.id)
+                let prefs = URL(fileURLWithPath: SafariDefaults.domain(inHome: home.path) + ".plist")
+                try FileManager.default.createDirectory(at: prefs.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let values = ["SearchProviderShortName": "Bing", "SearchProviderIdentifier": "com.bing.www"]
+                try PropertyListEncoder().encode(values).write(to: prefs)
+                let history = home.appendingPathComponent("Library/Safari/History.db")
+                try FileManager.default.createDirectory(at: history.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("incomplete history".utf8).write(to: history)
+                try vault.seal(profileID: profile.id, key: key)
+            }
         } catch {
             return ["could not make a profile: \(error)"]
         }
         var problems: [String] = []
         for launch in 1...launches {
+            let previousRequests = await proxyTargets(port: port, since: 0)
             let seen = Seen()
             let manager = ProfileManager(repository: repository)
             manager.onProfileRunning = { _, hosts in seen.hostsChrome = hosts }
@@ -145,8 +171,45 @@ enum AddressBarCheck {
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             let storesBefore = await ask(.safariStores)
+            if restored, launch == 1 {
+                let report = storesBefore.flatMap { try? JSONDecoder().decode(SafariStores.Report.self, from: Data($0.detail.utf8)) }
+                if report?.preparation?.setAside.contains("Library/Safari/History.db") != true {
+                    problems.append("the restored profile's damaged history was not recovered")
+                }
+            }
             problems += storeFindings(storesBefore, label: label + ", before typing", details: false)
                 .map { "launch \(launch), Safari's stores before typing: \($0)" }
+            if startURL == nil, launch == 1 {
+                let first = await ask(.describe)
+                let contacted = await proxyTargets(port: port, since: previousRequests.count)
+                let tabs = first?.urls ?? []
+                print("\(tag) START \(label): first tabs \(tabs)")
+                if engine == .google {
+                    if tabs != ["https://www.google.com/"] || !contacted.hosts.contains("www.google.com:443") {
+                        problems.append("the new profile did not open Google in its first tab through its proxy")
+                    }
+                    _ = await ask(.go(historyURL))
+                } else if tabs != [""] && tabs != ["about:blank"] {
+                    problems.append("the profile with another engine did not start with an empty tab: \(tabs)")
+                }
+            }
+            if firstSearch, launch == 1, let language {
+                let query = "fdsf"
+                let before = await proxyTargets(port: port, since: 0)
+                let look = await ask(.enterInAddressBar(query, firstCompletion: false), 90)
+                let after = await proxyTargets(port: port, since: before.count)
+                problems += returnFindings(look, engine: engine, label: label + ", first search (\(language))",
+                                           expected: .query(query), targets: after.hosts, printPath: false)
+            }
+            if launch == 1, engine == .duckDuckGo || engine == .google {
+                let address = "browserleaks.com/webrtc"
+                let before = await proxyTargets(port: port, since: 0)
+                let look = await ask(.enterInAddressBar(address, firstCompletion: false), 90)
+                let after = await proxyTargets(port: port, since: before.count)
+                problems += returnFindings(look, engine: engine, label: label + ", typed domain and path",
+                                           expected: .address(host: "browserleaks.com", path: "/webrtc"),
+                                           targets: after.hosts, printPath: false)
+            }
             for action in [WindowProbeAction.openTab("http://google.selftest.invalid/one?tab"),
                            .go("http://www.google.selftest.invalid/two?visited")] {
                 _ = await ask(action, 30)
@@ -179,6 +242,11 @@ enum AddressBarCheck {
                     .map { "launch \(launch), \(what): \($0)" }
             }
             if seen.exited == nil {
+                if engine == .google, launch == 1 {
+                    let recovery = await ask(.addressBarRecovery, 60)
+                    print("\(tag) RECOVERY \(recovery?.detail ?? "no answer")")
+                    if recovery?.found != true { problems.append("failed Return recovery: \(recovery?.detail ?? "no answer")") }
+                }
                 let after = await ask(.safariStores)
                 problems += storeFindings(after, label: label + ", after", details: engine == .google && launch == launches)
                     .map { "launch \(launch), Safari's stores after: \($0)" }
@@ -235,8 +303,10 @@ enum AddressBarCheck {
     private enum Expected {
         /// The profile's engine's results, as the proxy or the front page sees them.
         case engine
+        case query(String)
         /// This host.
         case host(String)
+        case address(host: String, path: String)
         /// Any page started: a completion may be an address, a search or an open tab switched to.
         case anyNavigation
     }
@@ -253,7 +323,7 @@ enum AddressBarCheck {
         line += "\(entered.pagesSeen.joined(separator: " → ")) (another page in front: \(entered.frontPageChanged)), "
         line += "tabs \(entered.tabsBefore) → \(entered.tabsAfter), the proxy saw \(seenByProxy); "
         line += "taken for the address bar's \(entered.returnSeen), "
-        if entered.searchedWithProfilesEngine { line += "searched with the profile's engine by the profile's process (Safari's is another), " }
+        if entered.searchedWithProfilesEngine { line += "opened the results URL with the profile's engine, " }
         line += "caught by the typing guard \(entered.caughtByTypingGuard), by the run loop \(entered.caughtByRunLoop), "
         line += "thrown in all \(entered.thrown.count), notices \(entered.notices)"
         print(line)
@@ -272,14 +342,26 @@ enum AddressBarCheck {
             wanted = "a search with \(engine.name)"
             started = targets.contains { AddressBarIntent.isResultsHost($0, of: engine) }
                 || pages.contains { AddressBarIntent.isResultsHost($0.host ?? "", of: engine) }
+        case .query(let query):
+            wanted = "a search for \(query) with \(engine.name)"
+            started = entered.fieldAtReturn == query && targets.contains { AddressBarIntent.isResultsHost($0, of: engine) }
+                && pages.contains { url in
+                    AddressBarIntent.isResultsHost(url.host ?? "", of: engine)
+                        && URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "q", value: query)) == true
+                }
         case .host(let host):
             wanted = host
             started = targets.contains { $0.hasPrefix(host + ":") || $0 == host } || pages.contains { $0.host == host }
+        case .address(let host, let path):
+            wanted = host + path
+            started = pages.contains { $0.host == host && $0.path == path }
+                && targets.contains { $0 == host || $0.hasPrefix(host + ":") }
         case .anyNavigation:
             wanted = "a page"
             started = entered.pagesSeen.count > 1 || entered.frontPageChanged || entered.tabsAfter != entered.tabsBefore || !targets.isEmpty
         }
         var problems: [String] = []
+        if entered.typing.notices > 0 { problems.append("the window put up a notice while typing before Return") }
         if !started { problems.append("Return started no navigation to \(wanted)") }
         if !entered.returnSeen { problems.append("the Return was not taken for the address bar's (AddressBarCommit)") }
         if !entered.rescues.isEmpty {

@@ -9,9 +9,8 @@ import WebKit
 ///
 /// A customer on macOS 27.2.1 typed "google" and pressed Return: the field showed the committed
 /// search, the page under it stayed empty, and the window said "This Safari feature is not
-/// available in a profile". Safari's commit — the field's action, the search address built with
-/// the profile's engine, the top hit, the typed address recorded in history, the completion chosen
-/// — threw, and nothing loaded.
+/// available in a profile". The notice does not identify the failing method. The field action,
+/// search provider, history and selected completion all run before a request reaches WebKit.
 ///
 /// So the Return key's event in an address bar is watched (`-[NSWindow sendEvent:]`, where every
 /// key reaches a window): what the field holds then is the person's intent. The event itself is
@@ -26,19 +25,30 @@ import WebKit
 enum AddressBarCommit {
     private static let log = Logger(subsystem: "PrivacyBrowser", category: "SafariChrome")
     private static var isInstalled = false
+    private static var recognizesNativeSearch = false
 
     /// Return pressed in an address bar, while it is being done.
     final class Intent {
         let typed: String
         let at = Date()
+        let beganUptime = ProcessInfo.processInfo.systemUptime
         weak var window: NSWindow?
         weak var page: WKWebView?
         let pageURL: URL?
+        /// A previous search still loading in this tab can roll back to its earlier URL.
+        var previousNavigationURLs: Set<URL> = []
+        var editedAfterSubmit = false
+        weak var tabWithoutPage: NSObject?
         /// A page started loading in the window since (its address or its loading changed, or
         /// another page came in front).
         var navigationStarted = false
         /// Where Safari's code threw since Return: "-[Class selector] Name", "the run loop", ...
         var thrownIn: [String] = []
+        var providersToCheck: NSObject?
+        var unavailableSearchComponent: String?
+        var submittedWebsite: URL?
+        var confirmedSearch: URL?
+        var searchEventTimestamp: TimeInterval?
         var rescued: URL?
         var settled = false
         var observations: [NSKeyValueObservation] = []
@@ -53,6 +63,7 @@ enum AddressBarCommit {
 
     /// The Return being done now, for `freshness` seconds.
     private(set) static var current: Intent?
+    private static var dispatchingReturn: Intent?
     static let freshness: TimeInterval = 4
 
     // What the address bar check reads.
@@ -71,10 +82,21 @@ enum AddressBarCommit {
         guard !isInstalled else { return }
         isInstalled = true
         watchReturn()
+        AddressBarSearchClick.install()
+        _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
+            MainActor.assumeIsolated {
+                guard let intent = current, !intent.settled, let editor = note.object as? NSTextView,
+                      let window = intent.window, addressBarEditor(in: window) === editor,
+                      let event = NSApp.currentEvent, event.timestamp > intent.beganUptime,
+                      [.keyDown, .leftMouseDown, .leftMouseUp].contains(event.type) else { return }
+                intent.editedAfterSubmit = true
+            }
+        }
         searchWithTheProfilesEngine()
         SafariTypingGuard.onCaught = { key, name in
+            let caughtAt = Date()
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { AddressBarCommit.noteThrow("-[\(key)] \(name)") }
+                MainActor.assumeIsolated { AddressBarCommit.noteThrow("-[\(key)] \(name)", at: caughtAt) }
             }
         }
     }
@@ -90,109 +112,166 @@ enum AddressBarCommit {
         }
         let original = unsafeBitCast(method_getImplementation(method), to: SendEvent.self)
         let replacement: @convention(block) (NSWindow, NSEvent) -> Void = { window, event in
-            guard event.type == .keyDown, AddressBarCommit.returnKeyCodes.contains(event.keyCode), Thread.isMainThread,
-                  MainActor.assumeIsolated({ AddressBarCommit.begin(in: window) }) else {
+            guard event.type == .keyDown, Thread.isMainThread else {
                 original(window, selector, event)
                 return
             }
-            if let exception = PBCatchException({ original(window, selector, event) }) {
-                MainActor.assumeIsolated {
-                    AddressBarCommit.noteThrow("the Return key's event (-[NSWindow sendEvent:]) \(exception.name.rawValue)")
+            MainActor.assumeIsolated {
+                if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
+                    guard let intent = current, !intent.settled, intent.window === window,
+                          let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    let before = editor.string
+                    original(window, selector, event)
+                    if editor.string != before || editor.hasMarkedText() { intent.editedAfterSubmit = true }
+                    return
                 }
+                AddressBarCommit.dispatchReturn(in: window, modifiers: event.modifierFlags, providers: SafariChrome.searchProviders) { original(window, selector, event) }
             }
-            MainActor.assumeIsolated { AddressBarCommit.settleLater() }
         }
         method_setImplementation(method, imp_implementationWithBlock(replacement))
+    }
+
+    static func dispatchReturn(in window: NSWindow, modifiers: NSEvent.ModifierFlags, providers: NSObject?, action: () -> Void) {
+        guard SafariChromeHost.isHosting, let editor = addressBarEditor(in: window), !editor.hasMarkedText() else {
+            action()
+            return
+        }
+        let intent = begin(typed: editor.string, in: window)
+        if modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+           !intent.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let website = AddressBarIntent.website(typed: intent.typed) {
+                intent.submittedWebsite = website
+            } else if !recognizesNativeSearch || !SafariChrome.searchObserverReady {
+                intent.unavailableSearchComponent = "unavailable Safari search handler"
+            } else if let providers {
+                intent.providersToCheck = providers
+            } else {
+                intent.unavailableSearchComponent = "no Safari search template"
+            }
+        }
+        returns += 1
+        let previous = dispatchingReturn
+        dispatchingReturn = intent
+        defer { dispatchingReturn = previous }
+        if let exception = PBCatchException(action) {
+            if current === intent {
+                noteThrow("the Return key's event (-[NSWindow sendEvent:]) \(exception.name.rawValue)")
+            }
+        }
+        settleLater(intent)
     }
 
     // MARK: The profile's engine
 
-    /// Searches Safari does with another engine than the profile's (`searchesDone`).
+    /// Current-tab searches routed through the same navigation as a bookmark.
     private(set) static var searchesDone = 0
 
-    /// A search from the address bar goes to the profile's engine even where this Safari has no
-    /// such engine. Safari's provider list depends on the Mac's region: on an English Mac it has no
-    /// Yandex, and setting Yahoo did not take — both profiles' searches went to Google (the address
-    /// bar check, CI, macOS 27.0.1). Safari's own search with the words typed
-    /// (`-[BrowserWindowController _searchWebForString:withWindowPolicy:punchoutDetails:]`, where
-    /// Return's search goes) is let through when Safari's engine is the profile's; otherwise the
-    /// profile's process loads the profile's engine's results page itself, in the front tab.
     private static func searchWithTheProfilesEngine() {
-        // Measured on macOS 27.0.1: an object, an integer and an object in, and a register-wide value
-        // back (an object or a BOOL). Called through raw pointers either way: nothing is retained or
-        // released here, and what Safari's own method answers is handed back untouched.
-        typealias Search = @convention(c) (UnsafeRawPointer?, Selector, UnsafeRawPointer?, Int, UnsafeRawPointer?) -> UnsafeRawPointer?
-        // Safari 27: `_searchWebForString:withWindowPolicy:punchoutDetails:`; Safari 26.6.2:
-        // `…:richSearchSuggestionEntityIDURLParameter:` (the probe's frames of a search's start).
-        guard let cls = NSClassFromString("BrowserWindowController"),
-              let method = searchMethod(of: cls) else {
-            log.notice("No -[BrowserWindowController _searchWebForString:withWindowPolicy:…] in this Safari")
-            return
-        }
+        guard let cls = NSClassFromString("BrowserWindowController") else { return }
+        let methods = searchMethods(of: cls)
+        for (method, result) in methods { wrapSearch(method, on: cls, result: result) }
+        recognizesNativeSearch = !methods.isEmpty
+        if !recognizesNativeSearch { log.notice("No compatible current-window search method in this Safari") }
+    }
+
+    enum SearchResult: String {
+        case void = "v", object = "@", boolean = "B", char = "c"
+    }
+
+    private typealias Pointer = UnsafeRawPointer?
+
+    /// These entry points carry the actual query for a web search. Earlier suggestion selection
+    /// can also open a bookmark, switch tabs or navigate to a top hit; it remains Safari's.
+    private static func wrapSearch(_ method: Method, on cls: AnyClass, result: SearchResult) {
         let selector = method_getName(method)
-        var encodings: [String] = []
-        for index in 2..<5 {
-            guard let raw = method_copyArgumentType(method, UInt32(index)) else { return }
-            encodings.append(String(cString: raw))
-            free(raw)
-        }
-        let returns = method_copyReturnType(method)
-        let answer = String(cString: returns)
-        free(returns)
-        let answersBool = answer == "B" || answer == "c"
-        guard ["v", "@", "B", "c"].contains(answer), encodings[0].hasSuffix("@"), "qQlLiI".contains(encodings[1].last ?? "?"),
-              encodings[2].hasSuffix("@") else {
-            log.notice("-[BrowserWindowController _searchWebForString:withWindowPolicy:…] is not as measured (\(answer, privacy: .public) \(encodings.joined(separator: " "), privacy: .public)): Safari's search is left as it is")
-            return
-        }
-        let original = unsafeBitCast(method_getImplementation(method), to: Search.self)
-        let replacement: @convention(block) (UnsafeRawPointer?, UnsafeRawPointer?, Int, UnsafeRawPointer?) -> UnsafeRawPointer? = { controller, text, policy, details in
-            var done = false
-            if Thread.isMainThread, let controller {
-                let receiver = Unmanaged<AnyObject>.fromOpaque(controller).takeUnretainedValue()
-                let words = text.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? String }
-                done = MainActor.assumeIsolated { AddressBarCommit.searchItself(receiver, words) }
+        let implementation = method_getImplementation(method)
+        let replacement: IMP
+        switch result {
+        case .void:
+            typealias Search = @convention(c) (Pointer, Selector, Pointer, Int, Pointer) -> Void
+            let original = unsafeBitCast(implementation, to: Search.self)
+            let block: @convention(block) (Pointer, Pointer, Int, Pointer) -> Void = { receiver, text, policy, details in
+                if !openCurrentTabSearch(receiver, text, policy) { original(receiver, selector, text, policy, details) }
             }
-            // Searched here: "done" as a BOOL, nothing as an object.
-            if done { return answersBool ? UnsafeRawPointer(bitPattern: 1) : nil }
-            return original(controller, selector, text, policy, details)
+            replacement = imp_implementationWithBlock(block)
+        case .boolean, .char:
+            typealias Search = @convention(c) (Pointer, Selector, Pointer, Int, Pointer) -> UInt8
+            let original = unsafeBitCast(implementation, to: Search.self)
+            let block: @convention(block) (Pointer, Pointer, Int, Pointer) -> UInt8 = { receiver, text, policy, details in
+                openCurrentTabSearch(receiver, text, policy) ? 1 : original(receiver, selector, text, policy, details)
+            }
+            replacement = imp_implementationWithBlock(block)
+        case .object:
+            typealias Search = @convention(c) (Pointer, Selector, Pointer, Int, Pointer) -> Pointer
+            let original = unsafeBitCast(implementation, to: Search.self)
+            let block: @convention(block) (Pointer, Pointer, Int, Pointer) -> Pointer = { receiver, text, policy, details in
+                openCurrentTabSearch(receiver, text, policy) ? nil : original(receiver, selector, text, policy, details)
+            }
+            replacement = imp_implementationWithBlock(block)
         }
-        method_setImplementation(method, imp_implementationWithBlock(replacement))
-        log.notice("Safari's search from the address bar is held to the profile's engine (answers \(answer, privacy: .public))")
+        class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method))
     }
 
-    /// `-[BrowserWindowController _searchWebForString:withWindowPolicy:<third>:]`, whatever this
-    /// Safari calls its third argument.
-    private static func searchMethod(of cls: AnyClass) -> Method? {
-        var count: UInt32 = 0
-        guard let methods = class_copyMethodList(cls, &count) else { return nil }
-        defer { free(methods) }
-        for index in 0..<Int(count) {
-            let method = methods[index]
-            let name = NSStringFromSelector(method_getName(method))
-            if name.hasPrefix("_searchWebForString:withWindowPolicy:"), method_getNumberOfArguments(method) == 5 { return method }
+    private nonisolated static func openCurrentTabSearch(_ receiver: Pointer, _ query: Pointer, _ policy: Int) -> Bool {
+        guard policy == 0, Thread.isMainThread, let receiver, let query else { return false }
+        return MainActor.assumeIsolated {
+            guard let controller = Unmanaged<AnyObject>.fromOpaque(receiver).takeUnretainedValue() as? NSWindowController,
+                  let window = controller.window,
+                  let text = Unmanaged<AnyObject>.fromOpaque(query).takeUnretainedValue() as? String else { return false }
+            return openSearch(text, in: window)
         }
-        return nil
     }
 
-    /// The profile's engine's results for `text` in the front tab of `controller`'s window, when
-    /// Safari's engine is not the profile's. False when Safari is to search itself.
-    private static func searchItself(_ controller: AnyObject, _ text: String?) -> Bool {
-        let wanted = SafariChrome.profileSearchEngine
-        guard SafariChrome.searchEngineInUse != wanted.name, let text,
-              let url = WebAddress.searchURL(for: text, engine: wanted),
-              let window = (controller as? NSWindowController)?.window else { return false }
+    @discardableResult
+    static func openSearch(_ text: String, in window: NSWindow, eventTimestamp: TimeInterval? = nil) -> Bool {
+        guard let url = WebAddress.searchURL(for: text, engine: SafariChrome.profileSearchEngine) else { return false }
+        confirmSearch(url, text: text, in: window, eventTimestamp: eventTimestamp)
         let tab = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
         if let tab, SafariChrome.load(url, in: tab) {
             searchesDone += 1
-        } else if let page = SafariChromeHost.frontPage(in: window) {
-            page.load(URLRequest(url: url))
-            searchesDone += 1
-        } else {
-            return false
+            return true
         }
-        log.notice("Safari's engine is \(SafariChrome.searchEngineInUse, privacy: .public), the profile's \(wanted.name, privacy: .public): the profile's process searched with the profile's")
+        guard let page = SafariChromeHost.frontPage(in: window) else { return false }
+        page.load(URLRequest(url: url))
+        searchesDone += 1
         return true
+    }
+
+    /// Safari 26.6.2 and 27 use different final arguments. Resolve every effective implementation
+    /// with the measured calling convention, even when both spellings exist or one is inherited.
+    static func searchMethods(of cls: AnyClass) -> [(Method, SearchResult)] {
+        var found: [(Method, SearchResult)] = []
+        var seen: Set<String> = []
+        var current: AnyClass? = cls
+        while let owner = current, owner != NSObject.self {
+            current = class_getSuperclass(owner)
+            var count: UInt32 = 0
+            guard let methods = class_copyMethodList(owner, &count) else { continue }
+            defer { free(methods) }
+            for i in 0..<Int(count) {
+                let method = methods[i]
+                let name = NSStringFromSelector(method_getName(method))
+                let search = name.hasPrefix("_performWebSearchWithSearchString:windowPolicy:") || name.hasPrefix("_searchWebForString:withWindowPolicy:")
+                guard search, seen.insert(name).inserted,
+                      method_getNumberOfArguments(method) == 5 else { continue }
+                // Do not look past an incompatible override to the superclass's implementation.
+                let result = method_copyReturnType(method)
+                defer { free(result) }
+                let answer = String(cString: result)
+                let inputs = (2..<5).compactMap { index -> String? in
+                    guard let raw = method_copyArgumentType(method, UInt32(index)) else { return nil }
+                    defer { free(raw) }
+                    return String(cString: raw)
+                }
+                guard let result = SearchResult(rawValue: answer), inputs.count == 3, inputs[0] == "@",
+                      ["q", "Q", "l", "L", "i", "I"].contains(inputs[1]), inputs[2] == "@" else {
+                    log.notice("Unsupported Safari search signature for \(name, privacy: .public)")
+                    continue
+                }
+                found.append((method, result))
+            }
+        }
+        return found
     }
 
     /// The field editor of Safari's address bar, when it is `window`'s first responder.
@@ -203,14 +282,37 @@ enum AddressBarCommit {
         return editor
     }
 
-    /// A Return in `window`'s address bar: the intent, from what the field holds now. False when the
-    /// key is not the address bar's.
-    private static func begin(in window: NSWindow) -> Bool {
-        guard SafariChromeHost.isHosting, let editor = addressBarEditor(in: window) else { return false }
-        let intent = Intent(typed: editor.string, window: window, page: SafariChromeHost.frontPage(in: window))
+    /// A confirmed current-tab search can also come from choosing a suggestion with the mouse.
+    static func confirmSearch(_ url: URL, text: String, in window: NSWindow, eventTimestamp: TimeInterval? = nil) {
+        let intent: Intent
+        if let keyboard = dispatchingReturn, current === keyboard, keyboard.window === window {
+            intent = keyboard
+        } else {
+            intent = begin(typed: text, in: window)
+            settleLater(intent)
+        }
+        intent.confirmedSearch = url
+        intent.searchEventTimestamp = eventTimestamp ?? NSApp.currentEvent?.timestamp
+    }
+
+    private static func begin(typed: String, in window: NSWindow) -> Intent {
+        let intent = Intent(typed: typed, window: window, page: SafariChromeHost.frontPage(in: window))
+        if let previous = current, previous.window === window, previous.rescued != nil || previous.confirmedSearch != nil, let page = intent.page,
+           page === previous.page, page.isLoading || (previous.rescued != nil && Date().timeIntervalSince(previous.at) < freshness) {
+            intent.previousNavigationURLs = Set([previous.pageURL, previous.rescued, previous.confirmedSearch, page.url].compactMap { $0 })
+            if let requested = AddressBarIntent.destination(typed: typed, engine: SafariChrome.profileSearchEngine) {
+                intent.previousNavigationURLs.remove(requested)
+            }
+        }
+        if intent.page == nil {
+            intent.tabWithoutPage = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
+        }
+        current?.observations.removeAll()
+        current = intent
         if let page = intent.page {
-            let started: @MainActor (WKWebView) -> Void = { _ in
-                guard !intent.navigationStarted else { return }
+            let previousURLs = intent.previousNavigationURLs
+            let started: @MainActor () -> Void = { [weak intent] in
+                guard let intent, current === intent, !intent.navigationStarted else { return }
                 intent.navigationStarted = true
                 // The commit's own frames, by name: the path from Return to a page loading.
                 AddressBarCommit.lastNavigationFrames = Array(Thread.callStackSymbols.dropFirst(2).prefix(36).map { line in
@@ -218,38 +320,53 @@ enum AddressBarCommit {
                 })
             }
             intent.observations = [
-                page.observe(\.url, options: [.new]) { page, _ in MainActor.assumeIsolated { started(page) } },
-                page.observe(\.isLoading, options: [.new]) { page, _ in MainActor.assumeIsolated { started(page) } },
+                page.observe(\.url, options: [.old, .new]) { _, change in
+                    guard let url = change.newValue ?? nil, url != (change.oldValue ?? nil),
+                          !previousURLs.contains(url) else { return }
+                    MainActor.assumeIsolated { started() }
+                },
+                page.observe(\.isLoading, options: [.old, .new]) { page, change in
+                    // Cancelling or finishing the previous page is not the start of this request.
+                    guard change.oldValue == false, change.newValue == true else { return }
+                    MainActor.assumeIsolated {
+                        if let url = page.url, previousURLs.contains(url) { return }
+                        started()
+                    }
+                },
             ]
         }
-        current = intent
-        returns += 1
-        return true
+        return intent
     }
 
     /// Safari's code threw somewhere: written down for the Return being done, if there is one.
-    static func noteThrow(_ place: String) {
-        guard let intent = current, Date().timeIntervalSince(intent.at) < freshness else { return }
+    static func noteThrow(_ place: String, at caughtAt: Date = Date()) {
+        guard let intent = current, caughtAt >= intent.at, caughtAt.timeIntervalSince(intent.at) < freshness else { return }
         intent.thrownIn.append(place)
         thrownAfterReturn.append(place)
         log.error("Safari's code threw after Return in the address bar: \(place, privacy: .public)")
         if intent.settled, !intent.navigationStarted, intent.rescued == nil {
             // Thrown after the Return was looked at (a block it scheduled): looked at again.
             intent.settled = false
-            settleLater()
+            settleLater(intent)
         }
     }
 
     /// The run loop caught an exception: true when it is the Return being done that it belongs to,
     /// which then does what was asked itself — the window says nothing of it.
-    static func takesCaughtException(_ exception: NSException) -> Bool {
-        guard let intent = current, Date().timeIntervalSince(intent.at) < freshness else { return false }
-        noteThrow("the run loop \(exception.name.rawValue)")
+    static func takesCaughtException(_ exception: NSException, event: ExceptionLog.EventContext) -> Bool {
+        guard let intent = current, event.at >= intent.at, event.at.timeIntervalSince(intent.at) < freshness else { return false }
+        if event.type == .leftMouseDown || event.type == .leftMouseUp {
+            // The clicked search row belongs to a separate completion window. Match the actual
+            // event; a later click on an unrelated command must still report its own failure.
+            guard let timestamp = event.timestamp, timestamp == intent.searchEventTimestamp else { return false }
+        } else if let window = event.window, window !== intent.window {
+            return false
+        }
+        noteThrow("the run loop \(exception.name.rawValue)", at: event.at)
         return true
     }
 
-    private static func settleLater() {
-        guard let intent = current else { return }
+    private static func settleLater(_ intent: Intent) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
             MainActor.assumeIsolated { AddressBarCommit.settle(intent, last: false) }
         }
@@ -262,13 +379,21 @@ enum AddressBarCommit {
     private static func started(_ intent: Intent) -> Bool {
         if intent.navigationStarted { return true }
         guard let window = intent.window else { return false }
+        if let original = intent.tabWithoutPage,
+           let selected = SafariTabs.tabs().first(where: { $0.window === window && $0.isSelected }),
+           selected.item !== original { return true }
         let front = SafariChromeHost.frontPage(in: window)
-        if front !== intent.page { return front != nil }
-        return front?.url != intent.pageURL
+        if let front, front !== intent.page {
+            // A start tab getting its first, still-empty web view has not navigated yet.
+            if intent.page == nil { return front.isLoading || (front.url != nil && front.url?.absoluteString != "about:blank") }
+            return true
+        }
+        guard let url = front?.url else { return false }
+        return url != intent.pageURL && !intent.previousNavigationURLs.contains(url)
     }
 
     private static func settle(_ intent: Intent, last: Bool) {
-        guard !intent.settled, intent.rescued == nil else { return }
+        guard current === intent, !intent.settled, intent.rescued == nil else { return }
         if started(intent) {
             intent.settled = true
             intent.observations = []
@@ -277,10 +402,25 @@ enum AddressBarCommit {
             }
             return
         }
-        // Nothing thrown: what Safari did (or did not) is Safari's own — an empty field, a tab switched to.
-        guard !intent.thrownIn.isEmpty else {
-            if last { intent.settled = true }
-            return
+        // A native commit can consume the key without either starting a navigation or throwing.
+        // Give completions their full grace period before recovering a submitted website or search.
+        if intent.thrownIn.isEmpty {
+            guard last else { return }
+            intent.settled = true
+            // A working search or bookmark already navigated. Only ask the private provider
+            // about its template when a plain Return left the tab without any navigation.
+            if intent.confirmedSearch == nil, let providers = intent.providersToCheck,
+               !SafariChrome.hasSearchTemplate(in: providers) {
+                intent.unavailableSearchComponent = "no Safari search template"
+            }
+            guard intent.submittedWebsite != nil || intent.confirmedSearch != nil || intent.unavailableSearchComponent != nil,
+                  let window = intent.window, window.attachedSheet == nil else { return }
+            guard !intent.editedAfterSubmit else { return }
+            if let editor = addressBarEditor(in: window) {
+                // Safari restores the old address to the field when an earlier navigation fails.
+                // A new edit belongs to the user and cancels the retry even during such a rollback.
+                if editor.hasMarkedText() || (editor.string != intent.typed && intent.previousNavigationURLs.isEmpty) { return }
+            }
         }
         intent.settled = true
         rescue(intent)
@@ -288,40 +428,51 @@ enum AddressBarCommit {
 
     /// Loads what the field held at Return in the front tab of its window.
     private static func rescue(_ intent: Intent) {
-        let place = intent.thrownIn.first ?? "?"
-        guard let url = AddressBarIntent.destination(typed: intent.typed, engine: SafariChrome.profileSearchEngine) else {
+        guard let window = intent.window, window.isVisible || window.isMiniaturized else { return }
+        let place = intent.thrownIn.first ?? intent.unavailableSearchComponent
+            ?? (intent.confirmedSearch != nil ? "a confirmed search did not start" : "a typed website did not open")
+        guard let url = intent.confirmedSearch ?? intent.submittedWebsite ?? AddressBarIntent.destination(typed: intent.typed, engine: SafariChrome.profileSearchEngine) else {
             log.error("Safari's code threw after Return in an empty address bar (\(place, privacy: .public)): nothing to load")
             return
         }
         intent.rescued = url
         let shown = url.host ?? url.scheme ?? "?"
-        log.error("Safari's code threw after Return in the address bar (\(place, privacy: .public)): the profile's process loads what was asked itself (\(shown, privacy: .private))")
+        log.error("Recovering an address-bar navigation (\(place, privacy: .public)) to \(shown, privacy: .private)")
         rescues.append("\(place) → \(url.absoluteString)")
-        guard let window = intent.window else {
-            failedToLoad(place)
-            return
-        }
         let tab = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
         if let tab, SafariChrome.load(url, in: tab) {
             // Safari's own tab took it: if it does not start loading, its web view is told directly.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 MainActor.assumeIsolated {
-                    guard !started(intent) else { return }
-                    loadInPage(url, of: window, place: place)
+                    guard current === intent, !started(intent) else { return }
+                    loadInPage(url, for: intent, place: place)
                 }
             }
             return
         }
-        loadInPage(url, of: window, place: place)
+        loadInPage(url, for: intent, place: place)
     }
 
-    private static func loadInPage(_ url: URL, of window: NSWindow, place: String) {
-        guard let page = SafariChromeHost.frontPage(in: window) else {
+    private static func loadInPage(_ url: URL, for intent: Intent, place: String) {
+        Task { @MainActor in
+            for attempt in 0...8 {
+                guard current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
+                      !started(intent) else { return }
+                if let page = SafariChromeHost.frontPage(in: window) {
+                    page.load(URLRequest(url: url))
+                    return
+                }
+                // The start tab may still be attaching its web view.
+                if attempt < 8 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                } else if let selected = SafariTabs.tabs().first(where: { $0.window === window && $0.isSelected }),
+                          let page = SafariTabs.webView(of: selected.item) {
+                    page.load(URLRequest(url: url))
+                    return
+                }
+            }
             failedToLoad(place)
-            return
         }
-        page.load(URLRequest(url: url))
-        log.notice("The address bar's request was loaded in the front tab's web view")
     }
 
     /// Nothing could load what was asked: the window says so, never silence.

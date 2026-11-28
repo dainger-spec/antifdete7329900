@@ -163,7 +163,8 @@ runs as named). Since the items whose work is done outside the profile were take
   both, whichever Safari built.
 - **History › Home (⇧⌘H)** went to Safari's default home page, apple.com/startpage. It goes to the
   profile's start page (the owner's decision): Safari's own home page setting, in the process's
-  argument domain, which Safari's action reads; a profile without a start page has Safari's default.
+  argument domain, which Safari's action reads. Without a custom start page, a Google profile opens
+  Google and the other search engines open a blank page.
   Checked by the self-test.
 
 - **What Safari's chrome saves as its preferences** — its window's frame, toolbar, sidebar, favorites

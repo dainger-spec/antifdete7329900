@@ -377,7 +377,9 @@ final class BrowserSession {
     /// The profile's first windows at a start: the tabs it left open last time (`tabs`, Settings →
     /// Startup → restore tabs), window by window with the tab that was shown; without them, one
     /// window on the start page.
-    func openFirstWindows(restoring tabs: OpenTabs?, startURL: URL?) {
+    func openFirstWindows(restoring tabs: OpenTabs?) {
+        let startURL = configuration.effectiveStartURL
+        if SafariChromeHost.open(session: self, url: startURL, restoring: tabs) { return }
         guard let tabs, !tabs.windows.isEmpty else {
             openWindow(url: startURL)
             return

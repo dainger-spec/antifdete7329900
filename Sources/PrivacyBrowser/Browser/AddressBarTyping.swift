@@ -1,4 +1,5 @@
 import AppKit
+import BrowserCore
 import ObjCExceptions
 import WebKit
 
@@ -66,6 +67,261 @@ enum AddressBarTyping {
     /// then the composed text inserted), in the field editor, rather than typed key by key.
     static let composedPrefix = "ime:"
 
+    /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.
+    static func checkRecovery(in window: NSWindow, field: NSTextField) async -> (Bool, String) {
+        guard let page = SafariChromeHost.frontPage(in: window) else { return (false, "no page") }
+        let (clicked, clickDetail) = await clickWebSearch("lumenaqa", in: window, field: field)
+        let (earlyClick, earlyDetail) = await clickWebSearch("lumenearlyqa", in: window, field: field, interruptNativeClick: true)
+        let fixture = URL(string: "http://recovery.selftest.invalid/")!
+        page.loadHTMLString("<title>Pending image</title><img src='/pb-geo.json?delay=12'>", baseURL: fixture)
+        for _ in 0..<100 {
+            if page.title == "Pending image", page.isLoading { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard page.title == "Pending image", page.isLoading else { return (false, "the earlier page was not loading") }
+
+        func failedReturn(_ path: String, stopLoading: Bool = false) -> Bool {
+            window.makeFirstResponder(field)
+            guard let editor = AddressBarCommit.addressBarEditor(in: window) else { return false }
+            editor.string = fixture.appendingPathComponent(path).absoluteString
+            let before = AddressBarCommit.returns
+            let escaped = PBCatchException {
+                AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: SafariChrome.searchProviders) {
+                    if stopLoading { page.stopLoading() }
+                    NSException(name: NSExceptionName("PBAddressBarCheck"), reason: "Controlled search failure", userInfo: nil).raise()
+                }
+            }
+            return escaped == nil && AddressBarCommit.returns == before + 1
+        }
+        let notices = SafariChrome.noticesPresented
+        let before = AddressBarCommit.rescues.count
+        guard failedReturn("after-stop", stopLoading: true) else { return (false, "first Return was not caught") }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        let first = SafariChromeHost.frontPage(in: window)?.url?.lastPathComponent ?? ""
+        guard failedReturn("superseded"), failedReturn("latest") else { return (false, "successive Returns were not caught") }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        let last = SafariChromeHost.frontPage(in: window)?.url?.lastPathComponent ?? ""
+        let rescues = AddressBarCommit.rescues.dropFirst(before)
+        let query = "lumen confirmed search"
+        guard let results = WebAddress.searchURL(for: query, engine: .google) else { return (false, "no search URL") }
+        window.makeFirstResponder(nil)
+        AddressBarCommit.confirmSearch(results, text: query, in: window)
+        try? await Task.sleep(nanoseconds: 3_500_000_000)
+        let silent = SafariChromeHost.frontPage(in: window)?.url == results && AddressBarCommit.current?.rescued == results
+        let methods = AddressBarCommit.searchMethods(of: ChangedSearchController.self)
+        let compatibility = Dictionary(uniqueKeysWithValues: methods.map { (NSStringFromSelector(method_getName($0.0)), $0.1) })
+        let earlier = compatibility["_performWebSearchWithSearchString:windowPolicy:richSearchSuggestionEntityIDURLParameter:"]
+        let later = compatibility["_searchWebForString:withWindowPolicy:richSearchSuggestionEntityIDURLParameter:"]
+        let compatible = compatibility.count == 2 && earlier == .void && (later == .boolean || later == .char)
+        let provider = await checkUnavailableSearch(in: window, field: field, providers: nil, words: "lumen missing provider")
+        let template = await checkUnavailableSearch(in: window, field: field, providers: NSObject(), words: "lumen missing template")
+        let edited = await checkEditAfterSubmit(in: window, field: field)
+        let attached = await checkLatePage(configuration: page.configuration, url: fixture.appendingPathComponent("late-page"))
+        let address = await checkDroppedAddress("http://address.selftest.invalid/from-field?q=test",
+            expected: URL(string: "http://address.selftest.invalid/from-field?q=test")!, title: "PB proxied /from-field?q=test", in: window, field: field)
+        let domain = await checkDroppedAddress("example.com", expected: URL(string: "https://example.com/")!, in: window, field: field)
+        let focus = checkTypingNotice(in: window, field: field)
+        let passed = address && domain && focus && clicked && earlyClick && silent && compatible && provider && template && edited && attached && first == "after-stop" && last == "latest" && rescues.count == 2
+            && !rescues.contains { $0.hasSuffix("/superseded") } && SafariChrome.noticesPresented == notices
+        return (passed, "dropped address loaded through proxy: \(address); dropped bare domain opened as HTTPS: \(domain); typing notice check: \(focus); click: \(clickDetail); interrupted native click: \(earlyDetail); silent search recovered: \(silent); inherited search signature: \(compatible); search without provider: \(provider); search without template: \(template); newer edit preserved: \(edited); late tab: \(attached); after stopping the earlier load: \(first); after two Returns: \(last); rescues: \(rescues.joined(separator: ", "))")
+    }
+
+    /// Safari accepts Return without loading anything. The page served by the test proxy must
+    /// actually appear, including the original path and query.
+    private static func checkDroppedAddress(_ input: String, expected: URL, title: String? = nil, in window: NSWindow, field: NSTextField) async -> Bool {
+        guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window) else { return false }
+        editor.string = input
+        let before = AddressBarCommit.rescues.count
+        AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: SafariChrome.searchProviders) {}
+        for _ in 0..<120 {
+            if let page = SafariChromeHost.frontPage(in: window), page.url == expected, title == nil || page.title == title {
+                return WebAddress.isSameDocument(AddressBarCommit.current?.rescued, expected) && AddressBarCommit.rescues.count == before + 1
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
+    }
+
+    private class OlderSearchController: NSObject {
+        @objc(_performWebSearchWithSearchString:windowPolicy:richSearchSuggestionEntityIDURLParameter:)
+        func performSearch(_ query: NSString, policy: Int, detail: NSObject?) {}
+
+        @objc(_searchWebForString:withWindowPolicy:richSearchSuggestionEntityIDURLParameter:)
+        func search(_ query: NSString, policy: Int, detail: NSObject?) -> Bool { true }
+    }
+
+    private final class ChangedSearchController: OlderSearchController {
+        @objc(_searchWebForString:withWindowPolicy:punchoutDetails:)
+        func searchVariant(_ query: NSString, policy: Double, detail: NSObject?) {}
+    }
+
+    /// Safari declined the key before it could construct a search or tell its window controller.
+    private static func checkUnavailableSearch(in window: NSWindow, field: NSTextField, providers: NSObject?, words: String) async -> Bool {
+        guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window),
+              let expected = WebAddress.searchURL(for: words, engine: .google) else { return false }
+        let before = AddressBarCommit.rescues.count
+        editor.string = words
+        AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: providers) {}
+        for _ in 0..<90 {
+            if SafariChromeHost.frontPage(in: window)?.url == expected {
+                return AddressBarCommit.current?.rescued == expected && AddressBarCommit.rescues.count == before + 1
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let intent = AddressBarCommit.current
+        let detail = "missing provider check: editor still has the query=\(AddressBarCommit.addressBarEditor(in: window)?.string == words), "
+            + "original tab=\(intent?.page === SafariChromeHost.frontPage(in: window)), "
+            + "navigation observed=\(intent?.navigationStarted == true), recovery=\(intent?.rescued != nil), "
+            + "unavailable=\(intent?.unavailableSearchComponent ?? "none")"
+        FileHandle.standardError.write(Data((detail + "\n").utf8))
+        return false
+    }
+
+    /// Begin editing again while the previous search is waiting for its fallback.
+    private static func checkEditAfterSubmit(in window: NSWindow, field: NSTextField) async -> Bool {
+        guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window) else { return false }
+        editor.string = "change this search"
+        AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: nil) {}
+        guard let pending = AddressBarCommit.current else { return false }
+        for event in keyEvents("z", in: window) { window.sendEvent(event) }
+        try? await Task.sleep(nanoseconds: 2_900_000_000)
+        return pending.editedAfterSubmit && pending.rescued == nil
+    }
+
+    /// The recovery sees the search window first and its web view one layout later.
+    private static func checkLatePage(configuration: WKWebViewConfiguration, url: URL) async -> Bool {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 160),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.close() }
+        let page = WKWebView(frame: .zero, configuration: configuration)
+        let notices = SafariChrome.noticesPresented
+        AddressBarCommit.confirmSearch(url, text: "late page", in: window)
+        let event = ExceptionLog.EventContext(type: .keyDown, window: window, responder: nil)
+        let exception = NSException(name: .init("PBAddressBarCheck"), reason: "Controlled search failure", userInfo: nil)
+        ExceptionLog.onCaughtInRunLoop?(exception, event)
+        try? await Task.sleep(nanoseconds: 1_100_000_000)
+        window.contentView = page
+        for _ in 0..<40 {
+            if page.url == url { return SafariChrome.noticesPresented == notices }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
+    }
+
+    /// AppKit reports a typing failure and the field loses focus before Lumen decides whether
+    /// to put up the generic notice. An unrelated click must still produce its normal message.
+    private static func checkTypingNotice(in window: NSWindow, field: NSTextField) -> Bool {
+        guard let handle = ExceptionLog.onCaughtInRunLoop, window.makeFirstResponder(field),
+              let editor = AddressBarCommit.addressBarEditor(in: window) else { return false }
+        let original = SafariChrome.presentNotice
+        var notices: [String] = []
+        SafariChrome.presentNotice = { title, text in notices.append(title + " " + text) }
+        defer { SafariChrome.presentNotice = original }
+        let key = ExceptionLog.EventContext(type: .keyDown, window: window, responder: editor)
+        window.makeFirstResponder(nil)
+        let exception = NSException(name: .init("PBAddressBarCheck"), reason: "Controlled typing failure", userInfo: nil)
+        handle(exception, key)
+        let typingWasQuiet = notices.isEmpty
+        let click = ExceptionLog.EventContext(type: .leftMouseDown, window: window, responder: window.firstResponder)
+        handle(exception, click)
+        return typingWasQuiet && notices == [L("safari.unavailable.title") + " " + L("safari.unavailable.action")]
+    }
+
+    private static func clickWebSearch(_ query: String, in window: NSWindow, field: NSTextField, interruptNativeClick: Bool = false) async -> (Bool, String) {
+        let notices = SafariChrome.noticesPresented
+        let typing = await type(query, into: field, in: window, leaveText: true)
+        guard typing.field == query else { return (false, "field after typing: " + typing.field) }
+        func label(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == query { return field }
+            return view.subviews.lazy.compactMap { label(in: $0) }.first
+        }
+        func searchRow() -> (NSWindow, NSTextField)? {
+            for popup in NSApp.windows where popup.isVisible && String(describing: Swift.type(of: popup)).contains("CompletionListWindow") {
+                if let content = popup.contentView, let row = label(in: content) { return (popup, row) }
+            }
+            return nil
+        }
+        var row = searchRow()
+        for _ in 0..<30 where row == nil {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            row = searchRow()
+        }
+        guard let (popup, label) = row else { return (false, "no completion row matching the typed query") }
+        let point = label.convert(NSPoint(x: label.bounds.midX, y: label.bounds.midY), to: nil)
+        func post(_ kind: NSEvent.EventType, at location: NSPoint, time: TimeInterval) -> Bool {
+            guard let event = NSEvent.mouseEvent(with: kind, location: location, modifierFlags: [], timestamp: time,
+                windowNumber: popup.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: kind == .leftMouseUp ? 0 : 1) else { return false }
+            NSApp.postEvent(event, atStart: false)
+            return true
+        }
+        let searches = AddressBarCommit.searchesDone
+        if interruptNativeClick {
+            // Releasing outside must cancel the press. The same popup should still accept a fresh click.
+            let outside = NSPoint(x: -12, y: -12)
+            let start = ProcessInfo.processInfo.systemUptime
+            guard post(.leftMouseDown, at: point, time: start), post(.leftMouseDragged, at: outside, time: start + 0.001),
+                  post(.leftMouseUp, at: outside, time: start + 0.002) else { return (false, "no drag events") }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard popup.isVisible, AddressBarCommit.searchesDone == searches, SafariChrome.noticesPresented == notices else {
+                return (false, "releasing outside the search row did not cancel the click")
+            }
+        }
+        let down = ProcessInfo.processInfo.systemUptime
+        let up = down + 0.001
+        var faults = 0
+        // Interrupt just this test gesture at the popup window, before Safari can interpret it.
+        // Going through reportException uses the same path to the sheet as a native failure.
+        let selector = #selector(NSWindow.sendEvent(_:))
+        let cls: AnyClass = Swift.type(of: popup)
+        guard let method = class_getInstanceMethod(cls, selector) else { return (false, "no window event handler") }
+        let previous = method_getImplementation(method)
+        var replacement: IMP?
+        if interruptNativeClick {
+            typealias Send = @convention(c) (NSWindow, Selector, NSEvent) -> Void
+            let send = unsafeBitCast(previous, to: Send.self)
+            let block: @convention(block) (NSWindow, NSEvent) -> Void = { target, event in
+                if target === popup && event.type == .leftMouseDown && abs(event.timestamp - down) < 0.000_001 {
+                    faults += 1
+                    NSApp.reportException(NSException(name: .init("PBAddressBarCheck"), reason: "Controlled failure before the native search action", userInfo: nil))
+                    return
+                }
+                if target === popup && event.type == .leftMouseUp && abs(event.timestamp - up) < 0.000_001 { return }
+                send(target, selector, event)
+            }
+            let installed = imp_implementationWithBlock(block)
+            class_replaceMethod(cls, selector, installed, method_getTypeEncoding(method))
+            replacement = installed
+        }
+        defer {
+            if let replacement {
+                class_replaceMethod(cls, selector, previous, method_getTypeEncoding(method))
+                imp_removeBlock(replacement)
+            }
+        }
+        guard post(.leftMouseDown, at: point, time: down), post(.leftMouseUp, at: point, time: up) else { return (false, "no mouse event") }
+        for _ in 0..<60 {
+            if !popup.isVisible, let url = SafariChromeHost.frontPage(in: window)?.url,
+               AddressBarIntent.isResultsHost(url.host ?? "", of: .google),
+               URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "q", value: query)) == true,
+               AddressBarCommit.current?.confirmedSearch == WebAddress.searchURL(for: query, engine: .google),
+               AddressBarCommit.searchesDone == searches + 1, SafariChrome.noticesPresented == notices, faults == 0 {
+                return (true, interruptNativeClick ? "drag cancelled, chosen query opened once before the native failure" : "the chosen query opened once")
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let sheet = window.attachedSheet ?? NSApp.windows.first { $0.sheetParent != nil }
+        func containsText(_ view: NSView, _ text: String) -> Bool {
+            (view as? NSTextField)?.stringValue == text || view.subviews.contains { containsText($0, text) }
+        }
+        let exact = sheet?.contentView.map { containsText($0, L("safari.unavailable.title")) && containsText($0, L("safari.unavailable.action")) } ?? false
+        if exact, let sheet { sheet.sheetParent?.endSheet(sheet) }
+        let detail = "clicked query did not finish; native failures reached: \(faults), screenshot notice: \(exact), notices: \(SafariChrome.noticesPresented - notices)"
+        FileHandle.standardError.write(Data((detail + "\n").utf8))
+        return (false, detail)
+    }
+
     /// `leaveText`: the field is left editing with what was typed in it (a Return comes next).
     static func type(_ given: String, into field: NSTextField, in window: NSWindow, leaveText: Bool = false) async -> Report {
         var report = Report()
@@ -74,7 +330,7 @@ enum AddressBarTyping {
         report.typed = text
         window.makeFirstResponder(field)
         if let editor = field.currentEditor() as? NSTextView {
-            editor.string = ""
+            editor.selectAll(nil)
         }
         var thrown: [Thrown] = []
         let previous = ExceptionLog.onThrown

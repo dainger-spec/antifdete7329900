@@ -335,9 +335,7 @@ final class ProfileManager: ObservableObject {
             // A profile that is only being warmed up has no window yet: a launch now gives it one.
             if !session.hasVisibleWindow, openingWindow {
                 let tabs = restorableTabs(of: id, session.configuration)
-                if !SafariChromeHost.open(session: session, url: session.configuration.startURL, restoring: tabs) {
-                    session.openFirstWindows(restoring: tabs, startURL: session.configuration.startURL)
-                }
+                session.openFirstWindows(restoring: tabs)
                 presentCookieRecovery(id)
             }
             session.bringToFront()
@@ -595,9 +593,7 @@ final class ProfileManager: ObservableObject {
         if openingWindow {
             // The tabs it left open come back in either window (Settings → Startup → Restore tabs).
             let tabs = restorableTabs(of: id, configuration)
-            if !SafariChromeHost.open(session: session, url: configuration.startURL, restoring: tabs) {
-                session.openFirstWindows(restoring: tabs, startURL: configuration.startURL)
-            }
+            session.openFirstWindows(restoring: tabs)
         }
         // Cookies put back at this launch: said in its window, or told for the journal when it has none.
         presentCookieRecovery(id)

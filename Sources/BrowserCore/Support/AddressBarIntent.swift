@@ -17,6 +17,19 @@ public enum AddressBarIntent {
         return WebAddress.url(fromAddressBarInput: trimmed, engine: engine)
     }
 
+    /// A plain Return with no navigation can be retried for an identifiable website even when
+    /// Safari never classified the input. Leave search terms and other schemes to the field.
+    public static func website(typed text: String) -> URL? {
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = WebAddress.url(fromTypedAddress: input), let host = url.host, !host.isEmpty else { return nil }
+        let lower = input.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") { return url }
+        let authority = input.prefix { !"/?#".contains($0) }
+        guard !authority.hasSuffix(":"), url.scheme == "https", url.user == nil,
+              host.contains(".") || host.lowercased() == "localhost" else { return nil }
+        return url
+    }
+
     /// The names an engine's results pages are served under (Safari's own provider list may use a
     /// regional host): "google." matches www.google.com and www.google.ru.
     static func hostWords(of engine: SearchEngine) -> [String] {

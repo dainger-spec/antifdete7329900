@@ -123,12 +123,29 @@ final class FormatPolicyTests: XCTestCase {
     func testSettingsOfReleasedVersionsRead() throws {
         let configuration = try ProfileRepository.decodeConfiguration(Data(Self.releasedConfiguration.utf8))
         XCTAssertEqual(configuration.startURL, URL(string: "https://example.org/"))
+        XCTAssertEqual(configuration.effectiveStartURL, configuration.startURL)
         XCTAssertEqual(configuration.proxy?.host, "203.0.113.5")
         XCTAssertEqual(configuration.proxy?.port, 1080)
         XCTAssertEqual(configuration.proxy?.username, "u")
         XCTAssertEqual(configuration.timeZoneIdentifier, "Europe/Berlin")
         XCTAssertEqual(configuration.webRTCPolicy, .disabled)
         XCTAssertNil(configuration.searchEngine, "no engine named: the standard one")
+    }
+
+    func testFirstPageUsesGoogleOnlyForGoogleProfilesAndRespectsOverrides() throws {
+        let previous = try ProfileRepository.decodeConfiguration(Data("{}".utf8))
+        let google = URL(string: "https://www.google.com/")!
+        XCTAssertEqual(previous.effectiveStartURL, google)
+        for engine in SearchEngine.allCases {
+            var config = ProfileConfiguration(searchEngine: engine)
+            XCTAssertEqual(config.effectiveStartURL, engine == .google ? google : nil, engine.rawValue)
+            for override in ["about:blank", "https://example.org/start"] {
+                config.startURL = URL(string: override)
+                let read = try ProfileRepository.decodeConfiguration(JSONCoding.encoder.encode(config))
+                XCTAssertEqual(read.effectiveStartURL?.absoluteString, override)
+                XCTAssertEqual(read.searchEngine, engine)
+            }
+        }
     }
 
     /// A profile's search engine: one this build knows is read back; one only a later build knows

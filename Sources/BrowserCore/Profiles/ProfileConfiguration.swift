@@ -6,8 +6,11 @@ import Foundation
 /// Each field documents whether the app layer applies it through a native WebKit
 /// API (hard guarantee) or through an injected JavaScript shim (approximation).
 public struct ProfileConfiguration: Codable, Equatable, Sendable {
-    /// First page loaded when the profile launches. `nil` → blank page.
+    /// Custom first page, including an explicitly chosen about:blank.
     public var startURL: URL?
+
+    /// The first page of a visible profile when there are no tabs to restore.
+    public var effectiveStartURL: URL? { startURL ?? (searchEngine ?? .standard).defaultStartURL }
 
     /// NATIVE: `WKWebView.customUserAgent` — applied to the HTTP `User-Agent` header
     /// and `navigator.userAgent`. Other navigator properties (`platform`, `vendor`,

@@ -442,10 +442,11 @@ enum ProfileSessionHost {
         /// process has a window of its own, so a warm-up ending no longer quits it.
         private func openWindow(of session: BrowserSession, url: URL? = nil) {
             guard !isQuitting else { return } // this process is sealing its data and going
+            let address = showedWindow ? url : (url ?? session.configuration.effectiveStartURL)
             showedWindow = true
             if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
-            if !SafariChromeHost.open(session: session, url: url) {
-                session.openWindow(url: url)
+            if !SafariChromeHost.open(session: session, url: address) {
+                session.openWindow(url: address)
             }
             // Cookies its launch put back while it had no window (a warm-up's): said in this one.
             manager?.presentCookieRecovery(profileID)

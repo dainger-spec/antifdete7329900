@@ -1678,8 +1678,8 @@ final class SelfTest {
                   report.safariPreferences["UniversalSearchEnabled"] == "0"
                     && report.safariPreferences["AutoFillPasswords"] == "0",
                   "\(report.safariPreferences)")
-            check("Safari chrome: History › Home opens a blank page in a profile without a start page, not Apple's site",
-                  SafariChrome.homePage(for: ProfileConfiguration()) == "about:blank",
+            check("Safari chrome: History › Home opens Google in a profile without a custom start page",
+                  SafariChrome.homePage(for: ProfileConfiguration()) == "https://www.google.com/",
                   SafariChrome.homePage(for: ProfileConfiguration()))
             check("Safari chrome: Safari's home page, which History › Home opens, is the profile's start page",
                   report.safariPreferences[SafariChrome.homePageKey] == "http://start-\(run).\(domain)\(startPath)",

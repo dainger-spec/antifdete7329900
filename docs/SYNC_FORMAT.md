@@ -546,7 +546,7 @@ then failed left an empty vault that looked like a real one.
   change made in the editor, by "Never for This Website" and by removing a site from that list
   (not by what the browser stores itself, such as the proxy location). Saving the editor with
   nothing changed is no change. An older build drops the field (and `syncCookies`, which then
-  reads as on, `searchEngine`, which then reads as DuckDuckGo, the profile's `tags`, `notes`
+  reads as on, `searchEngine`, which then reads as Google, the profile's `tags`, `notes`
   and `avatar`, its `windowSize`, the `safariVersion` it names, `localRequests`,
   `languageOverride` and `localeSource`) when it rewrites a
   configuration, so its edit loses to one made by this build;
