@@ -337,11 +337,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             }
             // A request the guest made before, and never took: not this start's. The same for
             // the word that says the machine was woken.
-            try? FileManager.default.removeItem(at: shutdownRequestURL)
-            try? FileManager.default.removeItem(at: wokeURL)
+            try? VMShareFile.removeEntry(shutdownRequestURL)
+            try? VMShareFile.removeEntry(wokeURL)
             // Nor is a word to put the display to sleep: the window opens in sight. (A machine
             // woken with its display asleep has it woken by its script once the word is gone.)
-            try? FileManager.default.removeItem(at: files.screenSleep)
+            try? VMShareFile.removeEntry(files.screenSleep)
             // A saved state is used by this start or removed by it: never left beside a disk
             // that goes on without it.
             var (saved, refusal) = savedState()
@@ -749,18 +749,14 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     /// The word in the shared folder (`VMGuestSettings.screenSleepFileName`): there while the
-    /// display may sleep, gone when it is to be awake. The guest writes the folder too: what it left
-    /// in the word's place that is not a plain file goes first, and the word is made without
-    /// following a link.
+    /// display may sleep, gone when it is to be awake.
     private func leaveScreenSleepWord(_ asleep: Bool) {
         let url = files.screenSleep
         guard asleep else {
-            try? FileManager.default.removeItem(at: url)
+            try? VMShareFile.removeEntry(url)
             return
         }
-        if !VMShareFile.isRegularFile(url) { try? FileManager.default.removeItem(at: url) }
-        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        if descriptor >= 0 { close(descriptor) }
+        try? VMShareFile.write(Data(), to: url, stagingIn: files.directory)
     }
 
     /// What the guest said once asked: its display asleep — or left on, because the person's
@@ -882,6 +878,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         let transfer = VMClipboardTransfer(files: files)
         let statusURL = files.status
         let revision = request.settingsRevision
+        let board = NSPasteboard.general
+        let selectedChange = board.changeCount
         titleBar?.clipboardPending = true
         titleBar?.clipboardReceived = false
         clipboardTask = Task { @MainActor [weak self] in
@@ -901,13 +899,12 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 self.clipboardMessage("clipboardWait", "Wait for the guest to finish starting. If needed, shut it down and start it again.")
                 return
             }
-            let board = NSPasteboard.general
-            guard board.availableType(from: [.fileURL]) == nil, let value = board.string(forType: .string), !value.isEmpty else {
-                self.clipboardMessage("clipboardEmpty", "Copy some text on your Mac first.")
-                return
-            }
-            guard window.isKeyWindow, !self.stopping else { return }
             do {
+                let value = try VMClipboardTransfer.selectedText(at: selectedChange, changeCount: { board.changeCount }) {
+                    guard board.availableType(from: [.fileURL]) == nil else { return nil }
+                    return board.string(forType: .string)
+                }
+                guard window.isKeyWindow, !self.stopping else { return }
                 let id = try transfer.send(value)
                 defer { try? transfer.discard() }
                 for _ in 0..<40 {
@@ -925,6 +922,10 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 self.clipboardMessage("clipboardFailed", "The machine did not confirm the transfer. Please try again.")
             } catch is CancellationError {
                 return
+            } catch VMClipboardTransfer.Failure.changed {
+                self.clipboardMessage("clipboardChanged", "The clipboard changed. Click the transfer button again to send the current text.")
+            } catch VMClipboardTransfer.Failure.empty {
+                self.clipboardMessage("clipboardEmpty", "Copy some text on your Mac first.")
             } catch VMClipboardTransfer.Failure.tooLarge {
                 self.clipboardMessage("clipboardLimit", "Choose a shorter text (up to 64 KB).")
             } catch {
@@ -1171,9 +1172,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// A word of this wake's own in the shared folder: the boot script, which went on where it
     /// was, asks for the time when it finds one (the machine's clock is that of its sleep).
     private func tellTheGuestItWoke() {
-        if !VMShareFile.isRegularFile(wokeURL) { try? FileManager.default.removeItem(at: wokeURL) }
         let word = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        FileManager.default.createFile(atPath: wokeURL.path, contents: Data(word.utf8))
+        try? VMShareFile.write(Data(word.utf8), to: wokeURL, stagingIn: files.directory)
     }
 
     // MARK: Stopping
@@ -1317,9 +1317,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             HelperIO.emit(VMHelperEvent(kind: .notKept, message: problem.map { ($0 as NSError).localizedDescription },
                                         failure: problem.flatMap { VMFailureKind.of($0) }?.rawValue))
         }
-        try? FileManager.default.removeItem(at: shutdownRequestURL)
+        try? VMShareFile.removeEntry(shutdownRequestURL)
         screenSleepCheck?.cancel()
-        try? FileManager.default.removeItem(at: files.screenSleep)
+        try? VMShareFile.removeEntry(files.screenSleep)
         HelperIO.emit(VMHelperEvent(kind: .stopped, asleep: asleep))
         exit(0)
     }
@@ -1345,9 +1345,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         haltCover()
         window?.title = request.windowTitle + " — " + text("stopping", "shutting down…")
         titleBar?.status = text("stopping", "shutting down…")
-        // The guest writes the share too: a link left in the request's place goes, itself, first.
-        if !VMShareFile.isRegularFile(shutdownRequestURL) { try? FileManager.default.removeItem(at: shutdownRequestURL) }
-        FileManager.default.createFile(atPath: shutdownRequestURL.path, contents: Data())
+        try? VMShareFile.write(Data(), to: shutdownRequestURL, stagingIn: files.directory)
         // The boot script looks every two seconds and gives Safari up to ten to quit.
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self, !self.finished, machine.canRequestStop else { return }
@@ -1463,9 +1461,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         latencyPolling?.setVisible(false)
         reportTraffic()
         network?.stop()
-        try? FileManager.default.removeItem(at: shutdownRequestURL)
+        try? VMShareFile.removeEntry(shutdownRequestURL)
         screenSleepCheck?.cancel()
-        try? FileManager.default.removeItem(at: files.screenSleep)
+        try? VMShareFile.removeEntry(files.screenSleep)
         HelperIO.emit(VMHelperEvent(kind: .stopped))
         exit(0)
     }

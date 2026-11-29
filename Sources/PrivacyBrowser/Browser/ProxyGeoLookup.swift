@@ -191,10 +191,10 @@ enum ProxyGeoLookup {
         request.timeoutInterval = max(0.5, deadline.timeIntervalSinceNow)
         let asked = Date()
         do {
-            let (data, response) = try await session.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let answeredAfter = response is HTTPURLResponse ? Date().timeIntervalSince(asked) : nil
-            if status == 200, let location = ProxyLocation.parse(data, timeZoneKeyPath: service.timeZoneKeyPath,
+            let response = try await ProxyLookupResponse.read(request, in: session, limit: 64 * 1024)
+            let status = response.status ?? 0
+            let answeredAfter = response.status == nil ? nil : Date().timeIntervalSince(asked)
+            if let data = response.data, let location = ProxyLocation.parse(data, timeZoneKeyPath: service.timeZoneKeyPath,
                                                                  countryKeyPath: service.countryKeyPath,
                                                                  ipKeyPath: service.ipKeyPath, proxyEndpoint: endpoint) {
                 log.info("Proxy \(endpoint, privacy: .private) exits in \(location.timeZoneIdentifier, privacy: .private) (\(location.countryCode ?? "?", privacy: .private)) per \(service.url.host ?? "?", privacy: .public)")

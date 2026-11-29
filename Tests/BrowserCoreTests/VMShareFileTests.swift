@@ -45,6 +45,26 @@ final class VMShareFileTests: XCTestCase {
         XCTAssertEqual(try VMShareFile.read(empty).get(), "")
     }
 
+    func testPublishingReplacesAFileAndPreservesGuestDirectories() throws {
+        let share = folder.appendingPathComponent("share", isDirectory: true)
+        try FileManager.default.createDirectory(at: share, withIntermediateDirectories: false)
+        let target = share.appendingPathComponent("settings")
+        try VMShareFile.write(Data("first".utf8), to: target, stagingIn: folder)
+        try VMShareFile.write(Data("second".utf8), to: target, stagingIn: folder, executable: true)
+        XCTAssertEqual(try VMShareFile.read(target).get(), "second")
+        let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o755)
+        try VMShareFile.removeEntry(target)
+        try VMShareFile.removeEntry(target)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let note = target.appendingPathComponent("note.txt")
+        try Data("guest document".utf8).write(to: note)
+        XCTAssertThrowsError(try VMShareFile.write(Data(), to: target, stagingIn: folder))
+        XCTAssertThrowsError(try VMShareFile.removeEntry(target))
+        XCTAssertEqual(try VMShareFile.read(note).get(), "guest document")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["share"])
+    }
+
     func testWhatIsNotASmallRegularTextFileIsRefusedByItsKind() throws {
         XCTAssertEqual(refusal(VMShareFile.read(folder.appendingPathComponent("absent"))), .missing)
 

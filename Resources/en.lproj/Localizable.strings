@@ -3539,6 +3539,7 @@
 "vm.window.clipboardReady" = "Ready to paste ⌘V";
 "vm.window.clipboardTools" = "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.";
 "vm.window.clipboardWait" = "Wait for the guest to finish starting. If needed, shut it down and start it again.";
+"vm.window.clipboardChanged" = "The clipboard changed. Click the transfer button again to send the current text.";
 "vm.window.clipboardEmpty" = "Copy some text on your Mac first.";
 "vm.window.clipboardLimit" = "Choose a shorter text (up to 64 KB).";
 "vm.window.clipboardFailed" = "The machine did not confirm the transfer. Please try again.";

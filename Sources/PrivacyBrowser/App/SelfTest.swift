@@ -31,6 +31,7 @@ import WebKit
 final class SelfTest {
     private var failures = 0
     private var passes = 0
+    private var remainingGroupFilter = ProcessInfo.processInfo.environment["PB_SELFTEST_ONLY"].map { "," + $0 + "," }
     /// Whether a plain web view of this WebKit, without the rule list, sends an `<a ping>` (the
     /// ping checks' control); nil until measured.
     private var pingsSentWithoutRules: Bool?
@@ -233,6 +234,10 @@ final class SelfTest {
     /// skipped one again by name, and the exit code. A run with a check skipped on this machine is
     /// INCOMPLETE, not PASSED; under PB_SELFTEST_STRICT it fails, but for the expected ones.
     private func finish(timedOut: Bool = false) -> Int32 {
+        if !timedOut, let remainingGroupFilter {
+            let unknown = remainingGroupFilter.trimmingCharacters(in: CharacterSet(charactersIn: ","))
+            if !unknown.isEmpty { check("requested self-test groups exist", false, unknown) }
+        }
         let onMachine = skipped.filter { $0.place == .machine }
         let inBuild = skipped.count - onMachine.count
         let unexpected = onMachine.filter { Self.strict && !$0.expected }
@@ -431,8 +436,12 @@ final class SelfTest {
     /// by name with the error, and the self-test goes on. With `PB_SELFTEST_ONLY` set (group names,
     /// comma-separated), only those groups run: a measurement of one (scripts/aia_variants.py).
     private func group(_ name: String, _ body: () async throws -> Void) async {
-        if let only = ProcessInfo.processInfo.environment["PB_SELFTEST_ONLY"],
-           !only.split(separator: ",").contains(where: { $0 == name }) { return }
+        if var filter = remainingGroupFilter {
+            // Some group names themselves contain commas. Match the full name at its boundaries.
+            guard let match = filter.range(of: "," + name + ",") else { return }
+            filter.replaceSubrange(match, with: ",")
+            remainingGroupFilter = filter
+        }
         do {
             try await body()
         } catch {
@@ -3160,6 +3169,11 @@ final class SelfTest {
               bypassing.location?.timeZoneIdentifier == "America/Chicago"
                 && !bypassing.connections.isEmpty && bypassing.connections.allSatisfy { $0.port == httpPort },
               "\(bypassing.location?.timeZoneIdentifier ?? "nil"), connections \(bypassing.connections)")
+
+        lookUp(at: "/pb-geo.json?envelope=padded")
+        let padded = await ProxyGeoLookup.lookUp(proxy: stored.proxy, userAgent: "PrivacyBrowser self-test")
+        check("proxy location: an oversized lengthless reply counts as reachable and supplies no location",
+              padded.answered && padded.location == nil)
 
         var explicit = stored
         explicit.timeZoneIdentifier = "Asia/Tokyo"

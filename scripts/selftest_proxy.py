@@ -747,6 +747,11 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
         answer_json["country"] = params.get("country", answer_json["country"])
         time.sleep(min(float(params.get("delay", "0")), 30))
         body, content_type = json.dumps(answer_json).encode(), "application/json"
+        if params.get("envelope") == "padded":
+            # A valid JSON document with optional whitespace, sent without a length header.
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                         + body + b" " * (64 * 1024))
+            return
     elif plain_path == "/pb-targets.json":
         # Every request and tunnel seen, from `since` on (the self-test notes the count before it
         # acts, then reads what came after: which search engine a typed query went to).

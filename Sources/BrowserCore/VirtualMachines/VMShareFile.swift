@@ -74,6 +74,31 @@ public enum VMShareFile {
         return .success(text)
     }
 
+    /// Publish a complete host-owned file in the share. Only the final rename touches the
+    /// guest-writable directory. A directory at the destination keeps its contents.
+    public static func write(_ data: Data, to target: URL, stagingIn machineDirectory: URL, executable: Bool = false) throws {
+        let staged = machineDirectory.appendingPathComponent(".lumen-share-" + UUID().uuidString)
+        let fd = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { unlink(staged.path) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        guard fchmod(fd, executable ? 0o755 : 0o644) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try handle.close()
+        guard rename(staged.path, target.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    /// Guest markers are single directory entries. Cleanup must never recurse.
+    public static func removeEntry(_ target: URL) throws {
+        guard unlink(target.path) == 0 || errno == ENOENT else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     /// Whether there is a regular file at `url` itself — a symbolic link, even to one, is not.
     public static func isRegularFile(_ url: URL) -> Bool {
         var info = stat()

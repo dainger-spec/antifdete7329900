@@ -768,23 +768,19 @@ final class VMCenter: ObservableObject {
         try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
         for name in names where !name.hasPrefix(".") {
             let runs = name.hasSuffix(".command") || name.hasSuffix(".sh")
-            try Self.placeFresh(source.appendingPathComponent(name), at: share.appendingPathComponent(name), runs: runs)
+            try Self.placeFresh(source.appendingPathComponent(name), at: share.appendingPathComponent(name), stagingIn: library.base.directory, runs: runs)
         }
         // What an earlier setup said is not this one's.
-        try? FileManager.default.removeItem(at: library.base.status)
+        try? VMShareFile.removeEntry(library.base.status)
     }
 
     /// One of the tools, into a folder the guest reads: its bytes in a new file, not a copy of the
     /// file. A copy keeps the file's extended attributes, and in a Lumen downloaded from the
     /// internet those may be the download's quarantine — on which macOS in the machine would
     /// refuse to run "Install Lumen Tools" (or ask about it), with nothing of it from the internet.
-    static func placeFresh(_ source: URL, at target: URL, runs: Bool) throws {
+    static func placeFresh(_ source: URL, at target: URL, stagingIn directory: URL, runs: Bool) throws {
         let data = try Data(contentsOf: source)
-        try? FileManager.default.removeItem(at: target)
-        guard FileManager.default.createFile(atPath: target.path, contents: data,
-                                             attributes: [.posixPermissions: runs ? 0o755 : 0o644]) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: target.path])
-        }
+        try VMShareFile.write(data, to: target, stagingIn: directory, executable: runs)
     }
 
     // MARK: Profiles
@@ -1049,10 +1045,7 @@ final class VMCenter: ObservableObject {
         do {
             excludeFromBackups()
             try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
-            // The guest writes the share too: what it left in the settings' place that is not a
-            // plain file (a link) goes, itself, before the settings are written.
-            if !VMShareFile.isRegularFile(files.settings) { try? FileManager.default.removeItem(at: files.settings) }
-            try Data(VMGuestSettings(profile: profile).text.utf8).write(to: files.settings, options: .atomic)
+            try VMShareFile.write(Data(VMGuestSettings(profile: profile).text.utf8), to: files.settings, stagingIn: files.directory)
             // The boot script as this Lumen has it: a machine whose own is older takes it, so that a
             // later Lumen's settings need no visit to the base system. From the tools' folder, which
             // the machine is given read-only (tools 7 on take it from there only); and, for a
@@ -1061,14 +1054,14 @@ final class VMCenter: ObservableObject {
                FileManager.default.fileExists(atPath: script.path) {
                 try? FileManager.default.createDirectory(at: files.tools, withIntermediateDirectories: true)
                 for folder in [files.tools, files.share] {
-                    try? Self.placeFresh(script, at: folder.appendingPathComponent(VMGuestSettings.scriptFileName), runs: true)
+                    try? Self.placeFresh(script, at: folder.appendingPathComponent(VMGuestSettings.scriptFileName), stagingIn: files.directory, runs: true)
                 }
             }
             if profile.lumenWallpaper {
                 // Lumen's desktop picture for this machine's screen, drawn once and left where the
                 // boot script looks — beside the start, which takes the guest far longer.
-                let display = profile.display, share = files.share
-                Task.detached(priority: .userInitiated) { VMWallpaper.place(for: display, in: share) }
+                let display = profile.display
+                Task.detached(priority: .userInitiated) { VMWallpaper.place(for: display, in: files) }
             }
             var routed = profile
             routed.proxy = transport
@@ -1426,6 +1419,7 @@ final class VMCenter: ObservableObject {
          "clipboardReady": L("vm.window.clipboardReady"),
          "clipboardTools": L("vm.window.clipboardTools"),
          "clipboardWait": L("vm.window.clipboardWait"),
+         "clipboardChanged": L("vm.window.clipboardChanged"),
          "clipboardEmpty": L("vm.window.clipboardEmpty"),
          "clipboardLimit": L("vm.window.clipboardLimit"),
          "clipboardFailed": L("vm.window.clipboardFailed"),

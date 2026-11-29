@@ -9,7 +9,7 @@ import Glibc
 /// renames it into this guest’s share. No guest-provided path is ever opened for writing.
 public struct VMClipboardTransfer {
     public static let maximumBytes = 64 * 1024
-    public enum Failure: Error { case empty, tooLarge }
+    public enum Failure: Error { case empty, tooLarge, changed }
 
     private let offer: URL
     private let staging: URL
@@ -35,6 +35,15 @@ public struct VMClipboardTransfer {
             }
             throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
         }
+    }
+
+    /// A pasteboard provider may change even while it is supplying the selected text.
+    public static func selectedText(at selection: Int, changeCount: () -> Int, read: () -> String?) throws -> String {
+        guard changeCount() == selection else { throw Failure.changed }
+        let value = read()
+        guard changeCount() == selection else { throw Failure.changed }
+        guard let value, !value.isEmpty else { throw Failure.empty }
+        return value
     }
 
     public func send(_ text: String) throws -> UUID {

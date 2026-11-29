@@ -47,9 +47,9 @@ enum ProxyExitLookup {
             var request = URLRequest(url: endpoint)
             request.timeoutInterval = min(left, perEndpoint)
             do {
-                let (data, response) = try await session.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 200, let exit = ExitTrace.ipv4(in: String(decoding: data, as: UTF8.self)) {
+                let response = try await ProxyLookupResponse.read(request, in: session, limit: 8 * 1024)
+                let status = response.status ?? 0
+                if let data = response.data, let exit = ExitTrace.ipv4(in: String(decoding: data, as: UTF8.self)) {
                     return exit
                 }
                 log.notice("\(endpoint.host ?? "?", privacy: .public) gave no IPv4 exit through the proxy (HTTP \(status))")

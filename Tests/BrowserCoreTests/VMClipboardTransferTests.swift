@@ -3,6 +3,21 @@ import XCTest
 @testable import BrowserCore
 
 final class VMClipboardTransferTests: XCTestCase {
+    func testOnlyThePasteboardVersionSelectedByTheUserIsReadAndTransferred() throws {
+        var revision = 7
+        let selected = revision
+        let original = try VMClipboardTransfer.selectedText(at: selected, changeCount: { revision }) { "chosen" }
+        XCTAssertEqual(original, "chosen")
+        XCTAssertThrowsError(try VMClipboardTransfer.selectedText(at: selected, changeCount: { revision }) {
+            revision += 1
+            return "later"
+        }) { XCTAssertEqual($0 as? VMClipboardTransfer.Failure, .changed) }
+        XCTAssertThrowsError(try VMClipboardTransfer.selectedText(at: selected, changeCount: { revision }) {
+            XCTFail("A later pasteboard must not even be read")
+            return "later"
+        }) { XCTAssertEqual($0 as? VMClipboardTransfer.Failure, .changed) }
+    }
+
     func testCreationMigrationDuplicationAndLaunchRequireOptIn() throws {
         var profile = VMProfile(name: "Test")
         XCTAssertFalse(profile.allowsClipboardImport)
