@@ -3535,6 +3535,8 @@
 "vm.editor.error.start.more.many" = "At most %d more pages.";
 "vm.editor.clipboard" = "Allow pasting text from Mac";
 "vm.editor.clipboard.detail" = "Use Text from Mac in this machine’s window, then press ⌘V inside the machine to paste.";
+"vm.editor.clipboard.oldBase" = "Text transfer requires Lumen Tools 15 or later. Run Install Lumen Tools in the base system before starting the new VM for the first time.";
+"vm.editor.clipboard.oldGuest" = "This VM has older Lumen Tools. Text transfer is available with version 15 or later.";
 "vm.window.clipboard" = "Transfer Text from Mac";
 "vm.window.clipboardShort" = "Text from Mac";
 "vm.window.clipboardReady" = "Ready to paste ⌘V";

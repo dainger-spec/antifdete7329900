@@ -279,6 +279,8 @@ public enum VMSetupState: Equatable, Sendable {
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
     public static let version = 15
+    /// The first guest tools that accept a text transfer from the host.
+    public static let clipboardImportFrom = 15
     /// The first tools whose script says which step it is at and when the settings are in.
     public static let saysWhenReady = 13
     /// From this version on an installed boot script takes a newer copy of itself at a machine's

@@ -1320,6 +1320,12 @@ struct VMEditorView: View {
             note(L("vm.editor.tools.old"), warns: true)
         }
         EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: $allowsClipboardImport)
+        if allowsClipboardImport {
+            let installed = draft.isNew ? center.library.baseInfo()?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
+            if let installed, installed < VMGuestTools.clipboardImportFrom {
+                note(L(draft.isNew ? "vm.editor.clipboard.oldBase" : "vm.editor.clipboard.oldGuest"), warns: true)
+            }
+        }
     }
 
     // MARK: Its start

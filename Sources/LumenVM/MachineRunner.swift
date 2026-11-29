@@ -892,11 +892,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 self.clipboardTask = nil
             }
             guard window.isKeyWindow, window.attachedSheet == nil, !self.stopping else { return }
-            if let version = status?.toolsVersion, version < 15 {
+            if let version = status?.toolsVersion, version < VMGuestTools.clipboardImportFrom {
                 self.clipboardMessage("clipboardTools", "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.")
                 return
             }
-            guard status?.stage == .ready, revision != nil, status?.readyRevision == revision, (status?.toolsVersion ?? 0) >= 15 else {
+            guard status?.stage == .ready, revision != nil, status?.readyRevision == revision, (status?.toolsVersion ?? 0) >= VMGuestTools.clipboardImportFrom else {
                 self.clipboardMessage("clipboardWait", "Wait for the guest to finish starting. If needed, shut it down and start it again.")
                 return
             }

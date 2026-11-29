@@ -3535,6 +3535,8 @@
 "vm.editor.error.start.more.many" = "Не больше %d дополнительных страниц.";
 "vm.editor.clipboard" = "Разрешить вставку текста с Mac";
 "vm.editor.clipboard.detail" = "Кнопка «Текст с Mac» передаёт скопированный текст только в эту машину. Затем нажмите ⌘V внутри неё.";
+"vm.editor.clipboard.oldBase" = "Для передачи текста нужны Lumen Tools 15 или новее. Запустите Install Lumen Tools в базовой системе до первого запуска новой ВМ.";
+"vm.editor.clipboard.oldGuest" = "В этой ВМ установлены старые Lumen Tools. Передача текста станет доступна с версии 15.";
 "vm.window.clipboard" = "Передать текст с Mac";
 "vm.window.clipboardShort" = "Текст с Mac";
 "vm.window.clipboardReady" = "Можно вставлять ⌘V";
