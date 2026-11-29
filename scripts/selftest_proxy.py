@@ -1234,9 +1234,10 @@ def parse_socks_udp(datagram: bytes):
     return host, struct.unpack("!H", rest[:2])[0], rest[2:]
 
 
-def run_udp_association(relay: socket.socket, public_port: int) -> None:
+def run_udp_association(relay: socket.socket, public_port: int, control: socket.socket) -> None:
     """Every datagram the client sends through one association: STUN answered here, datagrams to
     another association's public address handed over, the rest dropped."""
+    dropped_first = False
     while True:
         try:
             datagram, client = relay.recvfrom(65536)
@@ -1273,7 +1274,16 @@ def run_udp_association(relay: socket.socket, public_port: int) -> None:
         if answer is not None:
             if host == "silent-stun.selftest.invalid":
                 continue
-            if host == "named-stun.selftest.invalid":
+            if host == "closed-stun.selftest.invalid":
+                try:
+                    control.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            if host == "retry-stun.selftest.invalid" and not dropped_first:
+                dropped_first = True
+                continue
+            if host in ("named-stun.selftest.invalid", "retry-stun.selftest.invalid"):
                 header = datagram[:len(datagram) - len(payload)]  # echo the request's domain and port
             else:
                 header = socks_udp_header(host if re.fullmatch(r"[0-9.]+", host) else UDP_PUBLIC_IP, port)
@@ -1319,7 +1329,7 @@ def handle_socks_udp(conn: socket.socket, listener: int = 0) -> None:
             UDP_ASSOCIATIONS[public_port] = (relay, None)
             UDP_STATS["associations"] += 1
         conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", relay.getsockname()[1]))
-        threading.Thread(target=run_udp_association, args=(relay, public_port), daemon=True).start()
+        threading.Thread(target=run_udp_association, args=(relay, public_port, conn), daemon=True).start()
         # The association lives as long as this connection (RFC 1928 §7).
         try:
             while conn.recv(64):

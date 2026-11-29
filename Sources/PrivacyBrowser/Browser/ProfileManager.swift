@@ -913,7 +913,8 @@ final class ProfileManager: ObservableObject {
     /// alone, for the relay to hold every allocation to it (`TunnelRoute.exit`). Internal for the
     /// self-test.
     static func proxyUDP(_ proxy: ProxySettings, userAgent: String) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
-        guard proxy.kind == .socks5, let port = UInt16(exactly: proxy.port) else { return (.unsupported, nil) }
+        guard proxy.kind == .socks5 else { return (.unsupported, nil) }
+        guard let port = UInt16(exactly: proxy.port), port != 0 else { return (.unknown, nil) }
         async let outcome = ProxyUDPCheck.run(proxy: SOCKSProxy(host: proxy.host, port: port,
                                                                 username: proxy.username, password: proxy.password))
         async let tcpExit = ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent)

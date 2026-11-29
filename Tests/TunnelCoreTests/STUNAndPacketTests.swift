@@ -113,6 +113,13 @@ final class SOCKS5Tests: XCTestCase {
         XCTAssertThrowsError(try SOCKS5.parseReplyHead([5, 7, 0, 1])) { error in
             XCTAssertEqual(error as? SOCKS5.Failure, .requestRefused(7))
         }
+        for header: [UInt8] in [[5, 7, 1, 1], [5, 7, 0, 0]] {
+            XCTAssertThrowsError(try SOCKS5.parseReplyHead(header)) { error in
+                guard case .malformed = error as? SOCKS5.Failure else {
+                    return XCTFail("A malformed reply cannot establish that UDP is unsupported")
+                }
+            }
+        }
         XCTAssertEqual(try SOCKS5.parseBoundAddress(atyp: 1, [10, 0, 0, 1, 0x1F, 0x90]),
                        .address(SocketAddress(ip: IPAddr("10.0.0.1")!, port: 8080)))
         XCTAssertEqual(try SOCKS5.parseBoundAddress(atyp: 3, [3, 97, 98, 99, 0, 80]), .name("abc", port: 80))
@@ -127,9 +134,20 @@ final class SOCKS5Tests: XCTestCase {
         XCTAssertEqual(unwrapped.payload, [1, 2, 3])
         let named = SOCKS5.wrapDatagram([9], to: .name("stun.example", port: 3478))
         XCTAssertEqual(Array(named[0..<5]), [0, 0, 0, 3, 12])
+        XCTAssertEqual(SOCKS5.unwrapDatagram(named)?.source, .name("stun.example", port: 3478))
         var fragment = wrapped
         fragment[2] = 1
         XCTAssertNil(SOCKS5.unwrapDatagram(fragment), "fragments are dropped")
         XCTAssertNil(SOCKS5.unwrapDatagram([0, 0, 0, 1, 1, 2]))
+    }
+
+    func testNumericPeerInDomainForm() throws {
+        for host in ["192.0.2.11", "2001:db8::11"] {
+            let packet = SOCKS5.wrapDatagram([5, 9], to: .name(host, port: 52000))
+            let received = try XCTUnwrap(SOCKS5.unwrapDatagram(packet))
+            XCTAssertEqual(received.source, .address(SocketAddress(ip: try XCTUnwrap(IPAddr(host)), port: 52000)))
+            XCTAssertEqual(received.payload, [5, 9])
+        }
+        XCTAssertNil(IPAddr("192.0.2.11\0tail"))
     }
 }

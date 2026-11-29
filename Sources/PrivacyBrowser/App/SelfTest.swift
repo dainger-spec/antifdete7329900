@@ -3641,6 +3641,14 @@ final class SelfTest {
             let silent = await ProxyUDPCheck.run(proxy: relay, timeout: 1, stunServers: ["silent-stun.selftest.invalid:3478"])
             let inconclusive = if case .inconclusive = silent { true } else { false }
             check("proxy checker, UDP: a silent association leaves UDP unconfirmed", inconclusive, String(describing: silent))
+            let closed = await ProxyUDPCheck.run(proxy: relay, stunServers: ["closed-stun.selftest.invalid:3478"])
+            let disconnected = if case .inconclusive = closed { true } else { false }
+            check("proxy checker, UDP: losing the control connection leaves support unconfirmed",
+                  disconnected, String(describing: closed))
+            let retried = await ProxyUDPCheck.run(proxy: relay, stunServers: ["retry-stun.selftest.invalid:3478"])
+            let recoveredIP = if case let .supported(egress) = retried { egress.ip.description } else { "" }
+            check("proxy checker, UDP: a fresh association recovers after the first domain-form STUN request is lost",
+                  recoveredIP == "203.0.113.77", String(describing: retried))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace")!]
             let wholeStarted = Date()
             let carries = await ProxyChecker.check(withUDP)

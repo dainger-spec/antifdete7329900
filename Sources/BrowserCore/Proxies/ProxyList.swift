@@ -45,7 +45,25 @@ public struct ProxyCheckResult: Codable, Equatable, Sendable {
     /// association and a STUN request through it, then the address its UDP leaves from against
     /// the one its pages leave from). Nil: not tried — an HTTP proxy, a dead one, or a check from a
     /// build before this.
-    public var udp: ProxyUDPSupport?
+    public var udp: ProxyUDPSupport? {
+        get {
+            // Older checks stored timeouts and explicit refusals alike as "unsupported".
+            if storedUDP == .unsupported, udpRefused != true { return .unknown }
+            return storedUDP
+        }
+        set {
+            storedUDP = newValue
+            udpRefused = newValue == .unsupported ? true : nil
+        }
+    }
+    private var storedUDP: ProxyUDPSupport?
+    private var udpRefused: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case checkedAt, failure, exitIP, countryCode, timeZoneIdentifier, latencyMilliseconds
+        case diagnosis, city, asn, organization, kindFinding, udpRefused
+        case storedUDP = "udp"
+    }
 
     /// What the list and a profile's card say of the proxy's UDP; nil when nothing is said.
     public var udpLabel: ProxyUDPLabel? {

@@ -18,6 +18,7 @@ public struct IPAddr: Hashable, Sendable, Codable, CustomStringConvertible {
 
     /// A literal: dotted IPv4, or IPv6 with or without brackets. Host names are not resolved.
     public init?(_ text: String) {
+        guard !text.utf8.contains(0) else { return nil }
         var literal = text
         if literal.hasPrefix("["), literal.hasSuffix("]") { literal = String(literal.dropFirst().dropLast()) }
         var v4 = [UInt8](repeating: 0, count: 4)

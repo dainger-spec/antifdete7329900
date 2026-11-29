@@ -118,7 +118,7 @@ enum ProxyChecker {
     static func udp(_ proxy: ProxySettings) async -> ProxyUDPSupport {
         // A relay's proxy's UDP goes through its relay's SOCKS5 UDP, as a launch's would (`ProxyRoutes`).
         guard let reach = ProxyRoutes.shared.connectable(proxy), reach.kind == .socks5,
-              let port = UInt16(exactly: reach.port) else { return .unsupported }
+              let port = UInt16(exactly: reach.port), port != 0 else { return .unknown }
         let outcome = await ProxyUDPCheck.run(proxy: SOCKSProxy(host: reach.host, port: port,
                                                                 username: reach.username, password: reach.password))
         switch outcome {

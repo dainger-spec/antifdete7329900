@@ -798,6 +798,26 @@ final class ProxyAssignmentTests: XCTestCase {
 }
 
 final class ProxyUDPLabelTests: XCTestCase {
+    func testRecheckingReplacesTheUDPBadgeAndTheVMRoute() {
+        let proxy = ProxySettings(kind: .socks5, host: "proxy.example", port: 1080)
+        let entry = ProxyListEntry(proxy: proxy)
+        var list = ProxyList(entries: [entry])
+        let checks: [(ProxyUDPSupport, ProxyUDPLabel, VMUDPRoute)] = [
+            (.supported, .supported, .throughProxy),
+            (.unknown, .unchecked, .unknown),
+            (.unsupported, .unsupported, .notCarried),
+            (.supported, .supported, .throughProxy),
+        ]
+        for (udp, label, route) in checks {
+            var result = ProxyCheckResult.alive(location: nil, latency: 0.1)
+            result.udp = udp
+            list.record(result, for: entry.id)
+            let kept = list.entry(entry.id)?.lastCheck
+            XCTAssertEqual(kept?.udpLabel, label)
+            XCTAssertEqual(VMUDPRoute.forProxy(proxy, check: kept), route)
+        }
+    }
+
     /// Each label follows what the check really found; nothing for a dead proxy or one
     /// whose UDP was not tried.
     func testTheLabelFollowsWhatTheCheckFound() {
@@ -826,5 +846,19 @@ final class ProxyUDPLabelTests: XCTestCase {
         result.udp = .unsupported
         let new = try JSONEncoder().encode(result)
         XCTAssertEqual(try JSONDecoder().decode(ProxyCheckResult.self, from: new).udp, .unsupported)
+    }
+
+    func testALegacyNegativeUDPCheckNeedsConfirmation() throws {
+        let data = Data(#"{"checkedAt":0,"exitIP":"192.0.2.3","udp":"unsupported"}"#.utf8)
+        var result = try JSONDecoder().decode(ProxyCheckResult.self, from: data)
+        XCTAssertEqual(result.udpLabel, .unchecked)
+        XCTAssertEqual(result.exitIP, "192.0.2.3")
+        let proxy = ProxySettings(kind: .socks5, host: "proxy.example", port: 1080)
+        XCTAssertEqual(VMUDPRoute.forProxy(proxy, check: result), .unknown)
+        let pending = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONEncoder().encode(result))
+        XCTAssertEqual(pending.udp, .unknown)
+        result.udp = .unsupported
+        let confirmed = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONEncoder().encode(result))
+        XCTAssertEqual(confirmed.udpLabel, .unsupported)
     }
 }

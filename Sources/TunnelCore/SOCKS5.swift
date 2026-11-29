@@ -65,9 +65,9 @@ public enum SOCKS5 {
     /// The fixed part of a reply: VER, REP, RSV, ATYP. The caller then reads `addressLength(atyp:)`
     /// more bytes (for a name, the first of them is the name's length) and the 2-byte port.
     public static func parseReplyHead(_ head: [UInt8]) throws -> UInt8 {
-        guard head.count == 4, head[0] == version else { throw Failure.malformed("reply") }
-        guard head[1] == 0 else { throw Failure.requestRefused(head[1]) }
+        guard head.count == 4, head[0] == version, head[2] == 0 else { throw Failure.malformed("reply") }
         guard [1, 3, 4].contains(head[3]) else { throw Failure.malformed("address type \(head[3])") }
+        guard head[1] == 0 else { throw Failure.requestRefused(head[1]) }
         return head[3]
     }
 
@@ -91,7 +91,12 @@ public enum SOCKS5 {
     public static func unwrapDatagram(_ datagram: [UInt8]) -> (source: ProxyDestination, payload: [UInt8])? {
         guard datagram.count >= 4, datagram[0] == 0, datagram[1] == 0, datagram[2] == 0 else { return nil }
         guard let (source, used) = decodeAddress(atyp: datagram[3], datagram, at: 4) else { return nil }
-        return (source, Array(datagram[(4 + used)...]))
+        let payload = Array(datagram[(4 + used)...])
+        // Some relays send a peer's numeric IP as an ATYP 3 string, even after setup.
+        if case let .name(name, port) = source, let ip = IPAddr(name) {
+            return (.address(SocketAddress(ip: ip, port: port)), payload)
+        }
+        return (source, payload)
     }
 
     // MARK: Addresses
