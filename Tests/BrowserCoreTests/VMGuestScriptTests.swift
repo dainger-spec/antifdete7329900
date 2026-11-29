@@ -41,7 +41,7 @@ final class VMGuestScriptTests: XCTestCase {
 
     /// The commands the script calls and what stands for each: the real tool where it only reads
     /// or works on the test's own files, a recorder where it would change a system.
-    private static let passedOn = ["sed", "head", "ls", "mkdir", "cksum", "cut", "tr", "cp", "chmod", "rm", "mv", "mktemp", "grep"]
+    private static let passedOn = ["sed", "head", "ls", "mkdir", "cksum", "cut", "tr", "cp", "chmod", "rm", "mv", "mktemp", "grep", "perl"]
     private static let recorded = ["defaults", "scutil", "systemsetup", "osascript", "open", "killall", "shutdown", "chown", "ln",
                                    "mount", "mount_virtiofs", "sysadminctl", "pmset", "mdutil", "softwareupdate", "sntp",
                                    "caffeinate"]

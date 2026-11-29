@@ -207,6 +207,7 @@ struct HTTPConnectHandshake: ProxyHandshake {
     private let credentials: ProxyCredentials?
     private var buffer: [UInt8] = []
     private var done = false
+    private var remainingHeaderBytes = maximumHeaderBytes
 
     init(target: ProxyTarget, credentials: ProxyCredentials?) {
         self.target = target
@@ -227,19 +228,26 @@ struct HTTPConnectHandshake: ProxyHandshake {
     mutating func receive(_ bytes: [UInt8]) -> ProxyHandshakeStep {
         guard !done else { return .failed(.malformedReply) }
         // The end of the headers may straddle two reads: look again from three bytes back.
-        let searchFrom = max(buffer.count - 3, 0)
+        var searchFrom = max(buffer.count - 3, 0)
         buffer += bytes
-        guard let end = Self.endOfHeaders(buffer, from: searchFrom) else {
-            guard buffer.count <= Self.maximumHeaderBytes else {
-                done = true
-                return .failed(.malformedReply)
+        while true {
+            guard let end = Self.endOfHeaders(buffer, from: searchFrom) else {
+                if buffer.count < remainingHeaderBytes { return .needMore }
+                break
             }
-            return .needMore
+            guard end <= remainingHeaderBytes, let status = Self.status(buffer) else { break }
+            if (100..<200).contains(status), status != 101 {
+                buffer.removeFirst(end)
+                remainingHeaderBytes -= end
+                searchFrom = 0
+                continue
+            }
+            done = true
+            guard (200..<300).contains(status) else { return .failed(.refused(status)) }
+            return .established(leftover: Array(buffer[end...]))
         }
         done = true
-        guard let status = Self.status(buffer) else { return .failed(.malformedReply) }
-        guard (200..<300).contains(status) else { return .failed(.refused(status)) }
-        return .established(leftover: Array(buffer[end...]))
+        return .failed(.malformedReply)
     }
 
     /// The index just after the first CR LF CR LF at or after `from`.

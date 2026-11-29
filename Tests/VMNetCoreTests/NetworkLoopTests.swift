@@ -898,6 +898,25 @@ final class NetworkLoopTests: XCTestCase {
 
     // MARK: - The proxy's address
 
+    func testConcurrentConnectionsEachTryEveryProxyAddressOnce() {
+        let addresses = (1...3).map { SocketEndpoint.ipv4(UInt32($0), port: 1080) }
+        var snapshot = ProxyResolver.Snapshot(addresses: addresses, preferredIndex: 2, isResolving: false,
+                                               failure: nil, answerCount: 1)
+        var earlier = ProxyResolver.AddressAttempts(snapshot)
+        XCTAssertEqual(earlier.next()?.address, .ipv4(3))
+
+        // Another connection succeeds on the first address while the earlier one is waiting.
+        snapshot.preferredIndex = 0
+        var later = ProxyResolver.AddressAttempts(snapshot)
+        XCTAssertEqual(later.next()?.address, .ipv4(1))
+        XCTAssertEqual(earlier.next()?.address, .ipv4(1))
+        XCTAssertEqual(earlier.next()?.address, .ipv4(2))
+        XCTAssertFalse(earlier.hasNext)
+        XCTAssertNil(earlier.next())
+        XCTAssertEqual(later.next()?.address, .ipv4(2))
+        XCTAssertEqual(later.next()?.address, .ipv4(3))
+    }
+
     func testAnAddressWrittenOutNeedsNoResolver() {
         let resolver = ProxyResolver(host: "127.0.0.1", port: 1080)
         let snapshot = resolver.snapshot
@@ -931,7 +950,11 @@ final class NetworkLoopTests: XCTestCase {
         // The answer is good until a connection fails.
         resolver.resolveIfNeeded(now: 200) { answers.update { $0 += 1 } }
         XCTAssertFalse(resolver.snapshot.isResolving)
-        resolver.connectionSucceeded(index: 0)
+        var oldAttempts = ProxyResolver.AddressAttempts(resolver.snapshot)
+        XCTAssertNotNil(oldAttempts.next())
+        // Some systems have both IPv4 and IPv6 answers for localhost.
+        if oldAttempts.hasNext { _ = oldAttempts.next() }
+        resolver.connectionSucceeded(oldAttempts)
         resolver.connectionFailed()
         // Then it is looked up again — but not within two seconds of the last lookup — and the
         // old answer stays in use meanwhile.
@@ -943,6 +966,9 @@ final class NetworkLoopTests: XCTestCase {
         XCTAssertEqual(answers.value, 2)
         XCTAssertEqual(resolver.snapshot.answerCount, 2)
         XCTAssertFalse(resolver.snapshot.addresses.isEmpty)
+        // A connection opened against the old DNS answer finishes late.
+        resolver.connectionSucceeded(oldAttempts)
+        XCTAssertEqual(resolver.snapshot.preferredIndex, 0)
     }
 
     // MARK: - The log

@@ -7,6 +7,9 @@ import SwiftUI
 /// a network that does not work.
 public final class MachineTitleBarModel: ObservableObject {
     public let name: String
+    public var importClipboard: (() -> Void)?
+    @Published public var clipboardPending = false
+    @Published public var clipboardReceived = false
     public let bar: VMHelperRequest.WindowBar
     /// The words (`VMHelperRequest.texts`, the keys `bar.…`); English where one is missing.
     public let texts: [String: String]
@@ -72,6 +75,24 @@ public struct MachineTitleBar: View {
             latency
             udp
             traffic
+            if let transfer = model.importClipboard {
+                let label = model.text("clipboard", "Transfer Text from Mac")
+                Button(action: transfer) {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.clipboardReceived ? "checkmark" : "clipboard")
+                        Text(verbatim: model.clipboardReceived ? model.text("clipboardReady", "Ready to paste") :
+                             model.text("clipboardShort", "Text from Mac"))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 7)
+                    .frame(height: 21)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.clipboardPending)
+                .help(label)
+                .accessibilityLabel(label)
+            }
         }
         .font(.system(size: 11.5))
         .foregroundStyle(Self.secondary)

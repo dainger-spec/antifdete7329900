@@ -1029,8 +1029,11 @@
 "proxies.origin.service.short" = "From the service";
 "proxies.udp.supported" = "UDP works";
 "proxies.udp.unsupported" = "No UDP";
-"proxies.udp.unchecked" = "UDP not checked";
-"proxies.udp.supported.help" = "WebRTC goes through the proxy.";
+"proxies.udp.unchecked" = "UDP unconfirmed";
+"proxies.udp.elsewhere" = "UDP · different IP";
+"proxies.udp.exitUnknown" = "UDP · IP unverified";
+"proxies.udp.exitUnknown.help" = "UDP answered. The TCP exit IP could not be verified.";
+"proxies.udp.supported.help" = "UDP answered with the same exit IP as TCP.";
 "proxies.udp.unsupported.help" = "The proxy doesn't carry UDP — WebRTC won't work with it.";
 "proxies.udp.elsewhere.help" = "UDP leaves from another address — WebRTC won't work with this proxy.";
 "proxies.udp.unchecked.help" = "UDP couldn't be checked. Check the proxy again.";
@@ -2012,6 +2015,9 @@
 
 /* The Profiles window's inspector: the selected profile at a glance */
 "inspector.title" = "Profile panel";
+"inspector.note" = "Note";
+"inspector.note.more" = "Show more";
+"inspector.note.less" = "Show less";
 "inspector.show" = "Show the profile panel";
 "inspector.hide" = "Hide the profile panel";
 "inspector.failed.open" = "Open the check";
@@ -3157,6 +3163,8 @@
 "vm.error.limit.detail" = "Shut one of those running down, and this one will start.";
 "vm.error.baseOpen" = "Close the base system first";
 "vm.error.baseOpen.detail" = "A new machine's disk is made from its disk.";
+"vm.error.proxyChanged" = "Proxy settings changed";
+"vm.error.proxyChanged.detail" = "Start the machine again to check the new connection.";
 "vm.error.proxyDown" = "The proxy does not answer";
 "vm.error.proxyDown.detail" = "The machine was not started: without its proxy it would reach nothing. Check the proxy in the Proxies section.";
 "vm.error.proxyFailed" = "The machine was not started: its proxy did not pass the check, and the machine would reach nothing.";
@@ -3524,6 +3532,16 @@
 "vm.editor.start.more.note" = "One address a line, up to %d: each opens in a tab of its own after the first.";
 "vm.editor.error.start.more" = "“%@” is not a page's address.";
 "vm.editor.error.start.more.many" = "At most %d more pages.";
+"vm.editor.clipboard" = "Allow pasting text from Mac";
+"vm.editor.clipboard.detail" = "Use Text from Mac in this machine’s window, then press ⌘V inside the machine to paste.";
+"vm.window.clipboard" = "Transfer Text from Mac";
+"vm.window.clipboardShort" = "Text from Mac";
+"vm.window.clipboardReady" = "Ready to paste ⌘V";
+"vm.window.clipboardTools" = "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.";
+"vm.window.clipboardWait" = "Wait for the guest to finish starting. If needed, shut it down and start it again.";
+"vm.window.clipboardEmpty" = "Copy some text on your Mac first.";
+"vm.window.clipboardLimit" = "Choose a shorter text (up to 64 KB).";
+"vm.window.clipboardFailed" = "The machine did not confirm the transfer. Please try again.";
 "vm.editor.fullScreen" = "Open full screen";
 "vm.editor.fullScreen.detail" = "The machine's window takes this Mac's whole screen when it starts.";
 "vm.tools.old" = "The base system has old Lumen tools";

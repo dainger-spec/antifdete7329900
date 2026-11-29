@@ -167,7 +167,7 @@ final class SOCKS5UDPRelay: PeerRelay {
                 guard let self else { return }
                 let atyp: UInt8
                 do { atyp = try SOCKS5.parseReplyHead(head) } catch {
-                    self.fail(RelayError.proxy("UDP ASSOCIATE refused: \(error)"))
+                    self.fail(error)
                     return
                 }
                 if let length = SOCKS5.addressLength(atyp: atyp) {
@@ -256,8 +256,8 @@ final class SOCKS5UDPRelay: PeerRelay {
     private func receive() {
         udp?.receiveMessage { [weak self] data, _, _, error in
             guard let self, self.state != .closed else { return }
-            if let data, let datagram = SOCKS5.unwrapDatagram([UInt8](data)), case let .address(peer) = datagram.source {
-                self.deliver(datagram.payload, from: peer)
+            if let data, let datagram = SOCKS5.unwrapDatagram([UInt8](data)) {
+                self.deliver(datagram.payload, from: datagram.source)
             }
             if let error {
                 self.fail(RelayError.proxy("relay flow: \(error)"))
@@ -280,9 +280,11 @@ final class SOCKS5UDPRelay: PeerRelay {
         }
     }
 
-    private func deliver(_ payload: [UInt8], from peer: SocketAddress) {
+    private func deliver(_ payload: [UInt8], from source: ProxyDestination) {
         switch state {
         case .probing:
+            // Some relays echo the STUN server's name in the SOCKS header. The transaction
+            // identifies the response and the mapped address is inside it. No DNS lookup is needed.
             for probe in probes {
                 if let mapped = probe.mappedAddress(in: payload) {
                     guard mapped.family == family else { continue }
@@ -294,7 +296,7 @@ final class SOCKS5UDPRelay: PeerRelay {
                 }
             }
         case .ready:
-            onReceive(peer, payload)
+            if case let .address(peer) = source { onReceive(peer, payload) }
         default:
             break
         }

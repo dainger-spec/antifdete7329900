@@ -9,8 +9,10 @@ public enum ProxyUDPCheck {
     public enum Outcome: Equatable, Sendable {
         /// The proxy relays UDP; `egress` is where its UDP leaves for the Internet.
         case supported(egress: SocketAddress)
-        /// UDP ASSOCIATE refused, the proxy unreachable, or no STUN answer through the association.
+        /// The proxy explicitly reported that it does not support UDP ASSOCIATE.
         case unsupported(reason: String)
+        /// A transport error, a closed association, or no verifiable STUN reply.
+        case inconclusive(reason: String)
     }
 
     /// At most `timeout` for the handshake and the probe together (the relay's own six seconds of
@@ -28,10 +30,12 @@ public enum ProxyUDPCheck {
                 check.relay = factory.openRelay(for: route, family: .v4, onReady: { result in
                     switch result {
                     case .success(let egress): check.finish(.supported(egress: egress))
-                    case .failure(let error): check.finish(.unsupported(reason: String(describing: error)))
+                    case .failure(SOCKS5.Failure.requestRefused(7)):
+                        check.finish(.unsupported(reason: "UDP ASSOCIATE command not supported"))
+                    case .failure(let error): check.finish(.inconclusive(reason: String(describing: error)))
                     }
                 }, onReceive: { _, _ in }, onClosed: {
-                    check.finish(.unsupported(reason: "the proxy closed the association"))
+                    check.finish(.inconclusive(reason: "the proxy closed the association"))
                 })
                 // A relay that failed before `openRelay` returned has called back already.
                 if check.isFinished { check.relay?.close() }

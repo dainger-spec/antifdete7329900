@@ -161,8 +161,7 @@ final class Flow {
     var deadline: Double
     /// When this attempt at one of the proxy's addresses is given up for the next.
     var attemptDeadline = Double.infinity
-    var attempts = 0
-    var addressIndex = 0
+    var addresses: ProxyResolver.AddressAttempts?
     var lastError = "no address"
     var outgoing: [UInt8] = []
     var outgoingSent = 0
@@ -823,19 +822,14 @@ final class NetworkLoop: @unchecked Sendable {
     /// Tries the proxy's next address: the one that worked last first, then the others in turn.
     private func connectNext(_ flow: Flow, _ now: Double) {
         guard let resolver else { return }
-        let snapshot = resolver.snapshot
-        let count = snapshot.addresses.count
-        while flow.attempts < count {
-            let index = (snapshot.preferredIndex + flow.attempts) % count
-            flow.attempts += 1
-            let address = snapshot.addresses[index]
+        if flow.addresses == nil { flow.addresses = .init(resolver.snapshot) }
+        while let address = flow.addresses?.next() {
             let descriptor = Sys.streamSocket(family: address.family)
             guard descriptor >= 0 else {
                 flow.lastError = Sys.describe(errno)
                 continue
             }
             let status = Sys.connect(descriptor, to: address)
-            flow.addressIndex = index
             if status == 0 {
                 flow.descriptor = descriptor
                 connected(flow, now)
@@ -844,7 +838,7 @@ final class NetworkLoop: @unchecked Sendable {
             if status == EINPROGRESS || status == EINTR {
                 flow.descriptor = descriptor
                 flow.phase = .connecting
-                flow.attemptDeadline = flow.attempts < count ? min(flow.deadline, now + options.attemptTimeout) : flow.deadline
+                flow.attemptDeadline = flow.addresses?.hasNext == true ? min(flow.deadline, now + options.attemptTimeout) : flow.deadline
                 noteDeadline(flow.attemptDeadline)
                 return
             }
@@ -855,7 +849,8 @@ final class NetworkLoop: @unchecked Sendable {
     }
 
     private func connected(_ flow: Flow, _ now: Double) {
-        resolver?.connectionSucceeded(index: flow.addressIndex)
+        if let addresses = flow.addresses { resolver?.connectionSucceeded(addresses) }
+        flow.addresses = nil
         flow.phase = .handshaking
         flow.attemptDeadline = .infinity
         apply(flow.handshake.begin(), to: flow, now)
@@ -1339,19 +1334,14 @@ extension NetworkLoop {
     /// Tries the proxy's next address, as a connection does: the one that worked last first.
     private func connectAssociation(_ association: UDPAssociation, _ now: Double) {
         guard let resolver else { return }
-        let snapshot = resolver.snapshot
-        let count = snapshot.addresses.count
-        while association.attempts < count {
-            let index = (snapshot.preferredIndex + association.attempts) % count
-            association.attempts += 1
-            let address = snapshot.addresses[index]
+        if association.addresses == nil { association.addresses = .init(resolver.snapshot) }
+        while let address = association.addresses?.next() {
             let descriptor = Sys.streamSocket(family: address.family)
             guard descriptor >= 0 else {
                 association.lastError = Sys.describe(errno)
                 continue
             }
             let status = Sys.connect(descriptor, to: address)
-            association.addressIndex = index
             if status == 0 {
                 association.control = descriptor
                 associationConnected(association, now)
@@ -1360,7 +1350,7 @@ extension NetworkLoop {
             if status == EINPROGRESS || status == EINTR {
                 association.control = descriptor
                 association.phase = .connecting
-                association.attemptDeadline = association.attempts < count
+                association.attemptDeadline = association.addresses?.hasNext == true
                     ? min(association.deadline, now + options.attemptTimeout) : association.deadline
                 noteDeadline(association.attemptDeadline)
                 return
@@ -1372,7 +1362,8 @@ extension NetworkLoop {
     }
 
     private func associationConnected(_ association: UDPAssociation, _ now: Double) {
-        resolver?.connectionSucceeded(index: association.addressIndex)
+        if let addresses = association.addresses { resolver?.connectionSucceeded(addresses) }
+        association.addresses = nil
         association.phase = .handshaking
         association.attemptDeadline = .infinity
         applyAssociation(association.handshake.begin(), to: association, now)

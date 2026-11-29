@@ -798,12 +798,12 @@ final class ProxyAssignmentTests: XCTestCase {
 }
 
 final class ProxyUDPLabelTests: XCTestCase {
-    /// Three things said, each from what the check really found; nothing for a dead proxy or one
+    /// Each label follows what the check really found; nothing for a dead proxy or one
     /// whose UDP was not tried.
     func testTheLabelFollowsWhatTheCheckFound() {
         let expected: [ProxyUDPSupport: ProxyUDPLabel] = [
-            .supported: .supported, .unsupported: .unsupported, .elsewhere: .unsupported,
-            .unknown: .unchecked, .exitUnknown: .unchecked,
+            .supported: .supported, .unsupported: .unsupported, .elsewhere: .elsewhere,
+            .unknown: .unchecked, .exitUnknown: .exitUnknown,
         ]
         for udp in ProxyUDPSupport.allCases {
             var alive = ProxyCheckResult.alive(location: nil, latency: 0.1)

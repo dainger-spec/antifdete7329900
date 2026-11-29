@@ -117,6 +117,7 @@ final class ProxyProbeTests: XCTestCase {
         let diagnosis = probe.runNow(proxy(.httpConnect, server))
         XCTAssertEqual(diagnosis.verdict, .works)
         XCTAssertEqual(diagnosis.kinds, [.socks5])
+        XCTAssertEqual(diagnosis.transport(for: proxy(.httpConnect, server)), proxy(.socks5, server))
         XCTAssertEqual(diagnosis.authentication, .notRequired)
         XCTAssertEqual(diagnosis.latencyAttempts, 3)
         XCTAssertEqual(diagnosis.latencies.count, 3, "\(diagnosis)")
@@ -165,6 +166,7 @@ final class ProxyProbeTests: XCTestCase {
         let works = probe.runNow(proxy(.socks5, open))
         XCTAssertEqual(works.verdict, .works)
         XCTAssertEqual(works.kinds, [.httpConnect])
+        XCTAssertEqual(works.transport(for: proxy(.socks5, open)), proxy(.httpConnect, open))
         XCTAssertEqual(works.answer, "HTTP/1.1 200 Connection Established")
         XCTAssertTrue(open.httpTargets.allSatisfy { $0 == "geo.probe.invalid:443" }, "\(open.httpTargets)")
 
@@ -191,6 +193,132 @@ final class ProxyProbeTests: XCTestCase {
         let webServer = try FakeProxyServer(.http(login: nil, status: 405))
         defer { webServer.stop() }
         XCTAssertEqual(probe.runNow(proxy(.httpConnect, webServer)).verdict, .notAProxy)
+    }
+
+    func testSingleSampleReusesTheReachabilityConnectionForEitherPreferredProtocol() throws {
+        for kind: ProxySettings.Kind in [.socks5, .httpConnect] {
+            let server = try FakeProxyServer(.mixed)
+            defer { server.stop() }
+            var check = probe
+            check.latencySamples = 1
+            let result = check.runNow(proxy(kind, server))
+            XCTAssertEqual(result.verdict, .works)
+            XCTAssertEqual(result.kinds.first, kind)
+            XCTAssertEqual(result.latencies.count, 1)
+            XCTAssertEqual(server.acceptedConnections, 2)
+        }
+    }
+
+    func testQuickRefusalAllowsTheWorkingProtocolItsNormalDeadline() throws {
+        for kind: ProxySettings.Kind in [.httpConnect, .socks5] {
+            let server = try FakeProxyServer(.delayedWorkingProtocol(kind))
+            defer { server.stop() }
+            var check = probe
+            check.timeouts.grace = 0.03
+            check.latencySamples = 1
+            let result = check.runNow(proxy(kind, server))
+            XCTAssertEqual(result.verdict, .works, "\(kind)")
+            XCTAssertEqual(result.kinds.first, kind)
+        }
+    }
+
+    func testLaunchSendsOnlyTheConfiguredHandshakeWhenItWorks() throws {
+        for mode: ProxyProbe.ProtocolSelection in [.configured, .configuredThenAlternative] {
+            for kind: ProxySettings.Kind in [.socks5, .httpConnect] {
+                let server = try FakeProxyServer(.mixed)
+                defer { server.stop() }
+                var check = probe
+                check.latencySamples = 1
+                check.protocolSelection = mode
+                let result = check.runNow(proxy(kind, server, user: "test", password: "test"))
+                XCTAssertEqual(result.verdict, .works)
+                XCTAssertEqual(result.kinds, [kind])
+                XCTAssertEqual(server.acceptedConnections, 1)
+            }
+        }
+    }
+
+    func testLaunchUsesAnotherProtocolOnlyWhenItCanApplyIt() throws {
+        for kind: ProxySettings.Kind in [.httpConnect, .socks5] {
+            let server = try FakeProxyServer(.delayedWorkingProtocol(kind))
+            defer { server.stop() }
+            let settings = proxy(kind == .httpConnect ? .socks5 : .httpConnect, server)
+            var check = probe
+            check.latencySamples = 1
+            check.protocolSelection = .configured
+            XCTAssertFalse(check.runNow(settings).isWorking)
+            XCTAssertEqual(server.acceptedConnections, 1)
+            check.protocolSelection = .configuredThenAlternative
+            let result = check.runNow(settings)
+            XCTAssertEqual(result.verdict, .works)
+            XCTAssertEqual(result.transport(for: settings).kind, kind)
+            XCTAssertEqual(server.acceptedConnections, 3)
+        }
+    }
+
+    func testLaunchProbeUsesLiteralIPv6DestinationAndRejectsOutOfRangePortBeforeConnecting() throws {
+        let server = try FakeProxyServer(.mixed)
+        defer { server.stop() }
+        var check = probe
+        check.protocolSelection = .configured
+        check.latencySamples = 1
+        check.targetPort = 65536
+        XCTAssertFalse(check.runNow(proxy(.socks5, server)).isWorking)
+        XCTAssertEqual(server.acceptedConnections, 0)
+        check.targetPort = 8443
+        for name in ["2001:db8::1", "[2001:db8::1]"] {
+            check.targetHost = name
+            XCTAssertTrue(check.runNow(proxy(.socks5, server)).isWorking)
+            XCTAssertTrue(check.runNow(proxy(.httpConnect, server)).isWorking)
+        }
+        XCTAssertEqual(server.httpTargets, Array(repeating: "[2001:db8::1]:8443", count: 2))
+        XCTAssertEqual(server.socksTargets, Array(repeating: "4 20010db8000000000000000000000001:8443", count: 2))
+    }
+
+    func testClosedConnectionDuringSuccessfulConnectReplyIsNotAWorkingTunnel() throws {
+        let socks = try FakeProxyServer(.socks5(login: nil, boundAddressAndPort: [1, 127, 0, 0, 1]))
+        defer { socks.stop() }
+        let http = try FakeProxyServer(.http(login: nil, status: 200, complete: false))
+        defer { http.stop() }
+        for (kind, server): (ProxySettings.Kind, FakeProxyServer) in [(.socks5, socks), (.httpConnect, http)] {
+            let result = probe.runNow(proxy(kind, server))
+            XCTAssertEqual(result.verdict, .noUpstream, "\(kind)")
+            XCTAssertTrue(result.latencies.isEmpty)
+        }
+    }
+
+    func testSOCKS5AllowsIPv6AndDomainInSuccessfulConnectReply() throws {
+        for address: [UInt8] in [[4] + Array(repeating: 0, count: 16), [3, 3, 97, 98, 99]] {
+            let server = try FakeProxyServer(.socks5(login: nil, boundAddressAndPort: address + [1, 187]))
+            defer { server.stop() }
+            XCTAssertEqual(probe.runNow(proxy(.socks5, server)).verdict, .works)
+        }
+    }
+
+    func testHTTPConnectNeedsTheHeaderTerminatorWithinTheReadLimit() throws {
+        let prefix = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: "
+        let ending = "\r\n\r\n"
+        let padding = 16 * 1024 - prefix.utf8.count - ending.utf8.count
+        for extraByte in 0...1 {
+            let header = prefix + String(repeating: "a", count: padding + extraByte) + ending
+            let server = try FakeProxyServer(.banner(header))
+            defer { server.stop() }
+            var check = probe
+            check.latencySamples = 1
+            let result = check.runNow(proxy(.httpConnect, server))
+            XCTAssertEqual(result.verdict, extraByte == 0 ? .works : .noUpstream)
+        }
+    }
+
+    func testHTTPConnectWaitsForTheFinalStatusAfterInformationalHeaders() throws {
+        for (code, verdict): (Int, ProxyDiagnosis.Verdict) in [(200, .works), (407, .credentialsNeeded), (502, .noUpstream)] {
+            let server = try FakeProxyServer(.banner("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 \(code) Final\r\n\r\n"))
+            defer { server.stop() }
+            var check = probe
+            check.protocolSelection = .configured
+            check.latencySamples = 1
+            XCTAssertEqual(check.runNow(proxy(.httpConnect, server)).verdict, verdict)
+        }
     }
 
     func testAPortThatSpeaksBothListsBothTheListedTypeFirst() throws {
@@ -247,11 +375,13 @@ final class FakeProxyServer: @unchecked Sendable {
         case banner(String)
         /// A SOCKS5 proxy: with a login when `login` is set; its answer to CONNECT is `connectReply`,
         /// or none after the greeting when `silentAfterGreeting`.
-        case socks5(login: (String, String)?, connectReply: UInt8 = 0x00, silentAfterGreeting: Bool = false)
+        case socks5(login: (String, String)?, connectReply: UInt8 = 0x00, silentAfterGreeting: Bool = false,
+                    boundAddressAndPort: [UInt8] = [1, 0, 0, 0, 0, 0, 0])
         /// An HTTP proxy: 407 without the right `login`, `status` to CONNECT otherwise.
-        case http(login: (String, String)?, status: Int)
+        case http(login: (String, String)?, status: Int, complete: Bool = true)
         /// SOCKS5 and HTTP on the same port, without logins.
         case mixed
+        case delayedWorkingProtocol(ProxySettings.Kind)
     }
 
     let behavior: Behavior
@@ -260,6 +390,8 @@ final class FakeProxyServer: @unchecked Sendable {
     private let lock = NSLock()
     private var open: [Int32] = []
     private var stopped = false
+    private var accepts = 0
+    var acceptedConnections: Int { lock.withLock { accepts } }
     private var _socksTargets: [String] = []
     private var _httpTargets: [String] = []
 
@@ -314,6 +446,7 @@ final class FakeProxyServer: @unchecked Sendable {
             guard client >= 0 else { return }
             let keep: Bool = lock.withLock {
                 guard !stopped else { return false }
+                accepts += 1
                 open.append(client)
                 return true
             }
@@ -330,21 +463,34 @@ final class FakeProxyServer: @unchecked Sendable {
             finish(client)
         case .banner(let text):
             write(client, Array(text.utf8))
-        case let .socks5(login, connectReply, silent):
+        case let .socks5(login, connectReply, silent, address):
             guard let first = read(client, 1)?.first else { return finish(client) }
             guard first == 0x05 else { return finish(client) }
-            socks(client, login: login, connectReply: connectReply, silent: silent)
-        case let .http(login, status):
+            socks(client, login: login, connectReply: connectReply, silent: silent, boundAddressAndPort: address)
+        case let .http(login, status, complete):
             guard let first = read(client, 1)?.first else { return finish(client) }
             guard first != 0x05 else { return } // a SOCKS5 greeting: a real HTTP proxy waits for more
-            http(client, first: first, login: login, status: status)
+            http(client, first: first, login: login, status: status, complete: complete)
         case .mixed:
             guard let first = read(client, 1)?.first else { return finish(client) }
             if first == 0x05 { socks(client, login: nil, connectReply: 0, silent: false) } else { http(client, first: first, login: nil, status: 200) }
+        case .delayedWorkingProtocol(let working):
+            guard let first = read(client, 1)?.first else { return finish(client) }
+            let kind: ProxySettings.Kind = first == 0x05 ? .socks5 : .httpConnect
+            if kind == working {
+                Thread.sleep(forTimeInterval: 0.25)
+                guard !lock.withLock({ stopped }) else { return }
+            }
+            if kind == .socks5 {
+                socks(client, login: nil, connectReply: kind == working ? 0 : 5, silent: false)
+            } else {
+                http(client, first: first, login: nil, status: kind == working ? 200 : 405)
+            }
         }
     }
 
-    private func socks(_ client: Int32, login: (String, String)?, connectReply: UInt8, silent: Bool) {
+    private func socks(_ client: Int32, login: (String, String)?, connectReply: UInt8, silent: Bool,
+                       boundAddressAndPort: [UInt8] = [1, 0, 0, 0, 0, 0, 0]) {
         guard let count = read(client, 1)?.first, let methods = read(client, Int(count)) else { return finish(client) }
         if let login {
             guard methods.contains(0x02) else { write(client, [0x05, 0xFF]); return finish(client) }
@@ -368,6 +514,9 @@ final class FakeProxyServer: @unchecked Sendable {
         case 0x03:
             guard let length = read(client, 1)?.first, let name = read(client, Int(length)) else { return finish(client) }
             target += String(decoding: name, as: UTF8.self)
+        case 0x04:
+            guard let address = read(client, 16) else { return finish(client) }
+            target += address.map { String(format: "%02x", $0) }.joined()
         default:
             return finish(client)
         }
@@ -375,11 +524,11 @@ final class FakeProxyServer: @unchecked Sendable {
         target += ":\(Int(port[0]) << 8 | Int(port[1]))"
         lock.withLock { _socksTargets.append(target) }
         if silent { return }
-        write(client, [0x05, connectReply, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        write(client, [0x05, connectReply, 0x00] + boundAddressAndPort)
         finish(client)
     }
 
-    private func http(_ client: Int32, first: UInt8, login: (String, String)?, status: Int) {
+    private func http(_ client: Int32, first: UInt8, login: (String, String)?, status: Int, complete: Bool = true) {
         var head = [first]
         while !head.suffix(4).elementsEqual(Array("\r\n\r\n".utf8)) && head.count < 8192 {
             guard let byte = read(client, 1) else { return finish(client) }
@@ -399,7 +548,8 @@ final class FakeProxyServer: @unchecked Sendable {
             }
         }
         let reason = [200: "Connection Established", 403: "Forbidden", 405: "Method Not Allowed", 502: "Bad Gateway"][status] ?? "Status"
-        write(client, Array("HTTP/1.1 \(status) \(reason)\r\n\r\n".utf8))
+        let ending = complete ? "\r\n\r\n" : "\r\n"
+        write(client, Array("HTTP/1.1 \(status) \(reason)\(ending)".utf8))
         finish(client)
     }
 

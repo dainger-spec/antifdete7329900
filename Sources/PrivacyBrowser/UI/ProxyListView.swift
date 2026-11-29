@@ -790,6 +790,8 @@ enum ProxyUDPText {
         switch label {
         case .supported: return L("proxies.udp.supported")
         case .unsupported: return L("proxies.udp.unsupported")
+        case .elsewhere: return L("proxies.udp.elsewhere")
+        case .exitUnknown: return L("proxies.udp.exitUnknown")
         case .unchecked: return L("proxies.udp.unchecked")
         }
     }
@@ -799,7 +801,8 @@ enum ProxyUDPText {
         case .supported: return L("proxies.udp.supported.help")
         case .elsewhere: return L("proxies.udp.elsewhere.help")
         case .unsupported: return L("proxies.udp.unsupported.help")
-        case .unknown, .exitUnknown, nil: return L("proxies.udp.unchecked.help")
+        case .exitUnknown: return L("proxies.udp.exitUnknown.help")
+        case .unknown, nil: return L("proxies.udp.unchecked.help")
         }
     }
 }

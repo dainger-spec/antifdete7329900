@@ -1266,7 +1266,13 @@ def run_udp_association(relay: socket.socket, public_port: int) -> None:
             continue
         answer = stun_binding_answer(payload, public_port)
         if answer is not None:
-            relay.sendto(socks_udp_header(host if re.fullmatch(r"[0-9.]+", host) else UDP_PUBLIC_IP, port) + answer, client)
+            if host == "silent-stun.selftest.invalid":
+                continue
+            if host == "named-stun.selftest.invalid":
+                header = datagram[:len(datagram) - len(payload)]  # echo the request's domain and port
+            else:
+                header = socks_udp_header(host if re.fullmatch(r"[0-9.]+", host) else UDP_PUBLIC_IP, port)
+            relay.sendto(header + answer, client)
             with UDP_LOCK:
                 UDP_STATS["stunAnswered"] += 1
             continue

@@ -117,16 +117,17 @@ enum ProxyGeoLookup {
                 return .deadline
             }
             var askNext = !services.isEmpty
-            while true {
+            while !Task.isCancelled {
                 if askNext, next < services.count {
-                    let service = services[next]
+                    let index = next
+                    let service = services[index]
                     next += 1
                     asking += 1
-                    group.addTask { .answer(await ask(service, session: session, endpoint: endpoint, deadline: deadline)) }
+                    group.addTask { .answer(index, await ask(service, session: session, endpoint: endpoint, deadline: deadline)) }
                     if next < services.count {
                         group.addTask {
                             try? await Task.sleep(nanoseconds: stagger)
-                            return .nextDue
+                            return .nextDue(index)
                         }
                     }
                 }
@@ -139,9 +140,9 @@ enum ProxyGeoLookup {
                 case .deadline:
                     group.cancelAll()
                     return
-                case .nextDue:
-                    askNext = true
-                case .answer(let answer):
+                case .nextDue(let index):
+                    askNext = index == next - 1
+                case .answer(let index, let answer):
                     asking -= 1
                     if let latency = answer.answeredAfter, !result.answered {
                         result.answered = true
@@ -158,7 +159,8 @@ enum ProxyGeoLookup {
                         group.cancelAll()
                         return
                     }
-                    askNext = true // this one failed: the next at once
+                    // A later service already has its own timer. An older failure must not start another lookup.
+                    askNext = index == next - 1
                 }
             }
             group.cancelAll()
@@ -169,9 +171,9 @@ enum ProxyGeoLookup {
     }
 
     private enum Event: Sendable {
-        case answer(Answer)
+        case answer(Int, Answer)
         /// The service asked last has been waited for alone long enough (`nextServiceAfter`).
-        case nextDue
+        case nextDue(Int)
         /// The lookup's own time is up.
         case deadline
     }

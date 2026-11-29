@@ -103,6 +103,8 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
     /// back in seconds, instead of shutting its macOS down and starting it again (docs/VM.md,
     /// "Instant wake"). The kept state takes about as much disk as the machine has memory.
     public var instantWake: Bool
+    /// A user action in this profile’s window can transfer plain text from the host.
+    public var allowsClipboardImport: Bool = false
     /// The machine is shown as a browser: Safari over its whole screen, the menu bar and the Dock
     /// out of sight (docs/VM.md, "Browser mode").
     public var browserMode: Bool
@@ -169,7 +171,7 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
              displayID, memoryGB, macAddress, startURL, notes, cores, soundEnabled, appearance, accent, computerName,
              opensSafari, colorIndex, lumenWallpaper, regionCode, hourCycle, firstWeekday, dockPosition, dockAutohide, dockSize,
              scrollBars, moreStartURLs, blockedHosts, startsFullScreen, localeFollowsConnection, keyboard,
-             instantWake, browserMode, sleepsScreenWhenHidden
+             instantWake, browserMode, sleepsScreenWhenHidden, allowsClipboardImport
     }
 
     /// Tolerant of what a later version adds or an earlier one lacked: defaults for what is absent.
@@ -211,6 +213,7 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
         localeFollowsConnection = try c.decodeIfPresent(Bool.self, forKey: .localeFollowsConnection) ?? false
         keyboard = try c.decodeIfPresent(String.self, forKey: .keyboard)
         instantWake = try c.decodeIfPresent(Bool.self, forKey: .instantWake) ?? false
+        allowsClipboardImport = try c.decodeIfPresent(Bool.self, forKey: .allowsClipboardImport) ?? false
         browserMode = try c.decodeIfPresent(Bool.self, forKey: .browserMode) ?? false
         sleepsScreenWhenHidden = try c.decodeIfPresent(Bool.self, forKey: .sleepsScreenWhenHidden) ?? false
     }
@@ -281,6 +284,7 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
     public func duplicate<G: RandomNumberGenerator>(named name: String, using generator: inout G) -> VMProfile {
         var copy = self
         copy.id = UUID()
+        copy.allowsClipboardImport = false
         copy.name = name
         copy.createdAt = Date()
         copy.lastLaunchedAt = nil

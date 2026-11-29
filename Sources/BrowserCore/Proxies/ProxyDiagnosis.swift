@@ -1,8 +1,8 @@
 import Foundation
 
 /// What a proxy did when it was asked, step by step (`ProxyProbe`): whether its name resolves,
-/// whether it takes a connection, whether it answers as a SOCKS5 or an HTTP proxy (both are
-/// tried: the type is found, not assumed), whether it takes the login, and whether it opens a
+/// whether it takes a connection, which of the tested protocols it answers, whether it takes
+/// the login, and whether it opens a
 /// tunnel to a site. Each way of failing is its own verdict, because each asks something else of
 /// the person: "the proxy does not answer" covers a typo in the address, a proxy that is down, one
 /// that only serves the addresses on its whitelist and one that wants another password, and only
@@ -97,6 +97,16 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
 
     /// It carries traffic, as far as the probe can tell (end to end is the checker's next step).
     public var isWorking: Bool { verdict == .works || verdict == .reachable }
+
+    /// The transport used for the end-to-end check after probing. Keep an explicit TLS tunnel
+    /// and the local relay for a share link or VPN intact.
+    public func transport(for configured: ProxySettings) -> ProxySettings {
+        guard isWorking, let kind = kinds.first, kind != .xray,
+              configured.localRelay == nil, !configured.tlsToProxy else { return configured }
+        var transport = configured
+        transport.kind = kind
+        return transport
+    }
 
     /// The middle of `latencies` (the lower of the two middles of an even count).
     public var medianLatency: Int? {

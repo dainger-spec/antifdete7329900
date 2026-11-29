@@ -324,6 +324,7 @@ struct SocketEndpoint: Sendable {
 final class ProxyResolver: @unchecked Sendable {
     private let host: String
     private let port: Int
+    private let isNumeric: Bool
     private let lock = NSLock()
     private var current: [SocketEndpoint] = []
     private var resolving = false
@@ -341,7 +342,9 @@ final class ProxyResolver: @unchecked Sendable {
     init(host: String, port: Int) {
         self.host = host
         self.port = port
-        if let literal = Self.lookUp(host, port: port, numericOnly: true).addresses, !literal.isEmpty {
+        let literal = Self.lookUp(host, port: port, numericOnly: true).addresses ?? []
+        isNumeric = !literal.isEmpty
+        if isNumeric {
             current = literal
             stale = false
             answerCount = 1
@@ -354,6 +357,26 @@ final class ProxyResolver: @unchecked Sendable {
         var isResolving: Bool
         var failure: String?
         var answerCount: Int
+    }
+
+    /// One connection keeps the order it started with even if another connection succeeds
+    /// or DNS returns a new list while this one is still trying addresses.
+    struct AddressAttempts {
+        fileprivate let snapshot: Snapshot
+        fileprivate private(set) var lastIndex: Int?
+        private var tried = 0
+
+        init(_ snapshot: Snapshot) { self.snapshot = snapshot }
+
+        var hasNext: Bool { tried < snapshot.addresses.count }
+
+        mutating func next() -> SocketEndpoint? {
+            guard hasNext else { return nil }
+            let index = (snapshot.preferredIndex + tried) % snapshot.addresses.count
+            tried += 1
+            lastIndex = index
+            return snapshot.addresses[index]
+        }
     }
 
     var snapshot: Snapshot {
@@ -401,18 +424,15 @@ final class ProxyResolver: @unchecked Sendable {
     /// An address that was written out as numbers stays what it is.
     func connectionFailed() {
         lock.lock()
-        if !Self.isNumeric(host) { stale = true }
+        if !isNumeric { stale = true }
         lock.unlock()
     }
 
-    func connectionSucceeded(index: Int) {
+    func connectionSucceeded(_ attempts: AddressAttempts) {
         lock.lock()
+        defer { lock.unlock() }
+        guard attempts.snapshot.answerCount == answerCount, let index = attempts.lastIndex else { return }
         preferredIndex = index
-        lock.unlock()
-    }
-
-    private static func isNumeric(_ host: String) -> Bool {
-        lookUp(host, port: 0, numericOnly: true).addresses?.isEmpty == false
     }
 
     private static func lookUp(_ host: String, port: Int, numericOnly: Bool) -> (addresses: [SocketEndpoint]?, failure: String?) {

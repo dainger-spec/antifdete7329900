@@ -4,6 +4,8 @@ import CryptoKit
 import Darwin
 import Network
 import NetworkGuardCore
+import TunnelCore
+import TunnelTransport
 import os
 import WebKit
 
@@ -1942,7 +1944,9 @@ final class SelfTest {
         var historyLook: HistoryWindowLook?
         manager.onHistoryLook = { _, look in historyLook = look }
         let historyAsked = manager.lookAtHistory(profile.id)
-        _ = await waitUntil(timeout: 20) { historyLook != nil }
+        // The first Vision request in a new process can take over 20 s on macOS 27.
+        let historyTimeout = 60
+        _ = await waitUntil(timeout: Double(historyTimeout)) { historyLook != nil }
         var lookedAt = historyLook
         // And the windows as the window server shows them — what is on the screen, whatever draws
         // it: macOS 27.0.1 (full run 5) drew the profile's list in its process as nothing Vision
@@ -1972,7 +1976,7 @@ final class SelfTest {
                 + "first row: \(lookedAt.firstRow ?? "none"); read from its pixels: \(lookedAt.recognized.prefix(12).joined(separator: " | ")); "
                 + onScreen
         } else {
-            lookSaid = historyAsked ? "no answer in 20 s" : "not asked: the profile has no process of its own"
+            lookSaid = historyAsked ? "no answer in \(historyTimeout) s" : "not asked: the profile has no process of its own"
         }
         info("Safari chrome: the History window, as the person opens it — \(lookSaid)")
         // Read from the pixels, the page's title may have two characters misread (its run id is hex).
@@ -3123,6 +3127,26 @@ final class SelfTest {
               behindHeld.location?.timeZoneIdentifier == "Europe/Berlin" && heldFor < ProxyGeoLookup.nextServiceAfter + 4,
               "\(behindHeld.location?.timeZoneIdentifier ?? "nil") after \(Int(heldFor)) s")
 
+        // The first service fails before its timer fires. The second has enough time of its own;
+        // starting the third on the first service's old timer would return Tokyo instead.
+        do {
+            let previousInterval = ProxyGeoLookup.nextServiceAfter
+            defer { ProxyGeoLookup.nextServiceAfter = previousInterval }
+            ProxyGeoLookup.nextServiceAfter = 2
+            ProxyGeoLookup.services = [
+                .init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?delay=1")!,
+                      timeZoneKeyPath: ["missing"], countryKeyPath: ["country"]),
+                .init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?delay=1.5&tz=Europe/Berlin")!,
+                      timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"]),
+                .init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?tz=Asia/Tokyo")!,
+                      timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"]),
+            ]
+            let result = await ProxyGeoLookup.lookUp(proxy: ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: httpPort),
+                                                     userAgent: "PrivacyBrowser self-test")
+            check("proxy location: a failed service's timer does not start a third service early",
+                  result.location?.timeZoneIdentifier == "Europe/Berlin", result.location?.timeZoneIdentifier ?? "nil")
+        }
+
         // A profile's bypass list is for its pages. The lookup is the app's own request about the
         // proxy and goes through it whatever the list says: around it, it would ask from this Mac's
         // address (here: a name no resolver knows, so no answer) and be answered with this Mac's
@@ -3595,6 +3619,14 @@ final class SelfTest {
             let endpoints = ProxyExitLookup.endpoints
             defer { ProxyExitLookup.endpoints = endpoints }
             let withUDP = ProxySettings(kind: .socks5, host: loopback, port: udpPort)
+            let relay = SOCKSProxy(host: loopback, port: UInt16(udpPort))
+            let named = await ProxyUDPCheck.run(proxy: relay, stunServers: ["named-stun.selftest.invalid:3478"])
+            let namedIP = if case let .supported(egress) = named { egress.ip.description } else { "" }
+            check("proxy checker, UDP: a STUN reply carrying a SOCKS5 domain reports the mapped IP",
+                  namedIP == "203.0.113.77", String(describing: named))
+            let silent = await ProxyUDPCheck.run(proxy: relay, timeout: 1, stunServers: ["silent-stun.selftest.invalid:3478"])
+            let inconclusive = if case .inconclusive = silent { true } else { false }
+            check("proxy checker, UDP: a silent association leaves UDP unconfirmed", inconclusive, String(describing: silent))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace")!]
             let wholeStarted = Date()
             let carries = await ProxyChecker.check(withUDP)
@@ -3606,12 +3638,12 @@ final class SelfTest {
                   plain.isAlive && plain.udp == .unsupported && plain.udpLabel == .unsupported, String(describing: plain))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace?ip=203.0.113.78")!]
             let apart = await ProxyChecker.check(withUDP)
-            check("proxy checker, UDP: UDP that leaves from another address than the pages — no UDP",
-                  apart.isAlive && apart.udp == .elsewhere && apart.udpLabel == .unsupported, String(describing: apart))
+            check("proxy checker, UDP: UDP that leaves from another address than the pages is reported separately",
+                  apart.isAlive && apart.udp == .elsewhere && apart.udpLabel == .elsewhere, String(describing: apart))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/pb-no-trace")!]
             let unknown = await ProxyChecker.check(withUDP)
-            check("proxy checker, UDP: the pages' address not found out — UDP not checked",
-                  unknown.isAlive && unknown.udp == .exitUnknown && unknown.udpLabel == .unchecked, String(describing: unknown))
+            check("proxy checker, UDP: UDP answered but the TCP exit is unknown",
+                  unknown.isAlive && unknown.udp == .exitUnknown && unknown.udpLabel == .exitUnknown, String(describing: unknown))
             let http = await ProxyChecker.check(ProxySettings(kind: .httpConnect, host: loopback, port: httpPort))
             check("proxy checker, UDP: an HTTP proxy is not tried and nothing is said of its UDP",
                   http.isAlive && http.udp == nil && http.udpLabel == nil, String(describing: http))

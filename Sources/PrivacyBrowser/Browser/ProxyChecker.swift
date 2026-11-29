@@ -53,12 +53,13 @@ enum ProxyChecker {
     /// SOCKS5 proxy's UDP. A caller that shows no latency asks for one tunnel — a virtual
     /// machine's start (`VMCenter.checkProxy`), which asks for the UDP: a machine's HTTP/3 and
     /// WebRTC go through the proxy only where it carries UDP.
-    static func check(_ proxy: ProxySettings, latencySamples: Int = 3, triesUDP: Bool = true) async -> ProxyCheckResult {
+    static func check(_ proxy: ProxySettings, latencySamples: Int = 3, triesUDP: Bool = true,
+                      protocolSelection: ProxyProbe.ProtocolSelection = .discoverBoth) async -> ProxyCheckResult {
         // A proxy a relay of the app's carries — a share link's, an OpenVPN connection — is asked
         // through its relay (`LocalRelays`): the one of a profile running on it, or one started for
         // this check and stopped after it. Never the link's server or the VPN server itself.
         guard let relay = proxy.localRelay, ProxyRoutes.shared.route(for: proxy) == nil else {
-            return await checkThrough(proxy, latencySamples: latencySamples, triesUDP: triesUDP)
+            return await checkThrough(proxy, latencySamples: latencySamples, triesUDP: triesUDP, protocolSelection: protocolSelection)
         }
         let time = Date()
         guard (try? proxy.validate()) != nil else { return .dead(.invalidSettings, at: time) }
@@ -73,19 +74,22 @@ enum ProxyChecker {
             if relay == .xray { result.diagnosis = ProxyDiagnosis(verdict: .relayNotStarted) }
             return result
         }
-        let result = await checkThrough(proxy, latencySamples: latencySamples, triesUDP: triesUDP)
+        let result = await checkThrough(proxy, latencySamples: latencySamples, triesUDP: triesUDP, protocolSelection: protocolSelection)
         LocalRelays.stop(owner: owner)
         return result
     }
 
-    private static func checkThrough(_ proxy: ProxySettings, latencySamples: Int, triesUDP: Bool) async -> ProxyCheckResult {
+    private static func checkThrough(_ proxy: ProxySettings, latencySamples: Int, triesUDP: Bool,
+                                     protocolSelection: ProxyProbe.ProtocolSelection) async -> ProxyCheckResult {
         let time = Date()
         // Settings that cannot be applied: nothing is sent at all (there would be nothing to send
         // the lookup through but the direct connection).
         guard (try? proxy.validate()) != nil, let configurations = try? ProxyConfigurationFactory.make(proxy), !configurations.isEmpty else {
             return .dead(.invalidSettings, at: time)
         }
-        var diagnosis = await probe(latencySamples: latencySamples).run(proxy)
+        var check = probe(latencySamples: latencySamples)
+        check.protocolSelection = protocolSelection
+        var diagnosis = await check.run(proxy)
         // What answered a link's check is its relay, as SOCKS5: the type found is the link's own, so
         // that nothing takes the relay's for it (the list's entry, the field's reading).
         if proxy.kind == .xray, !diagnosis.kinds.isEmpty { diagnosis.kinds = [.xray] }
@@ -95,12 +99,7 @@ enum ProxyChecker {
             return result
         }
         // Through it, with the type it answered as.
-        var found = proxy
-        // (A relay answers as SOCKS5: that is the relay, not the type of the proxy it carries.)
-        if let kind = diagnosis.kinds.first, proxy.localRelay == nil, !(proxy.kind == .httpConnect && proxy.tlsToProxy) {
-            found.kind = kind
-            if kind == .socks5 { found.tlsToProxy = false }
-        }
+        let found = diagnosis.transport(for: proxy)
         // A SOCKS5 proxy's UDP, tried for real while the lookup runs: what WebRTC through it would get.
         let asksUDP = triesUDP && found.carriesUDP
         async let udp: ProxyUDPSupport? = asksUDP ? await self.udp(found) : nil
@@ -122,10 +121,14 @@ enum ProxyChecker {
               let port = UInt16(exactly: reach.port) else { return .unsupported }
         let outcome = await ProxyUDPCheck.run(proxy: SOCKSProxy(host: reach.host, port: port,
                                                                 username: reach.username, password: reach.password))
-        guard case let .supported(egress) = outcome else { return .unsupported }
-        let userAgent = ProfileConfiguration().userAgent(hostSafariVersion: HostSafari.version)
-        guard let exit = await ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent) else { return .exitUnknown }
-        return egress.ip == exit ? .supported : .elsewhere
+        switch outcome {
+        case .unsupported: return .unsupported
+        case .inconclusive: return .unknown
+        case let .supported(egress):
+            let userAgent = ProfileConfiguration().userAgent(hostSafariVersion: HostSafari.version)
+            guard let exit = await ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent) else { return .exitUnknown }
+            return egress.ip == exit ? .supported : .elsewhere
+        }
     }
 
     /// The lookup through `proxy` a check makes; nil when its settings cannot be applied, and then

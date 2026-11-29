@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=14
+TOOLS_VERSION=15
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -166,6 +166,7 @@ fi
 revision="" timezone="" language="" locale="" hostname="" start_url="" computer="" appearance="" accent="" open_safari=1
 wallpaper=0 hours="" first_weekday="" dock_position="" dock_autohide="" dock_size="" scrollbars=""
 start_url_2="" start_url_3="" start_url_4="" start_url_5="" start_url_6="" keyboard="" browser_mode=0
+clipboard_import=0
 settings="$share/lumen-settings.env"
 if [ -n "$share" ] && [ -f "$settings" ] && [ ! -L "$settings" ]; then
   revision="$(value LUMEN_REVISION "$settings")"
@@ -192,6 +193,7 @@ if [ -n "$share" ] && [ -f "$settings" ] && [ ! -L "$settings" ]; then
   start_url_6="$(value LUMEN_START_URL_6 "$settings")"
   keyboard="$(value LUMEN_KEYBOARD "$settings")"
   browser_mode="$(value LUMEN_BROWSER_MODE "$settings")"
+  clipboard_import="$(value LUMEN_CLIPBOARD_IMPORT "$settings")"
 fi
 only 'A-Za-z0-9' "$revision" || revision=""
 only 'A-Za-z0-9_+/-' "$timezone" || timezone=""
@@ -648,11 +650,53 @@ wake_screen() {
   write_status "$revision"
 }
 
+# The share is guest-writable. Its offer is opened by the signed-in user without following
+# links or blocking on a pipe. Only plain text can reach that user's local pasteboard.
+last_clipboard_id=""
+receive_clipboard() {
+  transfer="$(as_user /usr/bin/perl -MFcntl=:DEFAULT -e '
+    sysopen(my $in, $ARGV[0], O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or exit 1;
+    exit 1 unless -f $in;
+    my $bytes = "";
+    while (length($bytes) < 65574) {
+      my $n = sysread($in, $bytes, 65574 - length($bytes), length($bytes));
+      exit 1 unless defined $n;
+      last unless $n;
+    }
+    print $bytes if length($bytes) <= 65573;
+  ' "$share/lumen-clipboard" 2>/dev/null | as_user /usr/bin/osascript -l JavaScript -e '
+    ObjC.import("AppKit")
+    function run(args) {
+      const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+      const value = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js
+      if (!value || value.length <= 37 || value[36] !== "\n") return ""
+      const id = value.slice(0, 36)
+      if (!/^[A-F0-9]{8}(-[A-F0-9]{4}){3}-[A-F0-9]{12}$/.test(id) || id === args[0]) return ""
+      const board = $.NSPasteboard.generalPasteboard
+      board.prepareForNewContentsWithOptions($.NSPasteboardContentsCurrentHostOnly)
+      return board.setStringForType($(value.slice(37)), $.NSPasteboardTypeString) ? id : ""
+    }
+  ' "$last_clipboard_id" 2>/dev/null)"
+  [ "${#transfer}" -eq 36 ] && only 'A-F0-9-' "$transfer" || return
+  # Keep the descriptor until the receipt is complete; the guest can rename entries in this folder.
+  /usr/bin/perl -MFile::Temp=tempfile -e '
+    my ($dir, $id) = @ARGV;
+    my ($out, $path) = tempfile(".lumen-clipboard-receipt.XXXXXX", DIR => $dir, UNLINK => 1);
+    chmod 0644, $out or exit 1;
+    print {$out} $id or exit 1;
+    close $out or exit 1;
+    rename $path, "$dir/lumen-clipboard-receipt" or exit 1;
+  ' "$share" "$transfer" && last_clipboard_id="$transfer"
+}
+
 write_status ""
 ticks=0
 woke_word=""
 while :; do
   [ "$user_done" = 1 ] || apply_for_user
+  if [ "$clipboard_import" = 1 ] && [ "$user_done" = 1 ] && [ -n "$share" ] && [ -f "$share/lumen-clipboard" ]; then
+    receive_clipboard
+  fi
   # Lumen woke this machine from a saved state (it leaves a word of its own in the shared folder
   # each time): this script went on where it was, and so did the clock — at the moment the
   # machine was put to sleep. The time is asked for; the machine's network answers with the

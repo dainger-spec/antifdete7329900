@@ -90,6 +90,7 @@ final class VMCenter: ObservableObject {
 
     struct Running: Equatable {
         enum Phase: Equatable { case checkingProxy, starting, running, stopping }
+        let launchID = UUID()
         var phase: Phase
         var startedAt = Date()
         var bytesUp: UInt64 = 0
@@ -895,18 +896,20 @@ final class VMCenter: ObservableObject {
             // while the Mac's settings name a proxy, which the helper's connector then refuses.
             guard profile.asksWhereTheConnectionComesOut else {
                 running[id] = Running(phase: .starting, udp: .direct)
-                return launch(profile, udp: .direct)
+                return launch(profile, through: nil, udp: .direct)
             }
             // The person's choice for this machine: its time zone and language are those of the
             // place this Mac's own connection comes out at (its VPN, when one is on) — asked now,
             // by this Mac, as a profile without a proxy asks. No answer does not keep the machine
             // from starting: it keeps the time zone and language it had, and the row says so.
-            running[id] = Running(phase: .checkingProxy, udp: .direct)
+            let attempt = Running(phase: .checkingProxy, udp: .direct)
+            running[id] = attempt
             Task { [weak self] in
+                guard self?.checkedProfile(id, attempt: attempt, proxy: nil) != nil else { return }
                 let userAgent = ProfileConfiguration().userAgent(hostSafariVersion: HostSafari.version)
                 let exit = ProxyChecker.result(of: await ProxyGeoLookup.lookUp(proxy: nil, userAgent: userAgent,
                                                                               timeout: ProxyChecker.timeout))
-                guard let self, self.running[id]?.phase == .checkingProxy, var profile = self.list.profile(id) else { return }
+                guard let self, var profile = self.checkedProfile(id, attempt: attempt, proxy: nil) else { return }
                 if exit.isAlive, exit.countryCode != nil {
                     self.exits[id] = exit
                     let followed = profile.followingConnection(exit: exit)
@@ -928,7 +931,7 @@ final class VMCenter: ObservableObject {
                     return
                 }
                 self.running[id]?.phase = .starting
-                self.launch(profile, udp: .direct)
+                self.launch(profile, through: nil, udp: .direct)
             }
             return
         }
@@ -938,28 +941,39 @@ final class VMCenter: ObservableObject {
             problems[id] = .keyed("vm.error.openVPN", action: .editProxy)
             return
         }
-        running[id] = Running(phase: .checkingProxy)
+        let attempt = Running(phase: .checkingProxy)
+        running[id] = attempt
         Task { [weak self] in
+            guard self?.checkedProfile(id, attempt: attempt, proxy: proxy) != nil else { return }
+            var transport = proxy
             // A share link's machine goes through a relay of its own for as long as it runs
             // (`XrayRelays`, docs/TUNNEL.md, "Links"): started first, so the check asks through it.
             if proxy.kind == .xray {
                 do {
-                    try await XrayRelays.shared.start(for: proxy, owner: id) { [weak self] _ in self?.relayEnded(id) }
+                    let route = try await XrayRelays.shared.start(for: proxy, owner: attempt.launchID) { [weak self] _ in
+                        guard self?.running[id]?.launchID == attempt.launchID else { return }
+                        self?.relayEnded(id)
+                    }
+                    guard self?.running[id]?.launchID == attempt.launchID else {
+                        XrayRelays.shared.stop(owner: attempt.launchID)
+                        return
+                    }
+                    transport = ProxyRoutes.socks5(route, excludedDomains: proxy.excludedDomains)
                 } catch {
-                    guard let self, self.running[id]?.phase == .checkingProxy else { return }
+                    guard let self, self.running[id]?.launchID == attempt.launchID else { return }
                     self.running[id] = nil
                     self.problems[id] = .keyed("vm.error.relay", action: .editProxy)
                     return
                 }
             }
-            let check = await VMCenter.checkProxy(proxy)
-            guard let self, self.running[id]?.phase == .checkingProxy, var profile = self.list.profile(id) else {
-                XrayRelays.shared.stop(owner: id)
+            let check = await VMCenter.checkProxy(transport, protocolSelection: proxy.localRelay == nil ? .configuredThenAlternative : .configured)
+            guard let self, var profile = self.checkedProfile(id, attempt: attempt, proxy: proxy) else {
+                XrayRelays.shared.stop(owner: attempt.launchID)
                 return
             }
             self.exits[id] = check
             guard check.isAlive else {
-                XrayRelays.shared.stop(owner: id)
+                XrayRelays.shared.stop(owner: attempt.launchID)
                 self.running[id] = nil
                 self.problems[id] = VMCenter.proxyProblem(proxy, check: check)
                 return
@@ -971,11 +985,12 @@ final class VMCenter: ObservableObject {
             }
             // UDP (HTTP/3, WebRTC) for this run only where the check found the proxy carries it,
             // from where its pages leave; what could not be told keeps it off.
-            let udp = VMUDPRoute.forProxy(proxy, check: check)
+            transport = check.diagnosis?.transport(for: transport) ?? transport
+            let udp = VMUDPRoute.forProxy(transport, check: check)
             self.running[id]?.udp = udp
             // The limit again: another machine may have started while the proxy was asked.
             guard self.runningCount < VMRequirements.runningLimit else {
-                XrayRelays.shared.stop(owner: id)
+                XrayRelays.shared.stop(owner: attempt.launchID)
                 self.running[id] = nil
                 self.problems[id] = .keyed("vm.error.limit")
                 return
@@ -983,14 +998,25 @@ final class VMCenter: ObservableObject {
             // And the base again: it may have been opened meanwhile, and a machine not made yet
             // would be a copy of a disk the base is writing.
             if self.activity == .guestSetup, !self.library.machine(for: id).isComplete {
-                XrayRelays.shared.stop(owner: id)
+                XrayRelays.shared.stop(owner: attempt.launchID)
                 self.running[id] = nil
                 self.problems[id] = .keyed("vm.error.baseOpen")
                 return
             }
             self.running[id]?.phase = .starting
-            self.launch(profile, udp: udp)
+            self.launch(profile, through: transport, udp: udp)
         }
+    }
+
+    /// An earlier check may finish after Stop and a new Start, or while the saved proxy is edited.
+    private func checkedProfile(_ id: UUID, attempt: Running, proxy: ProxySettings?) -> VMProfile? {
+        guard running[id]?.launchID == attempt.launchID, running[id]?.phase == .checkingProxy else { return nil }
+        guard let current = list.profile(id), current.proxy == proxy else {
+            running[id] = nil
+            problems[id] = .keyed("vm.error.proxyChanged")
+            return nil
+        }
+        return current
     }
 
     /// The check of a machine's proxy before its start: does it work, where does it come out, its
@@ -1002,8 +1028,8 @@ final class VMCenter: ObservableObject {
     /// lookup of where the proxy comes out: a proxy that answers costs a second or two more, one
     /// that takes the association and carries nothing up to nine. The Proxies section's two more
     /// tunnels for a steady latency, which the machines' list does not show, are not made.
-    static func checkProxy(_ proxy: ProxySettings) async -> ProxyCheckResult {
-        await ProxyChecker.check(proxy, latencySamples: 1, triesUDP: true)
+    static func checkProxy(_ proxy: ProxySettings, protocolSelection: ProxyProbe.ProtocolSelection = .configuredThenAlternative) async -> ProxyCheckResult {
+        await ProxyChecker.check(proxy, latencySamples: 1, triesUDP: true, protocolSelection: protocolSelection)
     }
 
     /// Why a machine whose proxy did not pass its check was not started: what the check found, in
@@ -1017,7 +1043,7 @@ final class VMCenter: ObservableObject {
     }
 
     /// `udp`: where the machine's UDP goes in this run (`VMUDPRoute`); nil keeps it off.
-    private func launch(_ profile: VMProfile, udp: VMUDPRoute? = nil) {
+    private func launch(_ profile: VMProfile, through transport: ProxySettings?, udp: VMUDPRoute?) {
         let id = profile.id
         let files = library.machine(for: id)
         do {
@@ -1044,18 +1070,8 @@ final class VMCenter: ObservableObject {
                 let display = profile.display, share = files.share
                 Task.detached(priority: .userInitiated) { VMWallpaper.place(for: display, in: share) }
             }
-            // A share link's machine is given its relay, as the SOCKS5 proxy it is to this Mac, never
-            // the link: the helper reaches nothing but that. No relay: no start — a machine whose
-            // proxy is nil would go out as this Mac.
             var routed = profile
-            if let proxy = profile.proxy, proxy.kind == .xray {
-                guard let reach = ProxyRoutes.shared.connectable(proxy) else {
-                    running[id] = nil
-                    problems[id] = .keyed("vm.error.relay", action: .editProxy)
-                    return
-                }
-                routed.proxy = reach
-            }
+            routed.proxy = transport
             let helper = VMHelperProcess(onEvent: { [weak self] event in self?.take(event, of: id) },
                                          onEnd: { [weak self] failure in self?.ended(id, failure: failure) })
             var request = VMHelperRequest.run(profile: routed, library: library,
@@ -1070,6 +1086,7 @@ final class VMCenter: ObservableObject {
             updated.markLaunched(id)
             if (try? updated.save(to: vault)) != nil { list = updated }
         } catch {
+            if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
             running[id] = nil
             problems[id] = VMProblem(errorText(error))
         }
@@ -1135,8 +1152,9 @@ final class VMCenter: ObservableObject {
     }
 
     private func ended(_ id: UUID, failure: VMProblem?) {
-        XrayRelays.shared.stop(owner: id)
+        if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
         helpers[id] = nil
+        try? VMClipboardTransfer(files: library.machine(for: id)).discard()
         running[id] = nil
         hosts[id] = nil
         if let failure { problems[id] = failure }
@@ -1208,7 +1226,7 @@ final class VMCenter: ObservableObject {
         guard let state = running[id] else { return }
         if state.phase == .checkingProxy {
             running[id] = nil
-            XrayRelays.shared.stop(owner: id)
+            XrayRelays.shared.stop(owner: state.launchID)
             return
         }
         running[id]?.phase = .stopping
@@ -1403,6 +1421,14 @@ final class VMCenter: ObservableObject {
         ["stop": L("vm.window.stop"), "stopQuestion": L("vm.window.stopQuestion"), "stopDetail": L("vm.window.stopDetail"),
          "stopNow": L("vm.window.stopNow"), "cancel": L("common.cancel"), "stopping": L("vm.window.stopping"),
          "sleep": L("vm.window.sleep"), "sleeping": L("vm.window.sleeping"),
+         "clipboard": L("vm.window.clipboard"),
+         "clipboardShort": L("vm.window.clipboardShort"),
+         "clipboardReady": L("vm.window.clipboardReady"),
+         "clipboardTools": L("vm.window.clipboardTools"),
+         "clipboardWait": L("vm.window.clipboardWait"),
+         "clipboardEmpty": L("vm.window.clipboardEmpty"),
+         "clipboardLimit": L("vm.window.clipboardLimit"),
+         "clipboardFailed": L("vm.window.clipboardFailed"),
          "guestFullScreen": L("vm.window.guestFullScreen"), "nextStartQuestion": L("vm.window.nextStartQuestion"),
          "nextStartDetail": L("vm.window.nextStartDetail"), "keep": L("vm.window.keep"),
          "bar.ping": L("vm.bar.ping"), "bar.ping.none": L("vm.bar.ping.none"), "bar.ping.help": L("vm.bar.ping.help"),

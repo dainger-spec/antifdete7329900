@@ -151,10 +151,41 @@ final class ProxyHandshakeTests: XCTestCase {
     func testHTTPConnectRefusals() {
         for (answer, status) in [("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n", 407),
                                  ("HTTP/1.1 403 Forbidden\r\n\r\n", 403), ("HTTP/1.1 502 Bad Gateway\r\n\r\nbody", 502),
-                                 ("HTTP/1.1 301 Moved\r\n\r\n", 301), ("HTTP/1.1 100 Continue\r\n\r\n", 100)] {
+                                 ("HTTP/1.1 301 Moved\r\n\r\n", 301), ("HTTP/1.1 101 Switching Protocols\r\n\r\n", 101)] {
             var handshake = HTTPConnectHandshake(target: host, credentials: nil)
             _ = handshake.begin()
             XCTAssertEqual(handshake.receive(Array(answer.utf8)), .failed(.refused(status)), answer)
+        }
+    }
+
+    func testHTTPConnectWaitsForTheFinalReplyAndPreservesTunnelData() {
+        let interim = "HTTP/1.1 103 Early Hints\r\n\r\n"
+        let final = "HTTP/1.1 200 OK\r\n\r\n"
+        let payload: [UInt8] = [0x16, 0x03, 0x03, 0, 0x97]
+        let headers = Array((interim + interim + final).utf8)
+        for split in 0..<headers.count {
+            var handshake = HTTPConnectHandshake(target: host, credentials: nil)
+            _ = handshake.begin()
+            XCTAssertEqual(handshake.receive(Array(headers.prefix(split))), .needMore)
+            XCTAssertEqual(handshake.receive(Array(headers.dropFirst(split)) + payload), .established(leftover: payload))
+        }
+        var handshake = HTTPConnectHandshake(target: host, credentials: nil)
+        _ = handshake.begin()
+        XCTAssertEqual(handshake.receive(Array((interim + "HTTP/1.1 407 Login required\r\n\r\n").utf8)), .failed(.refused(407)))
+    }
+
+    func testHTTPConnectHeaderBudgetIncludesInformationalResponsesAndExcludesPayload() {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\n"
+        let prefix = "HTTP/1.1 200 OK\r\nProxy-Agent: "
+        let suffix = "\r\n\r\n"
+        let length = HTTPConnectHandshake.maximumHeaderBytes - (interim + prefix + suffix).utf8.count
+        let payload = [UInt8](repeating: 42, count: 1024)
+        for extra in [0, 1] {
+            let headers = interim + prefix + String(repeating: "a", count: length + extra) + suffix
+            var handshake = HTTPConnectHandshake(target: host, credentials: nil)
+            _ = handshake.begin()
+            XCTAssertEqual(handshake.receive(Array(headers.utf8) + payload),
+                           extra == 0 ? .established(leftover: payload) : .failed(.malformedReply))
         }
     }
 

@@ -93,6 +93,12 @@ enum SafariChromeHost {
             failure = .missingPieces(structural)
             return false
         }
+        // On macOS 27 SwiftUICore reads this undocumented preference when choosing AppKit's
+        // toolbar design. Register it only in the profile process so Safari builds the modern
+        // controls while WebKit retains the release SDK's network behavior.
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 {
+            UserDefaults.standard.register(defaults: ["com.apple.SwiftUI.IgnoreSolariumLinkedOnCheck": true])
+        }
         guard SafariChrome.installApplication() else {
             log.error("NSApp is not Safari's application object: Safari's chrome is not hosted here")
             failure = .notSafarisApplication

@@ -884,6 +884,7 @@ struct VMEditorView: View {
     @State private var lumenWallpaper: Bool
     @State private var startURL: String
     @State private var morePages: String
+    @State private var allowsClipboardImport: Bool
     @State private var startsFullScreen: Bool
     @State private var instantWake: Bool
     @State private var browserMode: Bool
@@ -937,6 +938,7 @@ struct VMEditorView: View {
         _lumenWallpaper = State(initialValue: profile.lumenWallpaper)
         _startURL = State(initialValue: profile.startURL ?? "")
         _morePages = State(initialValue: profile.moreStartURLs.joined(separator: "\n"))
+        _allowsClipboardImport = State(initialValue: profile.allowsClipboardImport)
         _startsFullScreen = State(initialValue: profile.startsFullScreen)
         _instantWake = State(initialValue: profile.instantWake)
         _browserMode = State(initialValue: profile.browserMode)
@@ -1317,6 +1319,7 @@ struct VMEditorView: View {
         if toolsAreOld {
             note(L("vm.editor.tools.old"), warns: true)
         }
+        EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: $allowsClipboardImport)
     }
 
     // MARK: Its start
@@ -1402,6 +1405,7 @@ struct VMEditorView: View {
         profile.accent = accent.isEmpty ? nil : accent
         profile.opensSafari = opensSafari || browserMode
         profile.lumenWallpaper = lumenWallpaper
+        profile.allowsClipboardImport = allowsClipboardImport
         profile.startsFullScreen = startsFullScreen
         profile.instantWake = instantWake
         profile.browserMode = browserMode

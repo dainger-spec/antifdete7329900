@@ -202,16 +202,29 @@ enum ProbeSocket {
             return (.data(collected), collected)
         }
 
-        /// Everything up to and including `marker`, at most `limit` bytes.
-        func receive(until marker: Data, limit: Int, before deadline: TimeInterval) -> (Received, partial: Data) {
+        /// Reads the final CONNECT response under one deadline and header budget, including any 1xx responses.
+        func receiveConnectResponse(before deadline: TimeInterval) -> (Received, partial: Data) {
+            let marker = Data("\r\n\r\n".utf8)
+            var remaining = 16 * 1024
             var collected = Data()
-            while collected.range(of: marker) == nil && collected.count < limit {
-                switch receive(atMost: limit - collected.count, before: deadline) {
-                case .data(let data): collected.append(data)
+            while true {
+                if let end = collected.range(of: marker)?.upperBound {
+                    let head = collected.prefix(upTo: end)
+                    if let line = ProxyProbe.statusLine(head), let code = ProxyProbe.statusCode(line),
+                       (100..<200).contains(code), code != 101 {
+                        collected.removeSubrange(collected.startIndex..<end)
+                        continue
+                    }
+                    return (.data(head), head)
+                }
+                guard remaining > 0 else { return (.failed(EMSGSIZE), collected) }
+                switch receive(atMost: remaining, before: deadline) {
+                case .data(let data):
+                    remaining -= data.count
+                    collected.append(data)
                 case let other: return (other, collected)
                 }
             }
-            return (.data(collected), collected)
         }
 
         private enum Wait: Equatable { case ready, timedOut, failed(Int32) }

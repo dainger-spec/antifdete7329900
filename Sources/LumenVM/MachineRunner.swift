@@ -212,7 +212,7 @@ private final class GuideDocument: NSView {
 enum ProxyLatency {
     private static let queue = DispatchQueue(label: "LumenVM.proxy-latency")
 
-    static func measure(host: String, port: NWEndpoint.Port, done: @escaping @Sendable (Int?) -> Void) {
+    static func measure(host: String, port: NWEndpoint.Port, done: @escaping @MainActor @Sendable (Int?) -> Void) {
         let parameters = NWParameters.tcp
         parameters.preferNoProxies = true
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
@@ -221,7 +221,7 @@ enum ProxyLatency {
         let finish: @Sendable (Int?) -> Void = { milliseconds in
             guard once.take() else { return }
             connection.cancel()
-            done(milliseconds)
+            DispatchQueue.main.async { done(milliseconds) }
         }
         connection.stateUpdateHandler = { state in
             switch state {
@@ -258,6 +258,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var machine: VZVirtualMachine?
     private var network: MachineNetwork?
     private var window: NSWindow?
+    private var clipboardTask: Task<Void, Never>?
     private var trafficTimer: Timer?
     private var lastTraffic: VMNetCounters?
     private var lastTrouble: String?
@@ -309,7 +310,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var titleBarHeight: CGFloat = 0
     private var titleBarConstraint: NSLayoutConstraint?
     private var titleBarView: NSView?
-    private var latencyTimer: Timer?
+    private var latencyPolling: ProxyLatencyPolling?
 
     init(request: VMHelperRequest) {
         self.request = request
@@ -324,6 +325,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         guard let directory = request.machineDirectory else { HelperIO.fail("The request names no machine.") }
         files = VMLibrary.MachineFiles(directory: URL(fileURLWithPath: directory, isDirectory: true))
         do {
+            try VMClipboardTransfer(files: files).discard()
             try prepareMachine()
             guard let hardwareModel = VZMacHardwareModel(dataRepresentation: try Data(contentsOf: files.hardwareModel)),
                   hardwareModel.isSupported else {
@@ -480,6 +482,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             window.setContentSize(NSSize(width: size.width, height: size.height + titleHeight))
             window.contentMinSize = NSSize(width: 480, height: 480 * CGFloat(display.pixelsHigh) / CGFloat(display.pixelsWide) + titleHeight)
             let model = MachineTitleBarModel(name: request.windowTitle, bar: bar, texts: request.texts)
+            if request.allowsClipboardImport == true { model.importClipboard = { [weak self] in self?.transferClipboard() } }
             titleBar = model
             let host = NSHostingView(rootView: MachineTitleBar(model: model))
             // The AppKit constraints already place this strip across the title bar.
@@ -512,7 +515,16 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             titleBarView = host
             window.contentView = content
             self.screen = screen
-            startTimingTheProxy()
+            if let host = bar.pingHost, let port = bar.pingPort, let value = UInt16(exactly: port),
+               value > 0, let endpointPort = NWEndpoint.Port(rawValue: value) {
+                latencyPolling = ProxyLatencyPolling { [weak self] in
+                    ProxyLatency.measure(host: host, port: endpointPort) { [weak self] milliseconds in
+                        guard let self, !self.finished, let bar = self.titleBar else { return }
+                        bar.latency = milliseconds
+                        bar.latencyFailed = milliseconds == nil
+                    }
+                }
+            }
         } else {
             // A profile's machine: its screen, in a view a start's cover is put over
             // (`putUpCover`).
@@ -536,6 +548,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
         self.window = window
+        updateLatencyVisibility()
         // Once AppKit has put the window's buttons where this system puts them.
         DispatchQueue.main.async { [weak self] in self?.alignTitleBarWithButtons() }
         // In sight as it opens; AppKit says when that changes (`windowDidChangeOcclusionState`).
@@ -617,6 +630,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         showTitleBar(true)
     }
 
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { showTitleBar(false) }
+
     /// Under Lumen's bar the screen keeps its shape as the window is resized: the window's content
     /// is its whole frame there, so AppKit's aspect ratio would take the bar for part of the screen.
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
@@ -665,28 +680,14 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         guard titleBar != nil else { return }
         titleBarConstraint?.constant = shown ? titleBarHeight : 0
         titleBarView?.isHidden = !shown
+        updateLatencyVisibility()
     }
 
     // MARK: The proxy's answer time
 
-    /// The bar's figure for the proxy: how long it takes to take a TCP connection, timed now and
-    /// every fifteen seconds. Only the proxy (or a link's server) is connected to — nothing that
-    /// leaves this Mac goes anywhere else — and the connection is closed as soon as it is made.
-    private func startTimingTheProxy() {
-        guard let bar = titleBar?.bar, let host = bar.pingHost, let port = bar.pingPort,
-              let endpointPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)), port > 0 else { return }
-        let time = { [weak self] in
-            ProxyLatency.measure(host: host, port: endpointPort) { milliseconds in
-                DispatchQueue.main.async {
-                    guard let self, let model = self.titleBar else { return }
-                    model.latency = milliseconds
-                    model.latencyFailed = milliseconds == nil
-                }
-            }
-        }
-        time()
-        latencyTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in time() }
-        latencyTimer?.tolerance = 3
+    private func updateLatencyVisibility() {
+        guard let window else { return }
+        latencyPolling?.setVisible(window.occlusionState.contains(.visible) && !window.isMiniaturized && titleBarView?.isHidden == false)
     }
 
     // MARK: Out of sight
@@ -696,6 +697,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window, !finished else { return }
         let seen = window.occlusionState.contains(.visible)
+        updateLatencyVisibility()
         holdPrecision(seen)
         if screenSleep.window(seen: seen, at: Date()) == .wake {
             leaveScreenSleepWord(false)
@@ -828,6 +830,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     /// The machine is shutting down or going to sleep: a cover that is up stays, and no longer goes.
     private func haltCover() {
+        endClipboardTransfer()
         guard let startCover else { return }
         MainActor.assumeIsolated { startCover.halt() }
     }
@@ -855,6 +858,78 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             if let key = event(.keyUp, both, 3, "f") { machineView.keyUp(with: key) }
             if let up = event(.flagsChanged, .control, 55, "") { machineView.flagsChanged(with: up) }
             if let up = event(.flagsChanged, [], 59, "") { machineView.flagsChanged(with: up) }
+        }
+    }
+
+    private func endClipboardTransfer() {
+        clipboardTask?.cancel()
+        clipboardTask = nil
+        if let files { try? VMClipboardTransfer(files: files).discard() }
+        titleBar?.clipboardPending = false
+    }
+
+    private func clipboardMessage(_ key: String, _ fallback: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = text(key, fallback)
+        alert.beginSheetModal(for: window)
+    }
+
+    @objc private func transferClipboard() {
+        guard request.allowsClipboardImport == true, let window, window.isKeyWindow,
+              window.attachedSheet == nil, machine?.state == .running, !stopping, !waking, !finished,
+              clipboardTask == nil else { return }
+        let transfer = VMClipboardTransfer(files: files)
+        let statusURL = files.status
+        let revision = request.settingsRevision
+        titleBar?.clipboardPending = true
+        titleBar?.clipboardReceived = false
+        clipboardTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = await Task.detached { try? VMGuestStatus.read(from: statusURL).get() }.value
+            guard !Task.isCancelled else { return }
+            defer {
+                self.titleBar?.clipboardPending = false
+                self.clipboardTask = nil
+            }
+            guard window.isKeyWindow, window.attachedSheet == nil, !self.stopping else { return }
+            if let version = status?.toolsVersion, version < 15 {
+                self.clipboardMessage("clipboardTools", "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.")
+                return
+            }
+            guard status?.stage == .ready, revision != nil, status?.readyRevision == revision, (status?.toolsVersion ?? 0) >= 15 else {
+                self.clipboardMessage("clipboardWait", "Wait for the guest to finish starting. If needed, shut it down and start it again.")
+                return
+            }
+            let board = NSPasteboard.general
+            guard board.availableType(from: [.fileURL]) == nil, let value = board.string(forType: .string), !value.isEmpty else {
+                self.clipboardMessage("clipboardEmpty", "Copy some text on your Mac first.")
+                return
+            }
+            guard window.isKeyWindow, !self.stopping else { return }
+            do {
+                let id = try transfer.send(value)
+                defer { try? transfer.discard() }
+                for _ in 0..<40 {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    let received = await Task.detached { transfer.acknowledged(id) }.value
+                    try Task.checkCancellation()
+                    if received {
+                        self.titleBar?.clipboardReceived = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.titleBar?.clipboardReceived = false }
+                        NSAccessibility.post(element: window, notification: .announcementRequested,
+                            userInfo: [.announcement: self.text("clipboardReady", "Ready to paste"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                        return
+                    }
+                }
+                self.clipboardMessage("clipboardFailed", "The machine did not confirm the transfer. Please try again.")
+            } catch is CancellationError {
+                return
+            } catch VMClipboardTransfer.Failure.tooLarge {
+                self.clipboardMessage("clipboardLimit", "Choose a shorter text (up to 64 KB).")
+            } catch {
+                self.clipboardMessage("clipboardFailed", "The machine did not confirm the transfer. Please try again.")
+            }
         }
     }
 
@@ -989,6 +1064,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         let full = NSMenuItem(title: text("guestFullScreen", "Full Screen in the Machine"), action: #selector(guestFullScreenFromMenu), keyEquivalent: "")
         full.target = self
         menu.addItem(full)
+        if request.allowsClipboardImport == true {
+            let paste = NSMenuItem(title: text("clipboard", "Transfer Text from Mac"), action: #selector(transferClipboard), keyEquivalent: "")
+            paste.target = self
+            menu.addItem(paste)
+        }
         item.submenu = menu
         main.addItem(item)
         NSApp.mainMenu = main
@@ -1211,6 +1291,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// without that note the state is not kept.
     private func finishAsleep() -> Never {
         keepWindowPlacement()
+        endClipboardTransfer()
         finished = true
         trafficTimer?.invalidate()
         network?.stop()
@@ -1376,9 +1457,10 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     private func finish() -> Never {
         keepWindowPlacement()
+        endClipboardTransfer()
         finished = true
         trafficTimer?.invalidate()
-        latencyTimer?.invalidate()
+        latencyPolling?.setVisible(false)
         reportTraffic()
         network?.stop()
         try? FileManager.default.removeItem(at: shutdownRequestURL)
@@ -1389,6 +1471,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     private func fail(_ error: Error) -> Never {
+        endClipboardTransfer()
         finished = true
         network?.stop()
         HelperIO.fail(error)

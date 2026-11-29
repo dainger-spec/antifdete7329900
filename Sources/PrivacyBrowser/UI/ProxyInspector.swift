@@ -78,6 +78,9 @@ struct ProxyInspectorView: View {
                     if let latency = entry.lastCheck.flatMap({ $0.isAlive ? $0.latencyMilliseconds : nil }) {
                         fact(L("inspector.latency"), String(format: L("proxies.latency"), latency))
                     }
+                    if let check = entry.lastCheck, check.udpLabel != nil {
+                        fact(L("inspector.udp"), ProxyUDPText.help(check))
+                    }
                     fact(L("inspector.proxy.origin"), entry.originLine)
                     if entry.changeIPURL != nil {
                         fact(L("proxies.ipChange.fact"), L(entry.changesIPOnLaunch ? "proxies.ipChange.fact.onLaunch" : "proxies.ipChange.fact.byHand"))

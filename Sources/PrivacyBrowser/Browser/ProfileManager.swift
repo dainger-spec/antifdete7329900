@@ -917,7 +917,12 @@ final class ProfileManager: ObservableObject {
         async let outcome = ProxyUDPCheck.run(proxy: SOCKSProxy(host: proxy.host, port: port,
                                                                 username: proxy.username, password: proxy.password))
         async let tcpExit = ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent)
-        guard case let .supported(egress) = await outcome else { return (.unsupported, nil) }
+        let egress: SocketAddress
+        switch await outcome {
+        case .unsupported: return (.unsupported, nil)
+        case .inconclusive: return (.unknown, nil)
+        case .supported(let address): egress = address
+        }
         guard let exit = await tcpExit else {
             webRTCLog.notice("WebRTC: where the proxy's TCP leaves from could not be found out, so its UDP cannot be compared with it")
             return (.exitUnknown, nil)
@@ -1113,6 +1118,7 @@ final class ProfileManager: ObservableObject {
     /// geolocation service — and then a proxy that cannot reach only that is not reported).
     private func launchProbe(startURL: URL?) -> (ProxyProbe, reportsNoUpstream: Bool) {
         var configured = ProxyChecker.probe(latencySamples: 1)
+        configured.protocolSelection = .configured
         if let url = startURL, ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let host = url.host, !host.isEmpty {
             configured.targetHost = host
             configured.targetPort = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)

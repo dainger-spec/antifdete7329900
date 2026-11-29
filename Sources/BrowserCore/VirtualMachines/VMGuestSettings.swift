@@ -43,12 +43,13 @@ public struct VMGuestSettings: Equatable, Sendable {
     public var keyboard: [VMKeyboardLayout]
     /// The machine is shown as a browser: the menu bar and the Dock stay out of sight. (Tools 11.)
     public var browserMode: Bool
+    public var allowsClipboardImport: Bool
 
     public init(timeZone: String?, language: String?, hostName: String, startURL: String?, computerName: String? = nil,
                 appearance: VMAppearance? = nil, accent: VMAccent? = nil, opensSafari: Bool = true, wallpaper: Bool = false,
                 region: String? = nil, hourCycle: VMHourCycle? = nil, firstWeekday: Int? = nil, dockPosition: VMDockPosition? = nil,
                 dockAutohide: Bool? = nil, dockSize: VMDockSize? = nil, scrollBars: VMScrollBars? = nil, moreStartURLs: [String] = [],
-                keyboard: [VMKeyboardLayout] = [], browserMode: Bool = false) {
+                keyboard: [VMKeyboardLayout] = [], browserMode: Bool = false, allowsClipboardImport: Bool = false) {
         self.timeZone = timeZone.flatMap { Self.isTimeZone($0) ? $0 : nil }
         self.language = language.flatMap { LocalePlaces.isLanguageTag($0) ? $0 : nil }
         self.computerName = computerName.flatMap(Self.computerName)
@@ -71,6 +72,7 @@ public struct VMGuestSettings: Equatable, Sendable {
         // After a first page only: pages without one would be Safari's own start, and these.
         self.moreStartURLs = self.startURL == nil ? [] : Array(moreStartURLs.compactMap(Self.startURL).prefix(VMProfile.moreStartURLsLimit))
         self.keyboard = keyboard
+        self.allowsClipboardImport = allowsClipboardImport
         self.browserMode = browserMode
         revision = ""
         revision = Self.revision(of: lines(withRevision: false))
@@ -96,7 +98,7 @@ public struct VMGuestSettings: Equatable, Sendable {
                   dockSize: profile.dockSize.flatMap(VMDockSize.init(rawValue:)),
                   scrollBars: profile.scrollBars.flatMap(VMScrollBars.init(rawValue:)), moreStartURLs: profile.moreStartURLs,
                   keyboard: VMKeyboardLayout.layouts(setting: profile.keyboard, language: profile.language),
-                  browserMode: profile.browserMode)
+                  browserMode: profile.browserMode, allowsClipboardImport: profile.allowsClipboardImport)
     }
 
     public static let fileName = "lumen-settings.env"
@@ -146,6 +148,7 @@ public struct VMGuestSettings: Equatable, Sendable {
         if let startURL { lines.append("LUMEN_START_URL=\(startURL)") }
         for (index, url) in moreStartURLs.enumerated() { lines.append("LUMEN_START_URL_\(index + 2)=\(url)") }
         if !keyboard.isEmpty { lines.append("LUMEN_KEYBOARD=\(keyboard.map(\.rawValue).joined(separator: ","))") }
+        if allowsClipboardImport { lines.append("LUMEN_CLIPBOARD_IMPORT=1") }
         if browserMode { lines.append("LUMEN_BROWSER_MODE=1") }
         return lines
     }

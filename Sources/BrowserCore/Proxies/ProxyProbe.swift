@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 /// Asks a proxy, one step at a time, what it is and whether it works (`ProxyDiagnosis`):
@@ -5,8 +10,8 @@ import Foundation
 ///   1. its name, resolved (an IP address is taken as it is) — when every address is a VPN's
 ///      substitute (`SubstituteDNS`) and no proxy answers there, that is the verdict;
 ///   2. a TCP connection to it;
-///   3. a handshake as a SOCKS5 proxy and, on another connection at the same time, as an HTTP
-///      proxy (CONNECT) — whichever answers is what it is, whatever the list says;
+///   3. the configured SOCKS5 or HTTP CONNECT handshake on launch, or both on separate sockets
+///      when the Proxies screen asks which protocols the endpoint supports;
 ///   4. the login, when it asks for one (SOCKS5's RFC 1929, HTTP's `Proxy-Authorization: Basic`);
 ///   5. a tunnel to `target` (CONNECT): can it reach a site at all;
 ///   6. two more tunnels the same way, for a median latency and how steady it is.
@@ -22,6 +27,16 @@ import Foundation
 /// A proxy spoken to through TLS (`https://`) is only connected to: its handshake is inside TLS,
 /// which the checker's request through it covers (`Verdict.reachable`).
 public struct ProxyProbe: Sendable {
+    public enum ProtocolSelection: Sendable {
+        /// Check the transport the browser will actually use.
+        case configured
+        /// A VM can use an alternative transport if the configured one fails.
+        case configuredThenAlternative
+        /// An explicit diagnostic also discovers ports that support both protocols.
+        case discoverBoth
+    }
+
+    public var protocolSelection: ProtocolSelection = .discoverBoth
     public struct Timeouts: Sendable {
         /// For the resolver's answer.
         public var resolve: TimeInterval
@@ -29,7 +44,7 @@ public struct ProxyProbe: Sendable {
         public var connect: TimeInterval
         /// For each answer of the handshake, the login and the tunnel.
         public var answer: TimeInterval
-        /// Once one handshake has answered, how much longer the other gets (a port that speaks both).
+        /// Once one protocol has opened a tunnel, how much longer the other gets.
         public var grace: TimeInterval
 
         public init(resolve: TimeInterval = 5, connect: TimeInterval = 5, answer: TimeInterval = 5, grace: TimeInterval = 1) {
@@ -69,6 +84,9 @@ public struct ProxyProbe: Sendable {
 
     /// The diagnosis, on this thread (it waits on the network: never call it on the main thread).
     public func runNow(_ proxy: ProxySettings) -> ProxyDiagnosis {
+        guard (1...65535).contains(targetPort) else {
+            return ProxyDiagnosis(verdict: .noUpstream, answer: "Invalid tunnel destination port")
+        }
         // A share link's proxy is asked through its relay, and only through it: with none running,
         // nothing is (`ProxyRoutes`). What answers is the relay; the link's server shows in whether
         // anything comes back through it (the checker's next step).
@@ -104,18 +122,18 @@ public struct ProxyProbe: Sendable {
     private func diagnose(_ proxy: ProxySettings, at addresses: [ProbeSocket.Address]) -> ProxyDiagnosis {
         // 2. A connection: the first address that takes one.
         var failures: [ProbeSocket.ConnectFailure] = []
-        var reached: ProbeSocket.Address?
+        var reached: (ProbeSocket.Address, FirstConnection)?
         for address in addresses.prefix(4) {
+            let started = ProbeClock.now
             switch ProbeSocket.connect(to: address, timeout: timeouts.connect) {
             case .success(let connection):
-                connection.close()
-                reached = address
+                reached = (address, FirstConnection(socket: connection, started: started))
             case .failure(let failure):
                 failures.append(failure)
             }
             if reached != nil { break }
         }
-        guard let address = reached else {
+        guard let (address, first) = reached else {
             if failures.contains(.refused) { return ProxyDiagnosis(verdict: .refused) }
             if failures.contains(.unreachable) { return ProxyDiagnosis(verdict: .unreachable) }
             if case .other(let number)? = failures.first(where: { if case .other = $0 { return true } else { return false } }) {
@@ -124,11 +142,12 @@ public struct ProxyProbe: Sendable {
             return ProxyDiagnosis(verdict: .connectTimeout)
         }
         if proxy.kind == .httpConnect && proxy.tlsToProxy {
+            first.socket.close()
             return ProxyDiagnosis(verdict: .reachable, kinds: [.httpConnect], connectedAddress: address.text)
         }
 
-        // 3–5. Both handshakes at once, each on its own connection.
-        let (socks, http) = attempts(on: address, proxy: proxy)
+        // 3–5. The launch policy or the explicit protocol discovery check.
+        let (socks, http) = attempts(on: address, proxy: proxy, first: first)
         var diagnosis = Self.verdict(socks: socks, http: http, preferred: proxy.kind, hasCredentials: proxy.username != nil)
         diagnosis.connectedAddress = address.text
 
@@ -195,7 +214,7 @@ public struct ProxyProbe: Sendable {
         var status: Int?
     }
 
-    /// Cancels the handshake still waiting once the other has answered and its grace is over.
+    /// Cancels the handshake still waiting once the other has opened a tunnel and its grace is over.
     final class Token: @unchecked Sendable {
         private let lock = NSLock()
         private var connection: ProbeSocket.Connection?
@@ -223,23 +242,38 @@ public struct ProxyProbe: Sendable {
         }
     }
 
-    private func attempts(on address: ProbeSocket.Address, proxy: ProxySettings) -> (socks: Attempt, http: Attempt) {
+    // The reachability step already opened a socket. Use it for the preferred handshake
+    // and include its connect time in the latency sample.
+    private struct FirstConnection: Sendable {
+        let socket: ProbeSocket.Connection
+        let started: TimeInterval
+    }
+
+    private func attempts(on address: ProbeSocket.Address, proxy: ProxySettings, first: FirstConnection) -> (socks: Attempt, http: Attempt) {
+        if protocolSelection != .discoverBoth {
+            if proxy.kind == .socks5 {
+                let socks = socksAttempt(on: address, proxy: proxy, token: nil, first: first)
+                let needsHTTP = protocolSelection == .configuredThenAlternative && socks.confirmed?.tunnel != .open
+                return (socks, needsHTTP ? httpAttempt(on: address, proxy: proxy, token: nil) : .cancelled)
+            }
+            let http = httpAttempt(on: address, proxy: proxy, token: nil, first: first)
+            let needsSOCKS = protocolSelection == .configuredThenAlternative && http.confirmed?.tunnel != .open
+            return (needsSOCKS ? socksAttempt(on: address, proxy: proxy, token: nil) : .cancelled, http)
+        }
         let socksBox = ResultBox<Attempt>(), httpBox = ResultBox<Attempt>()
         let socksToken = Token(), httpToken = Token()
         let finished = DispatchSemaphore(value: 0)
         Thread {
-            socksBox.set(self.socksAttempt(on: address, proxy: proxy, token: socksToken))
+            socksBox.set(self.socksAttempt(on: address, proxy: proxy, token: socksToken, first: proxy.kind == .socks5 ? first : nil))
             finished.signal()
         }.start()
         Thread {
-            httpBox.set(self.httpAttempt(on: address, proxy: proxy, token: httpToken))
+            httpBox.set(self.httpAttempt(on: address, proxy: proxy, token: httpToken, first: proxy.kind == .socks5 ? nil : first))
             finished.signal()
         }.start()
         finished.wait()
-        // One has finished. A handshake that confirmed a proxy gives the other a moment more, then
-        // stops it; anything else waits for the other's own timeouts.
-        let firstConfirmed = socksBox.current?.confirmed != nil || httpBox.current?.confirmed != nil
-        if firstConfirmed {
+        // A quick refusal on one protocol says nothing about whether the other can connect.
+        if socksBox.current?.confirmed?.tunnel == .open || httpBox.current?.confirmed?.tunnel == .open {
             if finished.wait(timeout: .now() + timeouts.grace) == .timedOut {
                 socksToken.cancel()
                 httpToken.cancel()
@@ -251,8 +285,10 @@ public struct ProxyProbe: Sendable {
         return (socksBox.current ?? .cancelled, httpBox.current ?? .cancelled)
     }
 
-    private func open(_ address: ProbeSocket.Address, token: Token?) -> Result<ProbeSocket.Connection, ProbeSocket.ConnectFailure> {
-        switch ProbeSocket.connect(to: address, timeout: timeouts.connect) {
+    private func open(_ address: ProbeSocket.Address, token: Token?, first: FirstConnection?) -> Result<ProbeSocket.Connection, ProbeSocket.ConnectFailure> {
+        let result = first.map { Result<ProbeSocket.Connection, ProbeSocket.ConnectFailure>.success($0.socket) }
+            ?? ProbeSocket.connect(to: address, timeout: timeouts.connect)
+        switch result {
         case .success(let connection):
             if let token, !token.hold(connection) { return .failure(.other(ECANCELED)) }
             return .success(connection)
@@ -261,10 +297,10 @@ public struct ProxyProbe: Sendable {
         }
     }
 
-    func socksAttempt(on address: ProbeSocket.Address, proxy: ProxySettings, token: Token?) -> Attempt {
-        let started = ProbeClock.now
+    private func socksAttempt(on address: ProbeSocket.Address, proxy: ProxySettings, token: Token?, first: FirstConnection? = nil) -> Attempt {
+        let started = first?.started ?? ProbeClock.now
         let connection: ProbeSocket.Connection
-        switch open(address, token: token) {
+        switch open(address, token: token, first: first) {
         case .success(let opened): connection = opened
         case .failure(let failure): return token?.cancelled == true ? .cancelled : .noConnection(failure)
         }
@@ -314,9 +350,17 @@ public struct ProxyProbe: Sendable {
 
         // The tunnel: CONNECT to the target, named (the proxy resolves it).
         var request: [UInt8] = [0x05, 0x01, 0x00]
-        let host = Array(targetHost.utf8)
-        if let literal = Self.ipv4Bytes(targetHost) {
+        let name = Self.unbracketedHost(targetHost)
+        let host = Array(name.utf8)
+        if let literal = Self.ipv4Bytes(name) {
             request += [0x01] + literal
+        } else if name.contains(":") {
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, name, &address) == 1 else {
+                return confirmed(authentication, .notTried, "Invalid IPv6 tunnel destination")
+            }
+            request.append(0x04)
+            withUnsafeBytes(of: address) { request.append(contentsOf: $0) }
         } else if host.count <= 255 {
             request += [0x03, UInt8(host.count)] + host
         } else {
@@ -324,22 +368,39 @@ public struct ProxyProbe: Sendable {
         }
         request += [UInt8(targetPort >> 8), UInt8(targetPort & 0xFF)]
         guard connection.send(Data(request), before: deadline()) else { return confirmed(authentication, .closed) }
-        let (status, reply) = connection.receive(exactly: 2, before: deadline())
-        switch status {
-        case .data:
-            let code = reply[reply.startIndex + 1]
-            return code == 0x00 ? confirmed(authentication, .open) : confirmed(authentication, .refused, Self.socksReply(code))
-        case .timedOut:
-            return confirmed(authentication, .silent)
-        default:
-            return confirmed(authentication, .closed)
+        let replyDeadline = deadline()
+        func interrupted(_ status: ProbeSocket.Connection.Received) -> Attempt {
+            confirmed(authentication, status == .timedOut ? .silent : .closed)
         }
+        let (status, reply) = connection.receive(exactly: 2, before: replyDeadline)
+        guard case .data = status else { return interrupted(status) }
+        guard reply[0] == 5 else { return confirmed(authentication, .refused, "SOCKS5: invalid reply version") }
+        guard reply[1] == 0 else { return confirmed(authentication, .refused, Self.socksReply(reply[1])) }
+
+        // A success reply includes a bound address and port, which can arrive in later reads.
+        let (addressStatus, addressHeader) = connection.receive(exactly: 2, before: replyDeadline)
+        guard case .data = addressStatus else { return interrupted(addressStatus) }
+        guard addressHeader[0] == 0 else { return confirmed(authentication, .refused, "SOCKS5: invalid reserved byte") }
+        let addressLength: Int
+        switch addressHeader[1] {
+        case 1: addressLength = 4
+        case 4: addressLength = 16
+        case 3:
+            let (lengthStatus, length) = connection.receive(exactly: 1, before: replyDeadline)
+            guard case .data = lengthStatus else { return interrupted(lengthStatus) }
+            guard length[0] > 0 else { return confirmed(authentication, .refused, "SOCKS5: empty bound address") }
+            addressLength = Int(length[0])
+        default: return confirmed(authentication, .refused, "SOCKS5: unknown bound address type")
+        }
+        let (tailStatus, _) = connection.receive(exactly: addressLength + 2, before: replyDeadline)
+        guard case .data = tailStatus else { return interrupted(tailStatus) }
+        return confirmed(authentication, .open)
     }
 
-    func httpAttempt(on address: ProbeSocket.Address, proxy: ProxySettings, token: Token?) -> Attempt {
-        let started = ProbeClock.now
+    private func httpAttempt(on address: ProbeSocket.Address, proxy: ProxySettings, token: Token?, first: FirstConnection? = nil) -> Attempt {
+        let started = first?.started ?? ProbeClock.now
         let connection: ProbeSocket.Connection
-        switch open(address, token: token) {
+        switch open(address, token: token, first: first) {
         case .success(let opened): connection = opened
         case .failure(let failure): return token?.cancelled == true ? .cancelled : .noConnection(failure)
         }
@@ -355,7 +416,7 @@ public struct ProxyProbe: Sendable {
         guard connection.send(Data(request.utf8), before: deadline) else {
             return token?.cancelled == true ? .cancelled : .closed
         }
-        let (status, head) = connection.receive(until: Data("\r\n\r\n".utf8), limit: 8192, before: deadline)
+        let (status, head) = connection.receiveConnectResponse(before: deadline)
         if head.isEmpty {
             if token?.cancelled == true { return .cancelled }
             switch status {
@@ -370,10 +431,16 @@ public struct ProxyProbe: Sendable {
         let elapsed = Self.milliseconds(since: started)
         let authentication: ProxyDiagnosis.Authentication
         let tunnel: Tunnel
+        var answer = line
         switch code {
         case 200..<300:
             authentication = credentials == nil ? .notRequired : .accepted
-            tunnel = .open
+            if case .data = status {
+                tunnel = .open
+            } else {
+                tunnel = status == .timedOut ? .silent : .closed
+                answer = "HTTP CONNECT: incomplete response headers"
+            }
         case 407:
             authentication = credentials == nil ? .missing : .rejected
             tunnel = .notTried
@@ -381,7 +448,7 @@ public struct ProxyProbe: Sendable {
             authentication = credentials == nil ? .notRequired : .accepted
             tunnel = .refused
         }
-        return .confirmed(Confirmed(kind: .httpConnect, authentication: authentication, tunnel: tunnel, answer: line,
+        return .confirmed(Confirmed(kind: .httpConnect, authentication: authentication, tunnel: tunnel, answer: answer,
                                     milliseconds: elapsed, status: code))
     }
 
@@ -460,7 +527,13 @@ public struct ProxyProbe: Sendable {
 
     /// "host:port", an IPv6 host in brackets.
     static func authority(_ host: String, _ port: Int) -> String {
-        "\(host.contains(":") ? "[\(host)]" : host):\(port)"
+        let name = unbracketedHost(host)
+        return "\(name.contains(":") ? "[\(name)]" : name):\(port)"
+    }
+
+    private static func unbracketedHost(_ host: String) -> String {
+        if host.hasPrefix("["), host.hasSuffix("]"), host.contains(":") { return String(host.dropFirst().dropLast()) }
+        return host
     }
 
     static func ipv4Bytes(_ host: String) -> [UInt8]? {

@@ -172,8 +172,11 @@ enum HistoryWindowReader {
             }
             // A list whose rows said nothing: what the table itself gives accessibility, row by row;
             // and what it shows, read from its pixels.
-            if look.texts.isEmpty {
-                for element in table.accessibilityRows() ?? [] where look.texts.count < 200 {
+            // An outline can return NSOutlineRow objects for AXRows. Iterating the imported
+            // [NSAccessibilityRow] would trap before we can read those objects' accessibility text.
+            if look.texts.isEmpty,
+               let rows = table.perform(#selector(NSTableView.accessibilityRows))?.takeUnretainedValue() as? [Any] {
+                for element in rows where look.texts.count < 200 {
                     look.texts += accessibleTexts(of: element, depth: 0)
                 }
             }
@@ -210,22 +213,22 @@ enum HistoryWindowReader {
     private static func recognizedTexts(in view: NSView) -> [String] {
         let bounds = view.bounds
         guard bounds.width > 1, bounds.height > 1 else { return [] }
-        var image: CGImage?
         if let rep = view.bitmapImageRepForCachingDisplay(in: bounds) {
             view.cacheDisplay(in: bounds, to: rep)
-            image = rep.cgImage
+            let lines = recognize(rep.cgImage)
+            if !lines.isEmpty { return lines }
         }
-        if image == nil || recognize(image).isEmpty, let layer = view.layer {
+        if let layer = view.layer {
             let scale = view.window?.backingScaleFactor ?? 2
             let width = Int(bounds.width * scale), height = Int(bounds.height * scale)
             if let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
                 context.scaleBy(x: scale, y: scale)
                 layer.render(in: context)
-                image = context.makeImage()
+                return recognize(context.makeImage())
             }
         }
-        return recognize(image)
+        return []
     }
 
     /// Each region as the window server shows it: its window's picture (`/usr/sbin/screencapture

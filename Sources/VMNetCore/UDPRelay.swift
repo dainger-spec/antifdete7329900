@@ -233,8 +233,7 @@ final class UDPAssociation {
     /// When the association must have come up by.
     var deadline: Double
     var attemptDeadline = Double.infinity
-    var attempts = 0
-    var addressIndex = 0
+    var addresses: ProxyResolver.AddressAttempts?
     var lastError = "no address"
     var outgoing: [UInt8] = []
     var outgoingSent = 0

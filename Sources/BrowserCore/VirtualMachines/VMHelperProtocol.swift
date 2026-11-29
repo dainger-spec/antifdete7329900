@@ -97,6 +97,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
     /// The machine is shown as a browser: its guest's front window (Safari) is put full screen
     /// once its macOS has started, and the window covers the desktop until then.
     public var browserMode: Bool?
+    public var allowsClipboardImport: Bool?
     /// The settings a profile's machine starts with (`VMGuestSettings.revision`), as its guest's
     /// boot script names them back once they are in place (`VMGuestStatus.readyRevision`): until
     /// then a start's window keeps the machine's screen behind a cover (`VMStartCover`). Nil: no
@@ -201,6 +202,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
         let revision = VMGuestSettings(profile: profile).revision
         request.stateStamp = request.stamp(settingsRevision: revision)
         request.settingsRevision = revision
+        request.allowsClipboardImport = profile.allowsClipboardImport ? true : nil
         request.sleepsScreenWhenHidden = profile.sleepsScreenWhenHidden ? true : nil
         // UDP only by the route decided for this run, and only the way the machine's network goes:
         // a proxy's relay for a machine with a proxy, this Mac's own for one without.

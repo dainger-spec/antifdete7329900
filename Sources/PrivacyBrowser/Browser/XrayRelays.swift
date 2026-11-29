@@ -118,7 +118,9 @@ final class XrayRelays {
             guard let port = Self.freePort() else { break }
             let relay = Relay(owner: owner, link: text, serverPort: link.port, inbound: XrayConfig.Inbound.random(port: port), onDied: onDied)
             relays[relay.id] = relay
-            if await launch(relay, link: link, executable: executable) {
+            let ready = await launch(relay, link: link, executable: executable)
+            guard !relay.stopping, relays[relay.id] === relay else { throw StartError.didNotStart }
+            if ready {
                 ProxyRoutes.shared.add(relay.inbound.route, for: text, id: relay.id)
                 let pid = relay.process?.processIdentifier ?? 0
                 log.notice("The relay of \(owner.uuidString, privacy: .public) runs (\(link.scheme.rawValue, privacy: .public), pid \(pid, privacy: .public))")
@@ -158,7 +160,7 @@ final class XrayRelays {
     /// becomes Xray (`XrayRelayLauncher`), its configuration on standard input. True once it answers
     /// a SOCKS5 login with the launch's credentials.
     private func launch(_ relay: Relay, link: ShareLink, executable: URL) async -> Bool {
-        guard let launcher = Bundle.main.executableURL, var config = try? XrayConfig.json(for: link, inbound: relay.inbound) else {
+        guard !relay.stopping, let launcher = Bundle.main.executableURL, var config = try? XrayConfig.json(for: link, inbound: relay.inbound) else {
             return false
         }
         defer { config.resetBytes(in: 0..<config.count) }

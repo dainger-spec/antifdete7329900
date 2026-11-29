@@ -278,7 +278,7 @@ public enum VMSetupState: Equatable, Sendable {
 /// sight a while, `VMScreenSleep`), and woken when the word is gone — only where the person's
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
-    public static let version = 14
+    public static let version = 15
     /// The first tools whose script says which step it is at and when the settings are in.
     public static let saysWhenReady = 13
     /// From this version on an installed boot script takes a newer copy of itself at a machine's

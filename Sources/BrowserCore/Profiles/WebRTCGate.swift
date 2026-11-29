@@ -66,7 +66,7 @@ public enum ProxyUDPSupport: String, Codable, Equatable, Sendable, CaseIterable 
     case unknown
     /// The proxy relays UDP, and from the address its TCP leaves from.
     case supported
-    /// It does not: UDP ASSOCIATE refused, or nothing came back through the association.
+    /// The proxy reports that UDP ASSOCIATE is unsupported. Older stored checks also used this for timeouts.
     case unsupported
     /// It relays UDP, but from another address than its TCP: a site would see two addresses, which
     /// tells it the profile goes through a proxy.

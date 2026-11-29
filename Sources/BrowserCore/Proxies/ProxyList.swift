@@ -52,8 +52,10 @@ public struct ProxyCheckResult: Codable, Equatable, Sendable {
         guard isAlive, let udp else { return nil }
         switch udp {
         case .supported: return .supported
-        case .unsupported, .elsewhere: return .unsupported
-        case .unknown, .exitUnknown: return .unchecked
+        case .unsupported: return .unsupported
+        case .elsewhere: return .elsewhere
+        case .exitUnknown: return .exitUnknown
+        case .unknown: return .unchecked
         }
     }
 
@@ -103,11 +105,12 @@ public struct ProxyCheckResult: Codable, Equatable, Sendable {
     }
 }
 
-/// The three things said of a proxy's UDP (the lead, 7 November): it carries WebRTC, it does not
-/// (WebRTC will not work in profiles with it), or it could not be found out.
+/// Visible result, including cases where UDP answered but its exit could not be verified.
 public enum ProxyUDPLabel: String, Equatable, Sendable, CaseIterable {
     case supported
     case unsupported
+    case elsewhere
+    case exitUnknown
     case unchecked
 }
 

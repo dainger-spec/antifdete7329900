@@ -29,6 +29,10 @@ struct InspectorInfo {
 /// actions. 320 pt, over the light at 80 % like the sidebar.
 struct ProfileInspectorView: View {
     @Environment(\.tagColors) private var tagColors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var noteExpanded = false
+    @State private var notePreviewHeight: CGFloat = 0
+    @State private var fullNoteHeight: CGFloat = 0
     let row: ProfileRowItem
     let info: InspectorInfo
     let actions: ProfileActions
@@ -51,6 +55,9 @@ struct ProfileInspectorView: View {
                             Button(L("inspector.failed.retry")) { actions.launch(row.id) }.buttonStyle(.lumenGhost)
                         }
                     }
+                }
+                if !row.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    noteSection
                 }
                 if let warmUp = row.warmUp {
                     section(L("inspector.warmUp"), trailing: String(format: L("inspector.warmUp.page"), warmUp.currentPage, warmUp.total)) {
@@ -90,6 +97,7 @@ struct ProfileInspectorView: View {
             }
         }
         .scrollIndicators(.automatic)
+        .onChange(of: row.notes) { _, _ in noteExpanded = false }
     }
 
     private var head: some View {
@@ -195,6 +203,44 @@ struct ProfileInspectorView: View {
             guard let date = row.lastUsed else { return L("profiles.row.neverLaunched") }
             return String(format: L("profiles.row.lastUsed"), date.shownRelative)
         }
+    }
+
+    private var noteSection: some View {
+        section(L("inspector.note"), accessory: {
+            if fullNoteHeight > notePreviewHeight {
+                Button {
+                    withAnimation(Motion.isReduced(reduceMotion) ? nil : Motion.reflow) { noteExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(noteExpanded ? L("inspector.note.less") : L("inspector.note.more"))
+                        Image(systemName: noteExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }) {
+            noteText(limited: !noteExpanded)
+                .textSelection(.enabled)
+                .background(alignment: .topLeading) {
+                    // Measure the other layout at the very same width, without adding it to the scroll area.
+                    noteText(limited: noteExpanded).hidden().accessibilityHidden(true)
+                }
+        }
+    }
+
+    private func noteText(limited: Bool) -> some View {
+        Text(verbatim: row.notes)
+            .font(.lumenBody)
+            .foregroundStyle(Theme.textPrimary)
+            .lineLimit(limited ? 3 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if limited { notePreviewHeight = height } else { fullNoteHeight = height }
+            }
     }
 
     // MARK: Network
@@ -405,7 +451,9 @@ struct ProfileInspectorView: View {
 
     // MARK: Parts
 
-    private func section<Content: View>(_ title: String, trailing: String? = nil, @ViewBuilder content: () -> Content) -> some View {
+    private func section<Accessory: View, Content: View>(_ title: String, trailing: String? = nil,
+                                                       @ViewBuilder accessory: () -> Accessory = { EmptyView() },
+                                                       @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).lumenCaps().accessibilityAddTraits(.isHeader)
@@ -413,6 +461,7 @@ struct ProfileInspectorView: View {
                 if let trailing {
                     Text(trailing).font(.lumenSecondary).foregroundStyle(Theme.textSecondary).monospacedDigit()
                 }
+                accessory()
             }
             .padding(.bottom, 8)
             content()

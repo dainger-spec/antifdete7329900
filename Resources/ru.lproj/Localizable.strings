@@ -1029,8 +1029,11 @@
 "proxies.origin.service.short" = "Из сервиса";
 "proxies.udp.supported" = "UDP работает";
 "proxies.udp.unsupported" = "Нет UDP";
-"proxies.udp.unchecked" = "UDP не проверен";
-"proxies.udp.supported.help" = "WebRTC идёт через прокси.";
+"proxies.udp.unchecked" = "UDP не подтверждён";
+"proxies.udp.elsewhere" = "UDP · другой IP";
+"proxies.udp.exitUnknown" = "UDP · IP не сверен";
+"proxies.udp.exitUnknown.help" = "Ответ по UDP получен. Проверить выходной IP для TCP не удалось.";
+"proxies.udp.supported.help" = "Ответ по UDP получен. Выходной IP совпадает с TCP.";
 "proxies.udp.unsupported.help" = "Прокси не передаёт UDP — WebRTC с ним работать не будет.";
 "proxies.udp.elsewhere.help" = "UDP выходит с другого адреса — WebRTC с этим прокси работать не будет.";
 "proxies.udp.unchecked.help" = "Проверить UDP не удалось. Проверьте прокси ещё раз.";
@@ -2012,6 +2015,9 @@
 
 /* The Profiles window's inspector: the selected profile at a glance */
 "inspector.title" = "Панель профиля";
+"inspector.note" = "Заметка";
+"inspector.note.more" = "Развернуть";
+"inspector.note.less" = "Свернуть";
 "inspector.show" = "Показать панель профиля";
 "inspector.hide" = "Скрыть панель профиля";
 "inspector.failed.open" = "Открыть проверку";
@@ -3157,6 +3163,8 @@
 "vm.error.limit.detail" = "Выключите одну из запущенных, и эта запустится.";
 "vm.error.baseOpen" = "Сначала закройте базовую систему";
 "vm.error.baseOpen.detail" = "Диск новой машины делается из её диска.";
+"vm.error.proxyChanged" = "Настройки прокси изменились";
+"vm.error.proxyChanged.detail" = "Запустите машину ещё раз, чтобы проверить новое подключение.";
 "vm.error.proxyDown" = "Прокси не отвечает";
 "vm.error.proxyDown.detail" = "Машина не запущена: без прокси она никуда бы не вышла. Проверьте прокси в разделе «Прокси».";
 "vm.error.proxyFailed" = "Машина не запущена: её прокси не прошёл проверку, и она бы никуда не вышла.";
@@ -3524,6 +3532,16 @@
 "vm.editor.start.more.note" = "По одному адресу в строке, до %d: каждая откроется в своей вкладке после первой.";
 "vm.editor.error.start.more" = "«%@» — не адрес страницы.";
 "vm.editor.error.start.more.many" = "Не больше %d дополнительных страниц.";
+"vm.editor.clipboard" = "Разрешить вставку текста с Mac";
+"vm.editor.clipboard.detail" = "Кнопка «Текст с Mac» передаёт скопированный текст только в эту машину. Затем нажмите ⌘V внутри неё.";
+"vm.window.clipboard" = "Передать текст с Mac";
+"vm.window.clipboardShort" = "Текст с Mac";
+"vm.window.clipboardReady" = "Можно вставлять ⌘V";
+"vm.window.clipboardTools" = "Для передачи текста нужны Lumen Tools 15 или новее. Перед созданием новой машины откройте базовую систему и запустите Install Lumen Tools.";
+"vm.window.clipboardWait" = "Дождитесь запуска гостевой macOS. Если сообщение повторится, выключите и снова запустите виртуальную машину.";
+"vm.window.clipboardEmpty" = "Сначала скопируйте текст на Mac.";
+"vm.window.clipboardLimit" = "Выберите текст покороче (до 64 КБ).";
+"vm.window.clipboardFailed" = "Виртуальная машина не подтвердила передачу. Попробуйте ещё раз.";
 "vm.editor.fullScreen" = "Открывать на весь экран";
 "vm.editor.fullScreen.detail" = "Окно машины при запуске занимает весь экран этого Mac.";
 "vm.tools.old" = "В базовой системе старые инструменты Lumen";
