@@ -383,6 +383,7 @@
 "editor.tags.remove" = "Remove the tag “%@”";
 "editor.notes" = "Notes";
 "editor.notes.placeholder" = "Anything to remember about this profile";
+"editor.notes.limit" = "Shorten the note to %ld characters to save the profile.";
 "editor.labels.note" = "Only you see these — sites never do.";
 "editor.location.footer" = "A site with advanced checks can notice the substitution.";
 "editor.search" = "Search engine";

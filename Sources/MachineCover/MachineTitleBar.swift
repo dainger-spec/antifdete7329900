@@ -9,7 +9,7 @@ public final class MachineTitleBarModel: ObservableObject {
     public let name: String
     public var importClipboard: (() -> Void)?
     @Published public var clipboardPending = false
-    @Published public var clipboardReceived = false
+    @Published public var clipboardReceipt: UUID?
     public let bar: VMHelperRequest.WindowBar
     /// The words (`VMHelperRequest.texts`, the keys `bar.…`); English where one is missing.
     public let texts: [String: String]
@@ -28,6 +28,14 @@ public final class MachineTitleBarModel: ObservableObject {
         self.name = name
         self.bar = bar
         self.texts = texts
+    }
+
+    public func confirmClipboardReceipt(_ id: UUID) {
+        clipboardReceipt = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard self?.clipboardReceipt == id else { return }
+            self?.clipboardReceipt = nil
+        }
     }
 
     func text(_ key: String, _ fallback: String) -> String { texts[key] ?? fallback }
@@ -79,8 +87,8 @@ public struct MachineTitleBar: View {
                 let label = model.text("clipboard", "Transfer Text from Mac")
                 Button(action: transfer) {
                     HStack(spacing: 4) {
-                        Image(systemName: model.clipboardReceived ? "checkmark" : "clipboard")
-                        Text(verbatim: model.clipboardReceived ? model.text("clipboardReady", "Ready to paste") :
+                        Image(systemName: model.clipboardReceipt != nil ? "checkmark" : "clipboard")
+                        Text(verbatim: model.clipboardReceipt != nil ? model.text("clipboardReady", "Ready to paste") :
                              model.text("clipboardShort", "Text from Mac"))
                     }
                     .fixedSize()

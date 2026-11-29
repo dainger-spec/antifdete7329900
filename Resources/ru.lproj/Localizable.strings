@@ -383,6 +383,7 @@
 "editor.tags.remove" = "Убрать тег «%@»";
 "editor.notes" = "Заметки";
 "editor.notes.placeholder" = "Что стоит помнить об этом профиле";
+"editor.notes.limit" = "Сократите заметку до %ld символов, чтобы сохранить профиль.";
 "editor.labels.note" = "Видны только вам — сайты их не видят.";
 "editor.location.footer" = "Сайт со сложными проверками может заметить подмену.";
 "editor.search" = "Поисковик";

@@ -335,6 +335,9 @@ struct ProfileEditorForm: View {
                     .lineLimit(3...8)
                     .lumenField(L("editor.notes.placeholder"), isEmpty: draft.notes.isEmpty, height: nil)
             }
+            if draft.trimmedNotes.count > ProfileConfiguration.maximumNotesLength {
+                EditorNote(ProfileDraft.noteLimitMessage, tone: .warning)
+            }
             EditorNote(L("editor.labels.note"))
             EditorDivider()
             EditorField(L("editor.startURL")) {

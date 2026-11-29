@@ -4606,6 +4606,19 @@ final class SelfTest {
         check("editor: tags, notes and the glyph are kept as written (each tag once, trimmed) and shown again as kept",
               keptTags && keptNotes && keptGlyph && shownAgain && glyphAgain,
               "tags \(labels.tags), notes \(labels.notes), glyph \(String(describing: labels.avatar))")
+        let boundary = String(repeating: "👩‍💻", count: ProfileConfiguration.maximumNotesLength)
+        labelled.notes = boundary + "Ж"
+        do {
+            _ = try labelled.makeConfiguration()
+            check("editor: saving an oversized note asks for a correction", false)
+        } catch {
+            let problem = ProfileDraft.saveProblem(error)
+            check("editor: saving an oversized note keeps the draft and points to its field",
+                  problem.topic == .profile && problem.text == ProfileDraft.noteLimitMessage && labelled.notes == boundary + "Ж")
+        }
+        labelled.notes.removeLast()
+        let corrected = try labelled.makeConfiguration()
+        check("editor: all characters of a corrected note at the limit are saved", corrected.notes == boundary)
         let plain = ProfileDraft(name: "Plain", configuration: ProfileConfiguration())
         let plainConfiguration = try plain.makeConfiguration()
         let plainKept: Bool = plainConfiguration.tags.isEmpty && plainConfiguration.notes.isEmpty && plainConfiguration.avatar == nil

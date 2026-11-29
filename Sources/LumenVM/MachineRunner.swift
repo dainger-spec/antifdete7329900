@@ -862,6 +862,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         clipboardTask = nil
         if let files { try? VMClipboardTransfer(files: files).discard() }
         titleBar?.clipboardPending = false
+        titleBar?.clipboardReceipt = nil
     }
 
     private func clipboardMessage(_ key: String, _ fallback: String) {
@@ -881,7 +882,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         let board = NSPasteboard.general
         let selectedChange = board.changeCount
         titleBar?.clipboardPending = true
-        titleBar?.clipboardReceived = false
+        titleBar?.clipboardReceipt = nil
         clipboardTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let status = await Task.detached { try? VMGuestStatus.read(from: statusURL).get() }.value
@@ -912,8 +913,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                     let received = await Task.detached { transfer.acknowledged(id) }.value
                     try Task.checkCancellation()
                     if received {
-                        self.titleBar?.clipboardReceived = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.titleBar?.clipboardReceived = false }
+                        self.titleBar?.confirmClipboardReceipt(id)
                         NSAccessibility.post(element: window, notification: .announcementRequested,
                             userInfo: [.announcement: self.text("clipboardReady", "Ready to paste"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
                         return

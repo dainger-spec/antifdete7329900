@@ -527,6 +527,9 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
     }
 
     public func validate() throws {
+        guard notes.count <= Self.maximumNotesLength else {
+            throw CoreError.invalidConfiguration("profile notes exceed the character limit")
+        }
         if let startURL {
             guard let scheme = startURL.scheme?.lowercased(), ["http", "https", "about"].contains(scheme) else {
                 throw CoreError.invalidConfiguration("start URL must be http(s) or about:")

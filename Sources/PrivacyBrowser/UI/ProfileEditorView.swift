@@ -444,6 +444,12 @@ struct ProfileDraft {
         return location.proxyEndpoint == ProxyLocation.endpoint(of: proxy) ? location : nil
     }
 
+    var trimmedNotes: String { notes.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    static var noteLimitMessage: String {
+        String(format: L("editor.notes.limit"), ProfileConfiguration.maximumNotesLength)
+    }
+
     func makeConfiguration() throws -> ProfileConfiguration {
         var configuration = ProfileConfiguration()
         var trimmedURL = startURL.trimmingCharacters(in: .whitespaces)
@@ -504,7 +510,7 @@ struct ProfileDraft {
         // saving such a profile unchanged is no edit.
         configuration.searchEngine = searchEngine == .standard ? nil : searchEngine
         configuration.tags = ProfileTags.normalized(tags)
-        configuration.notes = String(notes.trimmingCharacters(in: .whitespacesAndNewlines).prefix(ProfileConfiguration.maximumNotesLength))
+        configuration.notes = trimmedNotes
         configuration.avatar = avatarStyle
         if windowChoice == .custom && windowSize == nil {
             throw DraftProblem(String(format: L("editor.window.error"), WindowSize.minimumWidth,
@@ -534,6 +540,7 @@ extension ProfileDraft {
     static func saveProblem(_ error: Error) -> (text: String, topic: ProfileEditorForm.Topic?) {
         guard case let .invalidConfiguration(detail)? = error as? CoreError else { return (errorText(error), nil) }
         let known: [(prefix: String, topic: ProfileEditorForm.Topic, text: () -> String)] = [
+            ("profile notes exceed", .profile, { noteLimitMessage }),
             ("start URL must be", .profile, { L("editor.error.startURL.scheme") }),
             ("user agent must be", .identity, { L("editor.error.userAgent") }),
             ("geolocation out of range", .location, { L("editor.error.coords.range") }),
