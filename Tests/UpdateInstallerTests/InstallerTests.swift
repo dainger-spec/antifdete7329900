@@ -383,18 +383,21 @@ final class InstallerTests: XCTestCase {
 
     // MARK: Processes
 
-    /// The real process list: this test's own process runs from no bundle of its making; a copy of
-    /// `sleep` started from inside one is found, with its start time.
+    /// A process started inside the test bundle is found with its start time.
     func testTheProcessesRunningFromABundle() throws {
         XCTAssertEqual(BundleProcess.running(inside: installed), [])
         let tool = installed.appendingPathComponent("Contents/MacOS/sleeper")
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: tool)
+        // macOS can terminate a relocated Apple platform executable before it starts.
+        let fixture = root.appendingPathComponent("sleeper.c")
+        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(to: fixture, atomically: true, encoding: .utf8)
+        try run("/usr/bin/cc", [fixture.path, "-o", tool.path])
         let process = Process()
         process.executableURL = tool
-        process.arguments = ["30"]
         try process.run()
-        defer { process.terminate() }
-        Thread.sleep(forTimeInterval: 0.3)
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
         let running = BundleProcess.running(inside: installed)
         XCTAssertEqual(running.map(\.pid), [process.processIdentifier])
         XCTAssertLessThan(abs(running.first?.startedAt.timeIntervalSinceNow ?? 99), 5)
