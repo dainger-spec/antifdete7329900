@@ -1028,7 +1028,7 @@ struct AccountSettingsPage: View {
         if p.plan == "custom" {
             lines.append(String(format: L("license.custom.limits"), p.limits.profiles, p.limits.devices, p.limits.seats))
             if let bytes = p.limits.syncBytes {
-                let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
+                let size = bytes.formatted(.byteCount(style: .binary).locale(Localization.locale))
                 lines.append(bytes == 0 ? L("license.custom.sync.off") : String(format: L("license.custom.sync"), size))
             }
             var options: [String] = []
