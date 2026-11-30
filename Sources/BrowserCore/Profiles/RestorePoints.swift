@@ -196,6 +196,6 @@ extension ProfileRepository {
             throw CoreError.io("inspect \(url.lastPathComponent): errno \(errno)")
         }
         guard entry.st_mode & S_IFMT == S_IFREG else { throw RestorePointProblem.damaged }
-        return entry.st_size
+        return Int64(entry.st_size)
     }
 }
