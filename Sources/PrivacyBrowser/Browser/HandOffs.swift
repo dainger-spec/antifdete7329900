@@ -87,6 +87,18 @@ enum HandOffs {
     /// What `closeForProfileProcess` refused, by kind (the network report).
     private(set) static var refused: [String: Int] = [:]
 
+    /// Exercise the installed copy hook on a private pasteboard during a diagnostic probe.
+    static func checkLocalCopy() {
+        let board = NSPasteboard.withUniqueName()
+        let thread = Thread.current.threadDictionary
+        thread["PBDiagnosticCopyBoard"] = board.name.rawValue
+        defer {
+            thread.removeObject(forKey: "PBDiagnosticCopyBoard")
+            board.releaseGlobally()
+        }
+        board.clearContents()
+    }
+
     /// The rest, in a profile's own process, where the chrome is Safari's and so are its menus,
     /// its downloads and its sharing.
     static func closeForProfileProcess() {
@@ -168,7 +180,8 @@ enum HandOffs {
             typealias Clear = @convention(c) (AnyObject, Selector) -> Int
             let original = unsafeBitCast(method_getImplementation(method), to: Clear.self)
             let replacement: @convention(block) (AnyObject) -> Int = { pasteboard in
-                guard let pasteboard = pasteboard as? NSPasteboard, pasteboard.name == .general,
+                guard let pasteboard = pasteboard as? NSPasteboard,
+                      pasteboard.name == .general || pasteboard.name.rawValue == Thread.current.threadDictionary["PBDiagnosticCopyBoard"] as? String,
                       Thread.current.threadDictionary["PBClearingLocally"] == nil else {
                     return original(pasteboard, clear)
                 }

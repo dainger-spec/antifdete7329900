@@ -370,8 +370,13 @@ Afterwards it waits for Lumen's word (every two seconds): the request to shut do
 machine with "Screen off while hidden" (tools 14) — `lumen-screen-sleep`, which the helper leaves
 while the machine's window has been out of sight for a while: the display is put to sleep while
 it is there and woken once it is gone, and `LUMEN_SCREEN_SLEEP` says what came of it ("How smooth
-a machine is" below). A machine with tools 13 or older takes tools 14 the same way at its next
-start; nobody has to run Install Lumen Tools again for it.
+a machine is" below). On a normal cold start an older helper picks up the new version automatically.
+If guest macOS denies the background helper access to the tools volume, the machine can still
+start with its previous version. Lumen shows that version is pending once the guest reports it
+for the current settings. With tools 7 or later, open Terminal inside the guest and run
+`sudo /bin/sh /var/run/lumen-tools/update.sh`. Authenticate as a guest administrator.
+The command replaces only the existing startup script. Shut down the
+guest and start it again for the new script to take effect.
 
 Before all that — at the start, before the automatic sign-in — it marks macOS's panes for a new
 Mac as seen for the person who signs in by themselves (`com.apple.SetupAssistant`: `DidSee…`,
@@ -398,8 +403,8 @@ person's (tools 7):
 
 - A newer copy of the script is taken **only** from a second folder the helper gives the machine
   read-only (`VMLibrary.MachineFiles.tools`, virtio-fs tag `io.lumenbrowser.tools`), which the
-  daemon mounts itself at `/var/run/lumen-tools` where only root reaches it. The app puts the
-  script there at every start. A script found in the shared folder is not run, whatever its
+  daemon mounts itself at `/var/run/lumen-tools`. The app puts the startup script and its manual
+  updater there at every start. A script found in the shared folder is not run, whatever its
   version: the guest cannot write the read-only folder, so an update still comes only from the
   Mac. (The app also leaves the script in the shared folder, where a machine with tools 6 or
   older looks: that machine takes it from there once, and from then on only from the tools'

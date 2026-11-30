@@ -109,13 +109,37 @@ public enum AutomationHTTP {
 
     /// Reads one request from the bytes received so far.
     public static func parse(_ data: Data) -> Parsed {
+        switch parseHead(data) {
+        case .incomplete: return .incomplete
+        case .invalid(let response): return .invalid(response)
+        case .head(var request, let offset, let length):
+            let bytes = data.dropFirst(offset)
+            guard bytes.count >= length else { return .incomplete }
+            request.body = Data(bytes.prefix(length))
+            return .request(request)
+        }
+    }
+
+    public enum ParsedHead {
+        case incomplete
+        case invalid(Response)
+        case head(Request, bodyOffset: Int, bodyLength: Int)
+    }
+
+    /// Returns a bodyless request as soon as the headers arrive, so the listener can authorize
+    /// the caller before reading the rest of an upload.
+    public static func parseHead(_ data: Data) -> ParsedHead {
         let separator = Data("\r\n\r\n".utf8)
         guard let end = data.range(of: separator) else {
-            return data.count > maximumHeaderBytes
-                ? .invalid(.error(431, "headers_too_large", "The request's headers are too large."))
-                : .incomplete
+            if data.count <= maximumHeaderBytes { return .incomplete }
+            // The final CRLF can span reads, including at the header-size limit.
+            let excess = data.count - maximumHeaderBytes
+            if excess < separator.count, (excess..<separator.count).contains(where: {
+                data.suffix($0).elementsEqual(separator.prefix($0))
+            }) { return .incomplete }
+            return .invalid(.error(431, "headers_too_large", "The request's headers are too large."))
         }
-        guard end.lowerBound <= maximumHeaderBytes else {
+        guard end.lowerBound - data.startIndex <= maximumHeaderBytes else {
             return .invalid(.error(431, "headers_too_large", "The request's headers are too large."))
         }
         guard let head = String(data: data[data.startIndex..<end.lowerBound], encoding: .utf8) else {
@@ -159,10 +183,6 @@ public enum AutomationHTTP {
         guard length <= maximumBodyBytes else {
             return .invalid(.error(413, "payload_too_large", "The body is larger than \(maximumBodyBytes) bytes."))
         }
-        let bodyStart = end.upperBound
-        guard data.count - (bodyStart - data.startIndex) >= length else { return .incomplete }
-        let body = data[bodyStart..<(bodyStart + length)]
-
         let target = String(requestLine[1])
         let path: String, queryText: String
         if let mark = target.firstIndex(of: "?") {
@@ -179,8 +199,8 @@ public enum AutomationHTTP {
             let value = parts.count > 1 ? (String(parts[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? "") : ""
             query[name] = value
         }
-        return .request(Request(method: String(requestLine[0]).uppercased(), path: path, query: query,
-                                headers: headers, body: Data(body), headerLines: headerLines))
+        let request = Request(method: String(requestLine[0]).uppercased(), path: path, query: query, headers: headers, headerLines: headerLines)
+        return .head(request, bodyOffset: end.upperBound - data.startIndex, bodyLength: length)
     }
 
     /// The answer to a connection the listener has no room for, from the first bytes it sent (the

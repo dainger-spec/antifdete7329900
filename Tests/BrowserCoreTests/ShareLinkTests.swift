@@ -301,6 +301,8 @@ final class ShareLinkTests: XCTestCase {
     func testWhatIsShownOfALinkHoldsNoSecret() {
         let link = "vless://\(Self.uuid)@s.example:443?security=tls&sni=s.example#Name"
         XCTAssertEqual(ShareLink.masked(link), "vless://…@s.example:443")
+        XCTAssertEqual(ShareLink.masked("trojan://sample@unfinished:sample-password"), "trojan://…")
+        XCTAssertEqual(ShareLink.masked("vless://sample@[2001:db8::1]:443?type=ws"), "vless://…@[2001:db8::1]:443")
         XCTAssertEqual(ShareLink.masked("vmess://" + Self.base64("{\"id\":\"\(Self.uuid)\"}")), "vmess://…")
         XCTAssertEqual(ShareLink.masked("ss://" + Self.base64("aes-256-gcm:pw@h:1")), "ss://…")
         let range = ShareLink.secretRange(in: link)

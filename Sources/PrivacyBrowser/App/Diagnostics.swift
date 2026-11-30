@@ -9,7 +9,7 @@ import OSLog
 /// In the ZIP: the short report (versions, macOS, this Mac's Safari and WebKit, the checks the app
 /// makes of itself), the state (settings, and the profiles by number: running or not, the kind of
 /// connection and what their settings are), the app's log of this run and, where the build can
-/// read the system's log, the last half hour of the app's, its profiles' processes' and WebKit's.
+/// read the system's log, the last half hour of Lumen's own log subsystems.
 /// Never in it: a profile's name, tags or notes, a proxy's address or credentials, passwords,
 /// cookies, history, addresses visited, request or response bodies. The log keeps the user's data
 /// private as it is written (`privacy: .private`, checked by scripts/check_log_privacy.py), and
@@ -149,37 +149,63 @@ enum Diagnostics {
         return (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
     }
 
-    /// This process's log since it started: the app's own lines and WebKit's in this process, as
-    /// they were written — what is the user's is `<private>` there.
+    private static let logPredicate = #"subsystem == "PrivacyBrowser" OR subsystem == "PrivacyBrowser.NetworkGuard""#
+
+    /// A Mac can be configured to record private log arguments. Export only the template of a
+    /// message with a private or unclassified argument, even when the stored message includes it.
+    nonisolated static func logMessage(format: String, rendered: @autoclosure () -> String) -> String {
+        guard !format.isEmpty else { return "(message unavailable)" }
+        guard format.contains("%") else { return format }
+        let conversions = format.replacingOccurrences(of: "%%", with: "")
+            .replacingOccurrences(of: "%{public}", with: "")
+        return conversions.contains("%") ? format : rendered()
+    }
+
+    /// This process's most recent Lumen messages, bounded even in a long-running session.
     static func appLog(limit: Int = 20_000) -> String {
+        guard limit > 0 else { return "" }
         do {
             let store = try OSLogStore(scope: .currentProcessIdentifier)
-            let predicate = NSPredicate(format: "subsystem BEGINSWITH %@ OR subsystem BEGINSWITH %@", "PrivacyBrowser", "com.apple.WebKit")
+            let predicate = NSPredicate(format: logPredicate)
             let entries = try store.getEntries(matching: predicate)
             var lines: [String] = []
+            var next = 0
             for entry in entries {
                 guard let log = entry as? OSLogEntryLog else { continue }
-                lines.append("\(log.date.formatted(.iso8601)) \(level(log.level)) \(log.subsystem) [\(log.category)] \(log.composedMessage)")
+                let message = logMessage(format: log.formatString, rendered: log.composedMessage)
+                let line = "\(log.date.formatted(.iso8601)) \(level(log.level)) \(log.subsystem) [\(log.category)] \(message)"
+                if lines.count < limit {
+                    lines.append(line)
+                } else {
+                    lines[next] = line
+                    next = (next + 1) % limit
+                }
             }
-            return lines.suffix(limit).joined(separator: "\n") + "\n"
+            return (lines[next...] + lines[..<next]).joined(separator: "\n") + "\n"
         } catch {
             return "This process's log could not be read: \(error.localizedDescription)\n"
         }
     }
 
-    /// The system's log of the last `minutes`: the app's, its profiles' processes' and WebKit's.
-    /// Only a build without the App Sandbox can read it; a sandboxed one says how to.
+    /// The system log also serves Safari and other WebKit apps. Request only Lumen's events,
+    /// then serialize the same selected message fields as the current-process log.
     static func systemLog(minutes: Int) async -> String {
-        let predicate = #"subsystem BEGINSWITH "PrivacyBrowser" OR subsystem BEGINSWITH "com.apple.WebKit" OR process BEGINSWITH "com.apple.WebKit""#
         guard !AppEnvironment.isSandboxed else {
-            return """
-            The App Sandbox does not let the app read the system's log. To add it, run in Terminal:
-            log show --last \(minutes)m --style compact --predicate '\(predicate)' > webkit-log.txt
-
-            """
+            return "The App Sandbox allows the current process's log only. See this-run.txt.\n"
         }
-        return await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "compact", "--predicate", predicate],
-                         timeout: 90)
+        let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", logPredicate], timeout: 90)
+        return await Task.detached(priority: .utility) {
+            let lines = raw.split(separator: "\n").compactMap { line -> String? in
+                guard let record = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let subsystem = record["subsystem"] as? String, ["PrivacyBrowser", "PrivacyBrowser.NetworkGuard"].contains(subsystem),
+                      let format = record["formatString"] as? String else { return nil }
+                let message = logMessage(format: format, rendered: record["eventMessage"] as? String ?? format)
+                let time = record["timestamp"] as? String ?? ""
+                let category = record["category"] as? String ?? ""
+                return "\(time) \(subsystem) [\(category)] \(message)"
+            }
+            return lines.isEmpty ? "No recent Lumen log entries available.\n" : lines.joined(separator: "\n") + "\n"
+        }.value
     }
 
     /// `--check-safari-chrome` in a process of its own (it loads Safari's frameworks, which this
@@ -224,11 +250,11 @@ enum Diagnostics {
     report.txt      the version, macOS, this Mac's Safari and WebKit, and the app's checks of itself
     state.json      the settings, and the profiles by number: running or not, the kind of connection
                     and what their settings are
-    logs/           this run's log, and the system's log of the last minutes where the build can read it
+    logs/           Lumen's events for this run and recent events from its own log subsystems
 
     Not in it: profiles' names, tags and notes, proxies' addresses and credentials, passwords,
     cookies, history, addresses visited, request and response bodies. In the logs, what is the
-    user's appears as <private>. Nothing was sent: send this file to support yourself.
+    user's is omitted from the message. Nothing was sent: send this file to support yourself.
 
     """
 
@@ -325,9 +351,13 @@ enum Diagnostics {
             }
             let deadline = DispatchTime.now() + timeout
             DispatchQueue.global().asyncAfter(deadline: deadline) { if process.isRunning { process.terminate() } }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
+            let limit = 20 * 1024 * 1024
+            var data = Data()
+            while let chunk = try? output.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                data.append(chunk.prefix(limit - data.count))
+            }
             process.waitUntilExit()
-            let text = String(decoding: data.prefix(20 * 1024 * 1024), as: UTF8.self)
+            let text = String(decoding: data, as: UTF8.self)
             return text + (process.terminationStatus == 0 ? "" : "\n(\(path) ended with \(process.terminationStatus))\n")
         }.value
     }

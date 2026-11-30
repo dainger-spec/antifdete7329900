@@ -233,11 +233,20 @@ enum WindowProbe {
             }
         case .shortcut(let key):
             look.action = "⌘\(key.uppercased())"
-            if let window, let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
-                                                        timestamp: ProcessInfo.processInfo.systemUptime,
-                                                        windowNumber: window.windowNumber, context: nil,
-                                                        characters: key, charactersIgnoringModifiers: key,
-                                                        isARepeat: false, keyCode: 0) {
+            guard let window, let character = key.first, let stroke = PageInput.commandKey(for: character) else { break }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (!window.isKeyWindow || !NSApp.isActive) && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard window.isKeyWindow, NSApp.isActive else {
+                look.detail = "window did not receive keyboard focus"
+                break
+            }
+            if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil,
+                                           characters: key, charactersIgnoringModifiers: key,
+                                           isARepeat: false, keyCode: stroke.code) {
                 look.found = NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
             }
         case .picture:

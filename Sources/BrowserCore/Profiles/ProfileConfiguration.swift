@@ -609,6 +609,11 @@ public struct ProxySettings: Codable, Equatable, Sendable {
         self.link = link
     }
 
+    /// The endpoint alone, for display without a proxy's login or password.
+    public var displayAddress: String { "\(displayHost):\(port)" }
+
+    public var displayHost: String { host.contains(":") ? "[\(host)]" : host }
+
     /// The proxy a share link names: its server as `host` and `port`, the link itself kept whole.
     public init(shareLink text: String, excludedDomains: [String] = []) throws {
         let parsed = try ShareLink.parse(text)

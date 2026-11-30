@@ -225,9 +225,9 @@ public enum ProfileTransfer {
     /// The file's manifest, with its password. Throws `CoreError.authenticationFailed` for a
     /// wrong password, and a format error for a file that is not a profile export.
     public static func manifest(of url: URL, password: String) throws -> Manifest {
-        let parsed = try parse(url)
-        let keys = try Keys(password: password, kdf: parsed.header.kdf)
-        return try JSONCoding.decoder.decode(Manifest.self, from: AEAD.open(parsed.header.manifest, key: keys.manifest, aad: manifestAAD))
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try parseHeader(of: url, from: handle, password: password).manifest
     }
 
     // MARK: Import
@@ -289,10 +289,13 @@ public enum ProfileTransfer {
     static func importProfile(from url: URL, password: String, into repository: ProfileRepository, name: String?,
                               createdAt: Date, adjusting adjust: (inout ProfileConfiguration) -> Void,
                               keepingTheirMac: Bool = true) throws -> ProfileSummary {
-        let parsed = try parse(url)
-        let keys = try Keys(password: password, kdf: parsed.header.kdf)
-        let manifest = try JSONCoding.decoder.decode(Manifest.self, from: AEAD.open(parsed.header.manifest, key: keys.manifest, aad: manifestAAD))
-        var documents = try JSONCoding.decoder.decode(Documents.self, from: AEAD.open(parsed.documents, key: keys.documents, aad: documentsAAD))
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let parsed = try parseHeader(of: url, from: handle, password: password)
+        let keys = parsed.keys, manifest = parsed.manifest
+        let sealed = try EncryptedChunkReader.readExactly(handle, parsed.documentLength, context: "documents")
+        let archiveOffset = try handle.offset()
+        var documents = try JSONCoding.decoder.decode(Documents.self, from: AEAD.open(sealed, key: keys.documents, aad: documentsAAD))
 
         var configuration = manifest.configuration
         // What was learnt about the proxy on the other Mac is not this one's to trust.
@@ -304,11 +307,8 @@ public enum ProfileTransfer {
             documents.passwords = withoutThisMac(documents.passwords)
         }
         adjust(&configuration)
-        let summary = try repository.create(name: name ?? manifest.name, configuration: configuration, createdAt: createdAt)
-        let id = summary.id
-        do {
-            let key = try repository.profileKey(for: id)
-            let vault = try repository.passwordVault(for: id)
+        return try repository.create(name: name ?? manifest.name, configuration: configuration, createdAt: createdAt) { id, key in
+            let vault = try PasswordVault(fileURL: repository.passwordsURL(for: id), profileID: id, profileKey: key)
             // As the export holds them: their versions, and the versions kept after a conflict.
             try vault.importEntries(documents.passwords)
             if let history = documents.history {
@@ -317,23 +317,19 @@ public enum ProfileTransfer {
             if let bookmarks = documents.bookmarks {
                 try BookmarkStore.file(url: repository.bookmarksURL(for: id), profileID: id, profileKey: key).save(bookmarks)
             }
-            if let plan = documents.warmUpPlan { try repository.saveWarmUpPlan(plan, for: id) }
+            if let plan = documents.warmUpPlan { try repository.warmUpPlanFile(for: id, key: key).save(plan) }
             // The website data and Safari's state, re-encrypted under the new profile's key, the
             // website data's roots renamed after the new profile (WebKit names its directories
             // after the store's identifier, and the archive's labels follow them).
             try EncryptedDirectoryArchive.transcode(
-                sources: [.init(url: url, offset: parsed.archiveOffset, key: keys.archive)],
+                sources: [.init(url: url, offset: archiveOffset, key: keys.archive)],
                 to: [.init(url: repository.webDataArchiveURL(for: id), key: key),
                      .init(url: repository.safariHomeArchiveURL(for: id), key: key)]) { _, label in
                 if label == safariHomeRoot { return (destination: 1, label: safariHomeLabel) }
                 guard label.hasPrefix(webDataPrefix) else { return nil }
                 return (destination: 0, label: try relabel(String(label.dropFirst(webDataPrefix.count)), to: id))
             }
-        } catch {
-            try? repository.delete(id)
-            throw error
         }
-        return summary
     }
 
     // MARK: A deleted profile brought back (R3)
@@ -401,26 +397,26 @@ public enum ProfileTransfer {
 
     // MARK: File structure
 
-    private struct Parsed {
-        let header: Header
-        let documents: Data
-        let archiveOffset: UInt64
-    }
-
-    private static func parse(_ url: URL) throws -> Parsed {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+    /// Leaves the handle at the first document byte. Previewing a profile never reads its history
+    /// or passwords, and a truncated section is refused before allocating a buffer for it.
+    private static func parseHeader(of url: URL, from handle: FileHandle, password: String) throws
+        -> (manifest: Manifest, keys: Keys, documentLength: Int) {
+        let end = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
         guard (try handle.read(upToCount: magic.count) ?? Data()) == magic else {
             throw CoreError.unsupportedFormat("not a Lumen profile export")
         }
-        let headerData = try readLengthPrefixed(handle)
+        let length = try sectionLength(in: handle, end: end)
+        let headerData = try EncryptedChunkReader.readExactly(handle, length, context: "profile header")
         // A newer version's export is refused before its header is decoded (docs/UPDATES.md §4).
         try DocumentFormat.check(headerData, supported: format, what: url.lastPathComponent)
         let header = try JSONCoding.decoder.decode(Header.self, from: headerData)
         guard readableFormats.contains(header.format) else { throw CoreError.unsupportedFormat("profile export format \(header.format)") }
         try checkReadable(header.kdf)
-        let documents = try readLengthPrefixed(handle)
-        return Parsed(header: header, documents: documents, archiveOffset: try handle.offset())
+        let documentLength = try sectionLength(in: handle, end: end)
+        let keys = try Keys(password: password, kdf: header.kdf)
+        let manifest = try JSONCoding.decoder.decode(Manifest.self, from: AEAD.open(header.manifest, key: keys.manifest, aad: manifestAAD))
+        return (manifest, keys, documentLength)
     }
 
     private static let maxSectionLength = 512 << 20
@@ -431,9 +427,12 @@ public enum ProfileTransfer {
         output.append(data)
     }
 
-    private static func readLengthPrefixed(_ handle: FileHandle) throws -> Data {
+    private static func sectionLength(in handle: FileHandle, end: UInt64) throws -> Int {
         let length = try EncryptedChunkReader.readExactly(handle, 4, context: "section length").reduce(0) { ($0 << 8) | Int($1) }
-        guard length <= maxSectionLength else { throw CoreError.corruptData("section length \(length)") }
-        return try EncryptedChunkReader.readExactly(handle, length, context: "section")
+        let start = try handle.offset()
+        guard length <= maxSectionLength, start <= end, UInt64(length) <= end - start else {
+            throw CoreError.corruptData("section length \(length)")
+        }
+        return length
     }
 }

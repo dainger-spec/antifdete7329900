@@ -576,9 +576,16 @@ private struct VMRow: View {
                     VMNote.keyed("vm.row.notWoken.\(wakeNote.rawValue)", tone: wakeNote == .unsupported ? .warning : .plain)
                 }
                 if let guest, state?.phase == .running {
+                    let settings = VMGuestSettings(profile: profile)
+                    if guest.toolsUpdatePending(for: settings) {
+                        let manual = (guest.toolsVersion ?? 0) >= VMGuestTools.readOnlyToolsFrom
+                        VMNote(L("vm.row.tools.updatePending"), tone: .warning,
+                               detail: L(manual ? "vm.row.tools.updateManual" : "vm.row.tools.updatePending.detail"),
+                               expanded: expanded)
+                    }
                     // What the machine's macOS has, read back by its script, where it is not what
                     // was asked for: said, not assumed.
-                    let differences = guest.differences(from: VMGuestSettings(profile: profile))
+                    let differences = guest.differences(from: settings)
                     if !differences.isEmpty {
                         VMNote(String(format: L("vm.row.differs"), differences.map { difference in
                             String(format: L("vm.row.differs.\(difference.what.rawValue)"), difference.has, difference.asked)

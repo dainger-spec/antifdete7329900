@@ -169,12 +169,15 @@ public struct ShareLink: Equatable, Sendable {
     public static func masked(_ text: String) -> String {
         let link = trimmed(text)
         guard let separator = link.range(of: "://") else { return "…" }
-        let scheme = String(link[..<separator.lowerBound].prefix(8))
+        let scheme = link[..<separator.lowerBound].lowercased()
+        guard prefixes.contains(scheme + "://") else { return "…" }
         var body = link[separator.upperBound...]
         if let hash = body.firstIndex(of: "#") { body = body[..<hash] }
         if let mark = body.firstIndex(of: "?") { body = body[..<mark] }
-        guard let at = body.lastIndex(of: "@") else { return scheme + "://…" }
-        return scheme + "://…@" + String(body[body.index(after: at)...].prefix(80))
+        guard scheme != "vmess", let at = body.lastIndex(of: "@"),
+              let (host, port) = try? hostAndPort(String(body[body.index(after: at)...])) else { return scheme + "://…" }
+        let name = host.contains(":") ? "[\(host)]" : host
+        return scheme + "://…@" + name + ":\(port)"
     }
 
     /// Where the secret is in a link as it was typed or pasted (the first line that holds one), for

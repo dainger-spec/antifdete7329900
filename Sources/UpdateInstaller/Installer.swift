@@ -112,7 +112,9 @@ public final class Installer {
     public func run() async -> UpdateOutcome {
         let began = environment.now()
         let outcome = await install(began: began)
-        if let wish = UpdateRelaunchWish.read(from: staging), wish.at > began.addingTimeInterval(-5),
+        if let wish = UpdateRelaunchWish.read(from: staging),
+           wish.at > began.addingTimeInterval(-UpdateStepAside.clockTolerance),
+           environment.now().timeIntervalSince(wish.at) > -UpdateStepAside.clockTolerance,
            outcome.result == .refused || outcome.result == .gaveUp, environment.processes(app).isEmpty {
             try? await environment.launch(app)
         }
@@ -178,7 +180,8 @@ public final class Installer {
         guard URL(fileURLWithPath: request.appPath).standardizedFileURL.path == app.path else {
             return finish(.refused, .otherApp, "the request is for \(request.appPath), not \(app.path)")
         }
-        guard environment.now().timeIntervalSince(request.requestedAt) < environment.freshness else {
+        let requestAge = environment.now().timeIntervalSince(request.requestedAt)
+        guard requestAge > -UpdateStepAside.clockTolerance, requestAge < environment.freshness else {
             return finish(.refused, .staleRequest, "the request is from \(request.requestedAt), not from this quit")
         }
 

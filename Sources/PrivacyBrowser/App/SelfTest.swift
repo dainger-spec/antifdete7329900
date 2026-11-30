@@ -386,6 +386,24 @@ final class SelfTest {
         await group("SOCKS5 profiles side by side") { try await socksProfilesSideBySide(repository) }
         await group("proxy lookup and exit IP") { try await proxyLookupAndExitIP(repository) }
         await group("proxy checker") { try await proxyChecker(repository) }
+        await group("share link check report") {
+            let proxy = try ProxySettings(shareLink: "vless://test-user@relay.example:443?security=tls&type=ws")
+            let local = ProxyDiagnosis(verdict: .works, kinds: [.xray], authentication: .accepted, connectedAddress: "127.0.0.1")
+            var failed = ProxyCheckResult.dead(.noAnswer)
+            failed.diagnosis = local
+            let report = ProxyReport(proxy: proxy, check: failed)
+            check("share link: the local handshake and unanswered end-to-end request are reported separately",
+                  report.state == .noAnswerThrough && report.steps.map(\.outcome) == [.passed, .failed]
+                      && report.explanation?.contains("TLS + WebSocket") == true)
+            let handshake = ProxyReport(proxy: proxy, diagnosis: local)
+            check("share link: the handshake alone leaves the end-to-end request unchecked",
+                  handshake.state == .unchecked && handshake.steps.map(\.outcome) == [.passed, .notReached])
+            var alive = ProxyCheckResult(checkedAt: Date(), exitIP: "203.0.113.7")
+            alive.diagnosis = local
+            let working = ProxyReport(proxy: proxy, check: alive)
+            check("share link: a verified response is shown with the exit address",
+                  working.steps.map(\.outcome) == [.passed, .passed] && working.steps.last?.detail.contains("203.0.113.7") == true)
+        }
         await group("tabs and library") { try await tabsAndLibrary(repository) }
         await group("restoring tabs") { try await restoreTabs(repository) }
         await group("window lifecycle") { try await windowLifecycle(repository) }
@@ -1318,6 +1336,27 @@ final class SelfTest {
             }
             return (status, text.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n"))
         }
+        let driver = WebDriverService(manager: manager, repository: repository)
+        driver.allowsAutomation = { true }
+        server.webDriver = driver
+        let checked = try repository.create(name: "WebDriver scope " + run, configuration: ProfileConfiguration())
+        let byName = WebDriverRequest(token: "", profile: checked.name, command: "status")
+        let authorizedID = driver.profileID(checked.name)
+        try repository.delete(checked.id)
+        let replacement = try repository.create(name: checked.name, configuration: ProfileConfiguration())
+        defer { try? repository.delete(replacement.id) }
+        if let authorizedID {
+            let gone = await driver.handle(byName, profileID: authorizedID, body: Data())
+            check("automation: a command bound to a removed profile ends even when its name is reused", gone.status == 404)
+        } else {
+            check("automation: a profile name resolves before dispatch", false)
+        }
+        for path in ["/v1/profiles", "/wd/sample/\(profile.id.uuidString)/session"] {
+            let head = Data("POST \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: 2\r\n\r\n".utf8)
+            let reply = await Task.detached { Self.rawHTTP(port: port, head) }.value
+            check("automation: authentication is requested before upload on \(path.hasPrefix("/wd/") ? "WebDriver" : "the API")",
+                  reply.map { $0.starts(with: Data("HTTP/1.1 401 ".utf8)) } == true)
+        }
         let base = "/v1/profiles/\(profile.id.uuidString)"
         // The token is asked first: without it 401, whatever the plan.
         check("automation: a request without the token is refused", await call("GET", "/v1/profiles", token: "").status == 401)
@@ -1342,6 +1381,15 @@ final class SelfTest {
         check("automation: a name pointed at 127.0.0.1 is refused (DNS rebinding)",
               await call("GET", "/v1/profiles", host: "attacker.example:\(port)").status == 403)
 
+        let driverToken = WebDriverRoute.token(masterToken: token, profile: profile.id)
+        let status = await call("GET", "/wd/\(driverToken)/\(profile.id.uuidString)/status")
+        check("automation: a valid profile token can read WebDriver status", status.status == 200)
+        handler.waitForSync = { automationInPlan = false }
+        let revoked = await call("POST", base + "/start", body: "{\"window\":false}")
+        check("automation: a queued start loses access before launch", revoked.status == 403 && !manager.isRunning(profile.id))
+        handler.waitForSync = {}
+        automationInPlan = true
+
         let list = await call("GET", "/v1/profiles")
         check("automation: the profiles are listed, with their proxy but not its credentials",
               list.status == 200 && list.body.contains(profile.id.uuidString) && list.body.contains("http://127.0.0.1:9")
@@ -1349,7 +1397,9 @@ final class SelfTest {
               "\(list.status) \(list.body.prefix(300))")
         check("automation: an unknown profile is not found", await call("GET", "/v1/profiles/nobody-\(run)").status == 404)
 
-        let started = await call("POST", base + "/start", body: "{\"window\": false}")
+        // A valid JSON body larger than the first receive exercises the authorized upload.
+        let startBody = String(repeating: " ", count: AutomationHTTP.maximumHeaderBytes) + "{\"window\": false}"
+        let started = await call("POST", base + "/start", body: startBody)
         check("automation: a profile starts out of sight", started.status == 200 && manager.isRunning(profile.id),
               "\(started.status) \(started.body.prefix(200))")
         let expiry = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
@@ -4886,8 +4936,14 @@ final class SelfTest {
         let profile = try repository.create(name: "Diag-\(run)", configuration: ProfileConfiguration(
             proxy: proxy, ephemeral: true, tags: ["tag-\(run)"], notes: "note-\(run)"))
         defer { try? repository.delete(profile.id) }
-        // A value of the user's in the log, as the app writes one: the bundle must show it as <private>.
+        // Even a Mac set to retain private arguments must omit them from its support archive.
         Logger(subsystem: "PrivacyBrowser", category: "Diagnostics").notice("Self-test diagnostics marker \(run, privacy: .private)")
+        let foreign = "Self-test foreign subsystem marker"
+        Logger(subsystem: "PrivacyBrowser.DiagnosticsFixture", category: "Test").notice("Self-test foreign subsystem marker")
+        check("diagnostics: rendered values are exported only for explicitly public arguments",
+              !Diagnostics.logMessage(format: "field %{private}@", rendered: run).contains(run)
+                && !Diagnostics.logMessage(format: "field %@", rendered: run).contains(run)
+                && Diagnostics.logMessage(format: "count %{public}d", rendered: "count 3") == "count 3")
 
         let data = await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 5)
         let entries = StoredZip.entries(of: data) ?? []
@@ -4898,10 +4954,10 @@ final class SelfTest {
         let leaked = secrets.filter { data.range(of: Data($0.utf8)) != nil }
         let log = String(decoding: entries.first { $0.path == "logs/this-run.txt" }?.data ?? Data(), as: UTF8.self)
         let markerSeen: Bool = log.contains("Self-test diagnostics marker")
+        check("diagnostics: other log subsystems are excluded from the archive", data.range(of: Data(foreign.utf8)) == nil)
         check("diagnostics: nothing of the user's is in it — a profile's name, tag and notes, its proxy's address, user and password, a private log value",
               leaked.isEmpty, "found: \(leaked)")
-        check("diagnostics: this run's log is in it, with the user's values as <private>",
-              markerSeen, String(log.suffix(400)))
+        check("diagnostics: this run's log is in it, with private values omitted", markerSeen)
         let report = String(decoding: entries.first { $0.path == "report.txt" }?.data ?? Data(), as: UTF8.self)
         let named: Bool = report.contains("Lumen ") && report.contains("macOS ") && report.contains("Safari \(HostSafari.version)")
         check("diagnostics: the short report names the version, macOS, Safari and WebKit, and the checks made",
@@ -5072,13 +5128,10 @@ final class SelfTest {
 
         // The check asks the profile's process for its network report, without the self-test's probe:
         // what another app left on the clipboard must still be there after it.
-        let clipboardMarker = "pb-selftest-clipboard-\(UUID().uuidString)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(clipboardMarker, forType: .string)
+        let clipboardRevision = NSPasteboard.general.changeCount
         await run.run()
-        let clipboardAfter = NSPasteboard.general.string(forType: .string)
-        check("profile check: what is on the clipboard stays there (only the self-test's own probe clears it)",
-              clipboardAfter == clipboardMarker, clipboardAfter == nil ? "the clipboard was emptied" : "the clipboard holds something else")
+        check("profile check: the system clipboard stays untouched",
+              NSPasteboard.general.changeCount == clipboardRevision)
         check("profile check: the proxy's exit is found through the proxy, and named",
               finding(.proxy)?.key == "check.proxy.alive" && finding(.proxy)?.values.first == "country:DE", said(.proxy))
         check("profile check: a time zone set elsewhere than the exit is found, with the fix that takes it from the connection",
@@ -6413,19 +6466,24 @@ final class SelfTest {
         // Every action a person takes in the window (the owner, 8 November: text would not paste in
         // our window). The control first: the same keys with the menu bar emptied, as 0.1.4's
         // process had none — paste must not work there, or the check sees nothing.
-        let bare = await act(own, ownID, .audit(withoutMenu: true), timeout: 150)
-        let barePaste = bare.detail.split(separator: "\n").first { $0.hasPrefix("address bar ⌘V") }.map(String.init) ?? "no answer"
-        check("\(prefix) actions: the control — without a menu bar (0.1.4), ⌘V does not paste into the address bar",
-              barePaste.hasSuffix("DOES NOT WORK"), barePaste)
-        let audit = await act(own, ownID, .audit(withoutMenu: false), timeout: 150)
-        let auditLines = audit.detail.split(separator: "\n").map(String.init)
-        let judged = auditLines.filter { $0.hasSuffix("— WORKS") || $0.hasSuffix("— DOES NOT WORK") }
-        for line in auditLines where !judged.contains(line) { info("\(prefix) actions: \(line)") }
-        let verdicts = judged.count
-        for line in judged {
-            check("\(prefix) actions: \(String(line.prefix { $0 != ":" }))", line.hasSuffix("— WORKS"), line)
+        if WindowAudit.hasDisposableClipboard {
+            let bare = await act(own, ownID, .audit(withoutMenu: true), timeout: 150)
+            let barePaste = bare.detail.split(separator: "\n").first { $0.hasPrefix("address bar ⌘V") }.map(String.init) ?? "no answer"
+            check("\(prefix) actions: the control — without a menu bar (0.1.4), ⌘V does not paste into the address bar",
+                  barePaste.hasSuffix("DOES NOT WORK"), barePaste)
+            let audit = await act(own, ownID, .audit(withoutMenu: false), timeout: 150)
+            let auditLines = audit.detail.split(separator: "\n").map(String.init)
+            let judged = auditLines.filter { $0.hasSuffix("— WORKS") || $0.hasSuffix("— DOES NOT WORK") }
+            for line in auditLines where !judged.contains(line) { info("\(prefix) actions: \(line)") }
+            let verdicts = judged.count
+            for line in judged {
+                check("\(prefix) actions: \(String(line.prefix { $0 != ":" }))", line.hasSuffix("— WORKS"), line)
+            }
+            check("\(prefix) actions: the window's actions were all pressed (at least 24 answered)", verdicts >= 24, "\(verdicts) answered")
+        } else {
+            skip("window actions that use the system clipboard",
+                 "run in a disposable macOS session with PB_SELFTEST_DISPOSABLE_CLIPBOARD=1")
         }
-        check("\(prefix) actions: the window's actions were all pressed (at least 24 answered)", verdicts >= 24, "\(verdicts) answered")
         let menu = await act(own, ownID, .shortcut("t"))
         check("\(prefix): the menu bar has New Tab (⌘T), and ⌘T opens a tab",
               menu.menuItems.contains { $0.hasPrefix("⌘T ") } && menu.found && menu.tabs == 2,

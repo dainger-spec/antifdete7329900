@@ -972,6 +972,7 @@
 "proxies.advice.dead" = "Проверьте его ещё раз: теперь проверка покажет по шагам, на чём он спотыкается.";
 "proxies.advice.hostNotFound" = "Проверьте адрес на опечатку или возьмите актуальный в кабинете провайдера.";
 "proxies.advice.invalid" = "Исправьте прокси («Изменить»): адрес — имя хоста или IP, порт — от 1 до 65535, логин и пароль — оба заданы или оба пусты.";
+"proxies.advice.linkNoAnswer" = "Проверьте эту же ссылку в другом клиенте на том же Mac. Если там сайты открываются, передайте в поддержку тип подключения и диагностику Lumen.";
 "proxies.advice.noAnswerThrough" = "Возможно, прокси ломает HTTPS или блокирует сервисы геолокации. Откройте сайт через него в профиле: если страницы не грузятся — прокси непригоден.";
 "proxies.advice.noUpstream" = "У самого прокси пропал выход в интернет, или он блокирует этот сайт. Проверьте позже; если не пройдёт — напишите провайдеру.";
 "proxies.advice.notAProxy" = "Проверьте порт: на нём может работать другая служба (веб-сервер, SSH). Прокси, с которым говорят через TLS, указывается как https://.";
@@ -1001,6 +1002,7 @@
 "proxies.explain.dead" = "Проверка прежней версии нашла, что он не отвечает; как именно — неизвестно.";
 "proxies.explain.hostNotFound" = "Имя «%@» не разрешается: такого хоста нет.";
 "proxies.explain.invalid" = "Адрес, порт или логин нельзя применить, поэтому ничего не отправлялось: проверить его можно было бы только в обход.";
+"proxies.explain.linkNoAnswer" = "Локальный ретранслятор Lumen ответил. Проверочные сервисы не прислали ответ через %@ (%@).";
 "proxies.explain.noAnswerThrough" = "Прокси принял логин и открыл туннель, но запрос через него к сервисам геолокации остался без ответа.";
 "proxies.explain.noUpstream" = "Он принял соединение и логин, но его собственное соединение с сайтом не удалось. Ответ: «%@».";
 "proxies.explain.notAProxy" = "Ответ не похож ни на SOCKS5, ни на HTTP-прокси. Ответ: «%@».";
@@ -1028,6 +1030,7 @@
 "proxies.menu.edit" = "Изменить…";
 "proxies.origin.service" = "Выдан сервисом Lumen";
 "proxies.origin.service.short" = "Из сервиса";
+"proxies.step.localRelay" = "Локальный ретранслятор Lumen";
 "proxies.udp.supported" = "UDP работает";
 "proxies.udp.unsupported" = "Нет UDP";
 "proxies.udp.unchecked" = "UDP не подтверждён";
@@ -1053,7 +1056,7 @@
 "proxies.state.credentialsNeeded" = "Нужен логин и пароль";
 "proxies.state.credentialsRejected" = "Неверный логин или пароль";
 "proxies.state.hostNotFound" = "Сервер не найден";
-"proxies.state.noAnswerThrough" = "Сайты не открываются";
+"proxies.state.noAnswerThrough" = "Нет ответа на проверку";
 "proxies.state.noUpstream" = "Нет выхода в интернет";
 "proxies.state.notAProxy" = "Это не прокси";
 "proxies.state.refused" = "Отклоняет подключение";
@@ -1150,13 +1153,19 @@
 "proxies.reason.duplicate" = "Тот же прокси, что в строке %ld";
 "proxies.reason.tooMany" = "За один раз читается не больше %ld прокси; строки отсюда и дальше пропущены";
 "proxies.reason.whitespace" = "Не читается как один прокси. По одному прокси в строке; если части разделены пробелами или табуляцией, их порядок: хост, порт, логин, пароль";
-"proxies.reason.scheme" = "Схема «%@» не поддерживается (нужна socks5, http или https)";
+"proxies.reason.scheme" = "Эта схема прокси не поддерживается.";
 "proxies.reason.path" = "У адреса прокси не бывает пути после порта";
 "proxies.reason.emptyUser" = "Пустой логин перед «@»";
 "proxies.reason.ipv6" = "IPv6-адрес пишется в квадратных скобках: [2001:db8::1]:1080";
 "proxies.reason.notAProxy" = "Не похоже на адрес прокси";
-"proxies.reason.port" = "«%@» — не номер порта (1–65535)";
-"proxies.reason.host" = "«%@» — не имя хоста и не IP-адрес";
+"proxies.reason.port" = "Введите номер порта от 1 до 65535.";
+"proxies.reason.host" = "Введите имя хоста или IP-адрес.";
+"proxies.reason.linkSettings" = "Проверьте параметры подключения в ссылке.";
+"proxies.reason.linkTransport" = "Этот транспорт не поддерживается.";
+"proxies.reason.linkSecurity" = "Этот режим защиты или шифрования не поддерживается.";
+"proxies.reason.linkFlow" = "Этот режим VLESS Flow не поддерживается.";
+"proxies.reason.linkPlugin" = "Плагины Shadowsocks не поддерживаются.";
+"proxies.reason.linkField" = "Проверьте параметр «%@» в ссылке.";
 "proxies.assign.title" = "Назначить прокси профилям";
 "proxies.assign.explanation" = "Каждый отмеченный профиль получает один из отмеченных прокси по очереди: первый профиль — первый прокси, второй — второй, и дальше снова по кругу. Если прокси один, его получают все.";
 "proxies.assign.profiles" = "Профили";
@@ -1239,7 +1248,7 @@
 "proxies.title.dead" = "Прокси не ответил";
 "proxies.title.hostNotFound" = "Адреса прокси не существует";
 "proxies.title.invalid" = "Настройки прокси нельзя применить";
-"proxies.title.noAnswerThrough" = "Туннель открывается, но через него никто не отвечает";
+"proxies.title.noAnswerThrough" = "Проверочный запрос остался без ответа";
 "proxies.title.noUpstream" = "Прокси работает, но не может выйти к сайту";
 "proxies.title.notAProxy" = "На этом порту отвечает что-то, но не прокси";
 "proxies.title.refused" = "Хост прокси отклоняет соединение";
@@ -3116,6 +3125,9 @@
 "vm.row.udp.unknown" = "WebRTC и HTTP/3 выключены: UDP прокси не удалось проверить";
 "vm.row.udp.directViaSystemProxy" = "WebRTC и HTTP/3 выключены, пока в настройках Mac указан прокси";
 "vm.row.tools.old" = "Машина сделана со старыми инструментами Lumen";
+"vm.row.tools.updatePending" = "В машине работает предыдущая версия инструментов Lumen";
+"vm.row.tools.updateManual" = "Откройте Терминал внутри виртуальной машины и выполните sudo /bin/sh /var/run/lumen-tools/update.sh. Введите пароль администратора гостевой macOS. Когда установка завершится, полностью выключите и снова запустите машину.";
+"vm.row.tools.updatePending.detail" = "Полностью выключите машину и запустите её снова. Если сообщение появится снова, соберите диагностику в настройках Lumen и передайте её поддержке. Для будущих копий можно обновить инструменты в базовой системе через Install Lumen Tools.";
 "vm.row.tools.old.detail" = "Обои, оформление, цвет акцента и имя компьютера в ней не применяются. Обновите инструменты в базовой системе (⋯ вверху раздела → «Открыть базовую систему…» → Install Lumen Tools) и создайте машину заново.";
 "vm.row.wallpaper.failed" = "Обои Lumen в этой машине не поставились";
 "vm.window.trouble" = "Нет интернета — причина в списке машин Lumen";

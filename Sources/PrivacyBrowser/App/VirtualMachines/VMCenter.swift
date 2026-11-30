@@ -634,7 +634,7 @@ final class VMCenter: ObservableObject {
             self.removeDownloads()
             var ready = info
             ready.stage = .ready
-            ready.toolsVersion = status.toolsVersion ?? VMGuestTools.version
+            ready.toolsVersion = status.toolsVersion
             if let version = status.systemVersion, !version.isEmpty { ready.version = version }
             if let build = status.systemBuild, !build.isEmpty { ready.build = build }
             do {
@@ -766,7 +766,7 @@ final class VMCenter: ObservableObject {
         }
         let share = library.base.share
         try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
-        for name in names where !name.hasPrefix(".") {
+        for name in names where !name.hasPrefix(".") && name != Self.guestToolsUpdater {
             let runs = name.hasSuffix(".command") || name.hasSuffix(".sh")
             try Self.placeFresh(source.appendingPathComponent(name), at: share.appendingPathComponent(name), stagingIn: library.base.directory, runs: runs)
         }
@@ -782,6 +782,8 @@ final class VMCenter: ObservableObject {
         let data = try Data(contentsOf: source)
         try VMShareFile.write(data, to: target, stagingIn: directory, executable: runs)
     }
+
+    private static let guestToolsUpdater = "update.sh"
 
     // MARK: Profiles
 
@@ -1052,10 +1054,18 @@ final class VMCenter: ObservableObject {
             // machine whose script is older than that, in the shared folder, where those look.
             if let script = Bundle.main.resourceURL?.appendingPathComponent("VMGuest/" + VMGuestSettings.scriptFileName),
                FileManager.default.fileExists(atPath: script.path) {
-                try? FileManager.default.createDirectory(at: files.tools, withIntermediateDirectories: true)
-                for folder in [files.tools, files.share] {
-                    try? Self.placeFresh(script, at: folder.appendingPathComponent(VMGuestSettings.scriptFileName), stagingIn: files.directory, runs: true)
+                do {
+                    try FileManager.default.createDirectory(at: files.tools, withIntermediateDirectories: true)
+                    try Self.placeFresh(script, at: files.tools.appendingPathComponent(VMGuestSettings.scriptFileName),
+                                        stagingIn: files.directory, runs: true)
+                    let updater = script.deletingLastPathComponent().appendingPathComponent(Self.guestToolsUpdater)
+                    try Self.placeFresh(updater, at: files.tools.appendingPathComponent(Self.guestToolsUpdater),
+                                        stagingIn: files.directory, runs: true)
+                } catch {
+                    log.error("Could not prepare the read-only guest tools: \(error.logKind, privacy: .public)")
                 }
+                try? Self.placeFresh(script, at: files.share.appendingPathComponent(VMGuestSettings.scriptFileName),
+                                    stagingIn: files.directory, runs: true)
             }
             if profile.lumenWallpaper {
                 // Lumen's desktop picture for this machine's screen, drawn once and left where the
@@ -1278,7 +1288,14 @@ final class VMCenter: ObservableObject {
                 return (VMGuestStatus.read(from: url), written)
             }.value
             guard let self, let status = self.accepted(read) else { return }
-            self.guests[id] = status.asOf(start: self.startedAnew[id], written: written)
+            let current = status.asOf(start: self.startedAnew[id], written: written)
+            if let installed = current.toolsVersion, let profile = self.list.profile(id) {
+                let settings = VMGuestSettings(profile: profile)
+                if current.toolsUpdatePending(for: settings), self.guests[id]?.toolsUpdatePending(for: settings) != true {
+                    self.log.notice("Guest tools update pending after startup: installed version \(installed, privacy: .public)")
+                }
+            }
+            self.guests[id] = current
         }
     }
 

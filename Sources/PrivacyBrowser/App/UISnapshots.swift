@@ -304,6 +304,7 @@ enum UISnapshots {
         NSApp.activate(ignoringOtherApps: true)
         // The update's windows alone, for a quick look (a scratch run of CI): PB_SNAPSHOTS_ONLY=updates.
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "updates" { return await updateWindows(into: folder) }
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-tools" { return await guestToolsNotice(into: folder) }
         let rows = sampleRows()
         let clicks = ClickLog()
         var actions = ProfileActions()
@@ -885,6 +886,7 @@ enum UISnapshots {
         problems += await proxyList(into: folder)
         problems += await machineCover(into: folder)
         problems += await machinesList(into: folder)
+        problems += await guestToolsNotice(into: folder)
         // A real browser window of a running profile (WebKit, toolbar, tab strip, start page).
         problems += await browserWindows(into: folder)
         // The launch screen (the Profiles window before unlocking), also while the vault opens.
@@ -1294,6 +1296,22 @@ enum UISnapshots {
     }
 
     // MARK: The machines' list
+
+    private static func guestToolsNotice(into folder: URL) async -> Int {
+        let profile = VMProfile(name: "Mac 14") // l10n: not text
+        let revision = VMGuestSettings(profile: profile).revision
+        let status = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=15\nLUMEN_READY_REVISION=\(revision)\nLUMEN_MACOS_VERSION=27.2.1\n")
+        var failures = 0
+        for expanded in [false, true] {
+            let machine = VMListPreview.Sample(profile: profile, state: VMCenter.Running(phase: .running),
+                                               guest: status, disk: 6 * VMRequirements.gibibyte, expanded: expanded)
+            failures += await Shot(name: expanded ? "vm-tools-expanded" : "vm-tools-collapsed",
+                                   size: CGSize(width: 980, height: expanded ? 305 : 240), titled: false) {
+                VMListPreview(samples: [machine, .init(profile: VMProfile(name: "Mac 15"))]) // l10n: not text
+            }.capture(into: folder)
+        }
+        return failures
+    }
 
     /// The virtual machines' rows as they say what happened (no vault, no machine): one running;
     /// one asleep; one whose proxy rejected its login at the start, said as the check found it;

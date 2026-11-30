@@ -44,18 +44,18 @@ final class VMGuestScriptTests: XCTestCase {
     private static let passedOn = ["sed", "head", "ls", "mkdir", "cksum", "cut", "tr", "cp", "chmod", "rm", "mv", "mktemp", "grep", "perl"]
     private static let recorded = ["defaults", "scutil", "systemsetup", "osascript", "open", "killall", "shutdown", "chown", "ln",
                                    "mount", "mount_virtiofs", "sysadminctl", "pmset", "mdutil", "softwareupdate", "sntp",
-                                   "caffeinate"]
+                                   "caffeinate", "install"]
     private static let answered = ["sh", "sleep", "launchctl", "sudo", "stat", "id", "pgrep", "sw_vers", "logger",
                                    "sysctl", "fdesetup", "stty", "readlink"]
 
+    private func stub(_ name: String, _ body: String) throws {
+        let url = root.appendingPathComponent("bin").appendingPathComponent(name)
+        try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
     private func writeStubs() throws {
-        let bin = root.appendingPathComponent("bin")
         let log = root.appendingPathComponent("calls.log").path
-        func stub(_ name: String, _ body: String) throws {
-            let url = bin.appendingPathComponent(name)
-            try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: url)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-        }
         for name in Self.passedOn { try stub(name, "exec /usr/bin/env \(name) \"$@\"") }
         // One line a call: who made it (root, or the person the script took it to), the command,
         // its arguments — a line break inside one written as a space.
@@ -93,6 +93,14 @@ final class VMGuestScriptTests: XCTestCase {
         // error's words, on the other one — as osascript has them.
         try stub("osascript", record + """
 
+            case "$4" in
+              *NSPasteboard.generalPasteboard*)
+                IFS= read -r offer || exit 1
+                [ "$offer" != "$5" ] || exit 0
+                /usr/bin/env cat >> '\(root.appendingPathComponent("clipboard-writes").path)'
+                printf '%s\\n' "$offer"
+                exit 0 ;;
+            esac
             [ -z "$OSASCRIPT_NOISE" ] || echo "$OSASCRIPT_NOISE" >&2
             if [ -n "$OSASCRIPT_ERROR" ]; then echo "$OSASCRIPT_ERROR" >&2; exit 1; fi
             echo "${OSASCRIPT_ANSWER-set}"
@@ -558,6 +566,70 @@ final class VMGuestScriptTests: XCTestCase {
 
     // MARK: - A newer script
 
+    func testManualUpdateOnlyReplacesOlderToolsAfterAuthorization() throws {
+        let name = "update.sh"
+        let mounted = tools.resolvingSymlinksInPath()
+        let supplied = mounted.appendingPathComponent("lumen-guest.sh")
+        let installed = own.appendingPathComponent("lumen-guest.sh")
+        let request = root.appendingPathComponent("admin-request")
+        let script = try String(contentsOf: Self.folder.appendingPathComponent(name), encoding: .utf8)
+            .replacingOccurrences(of: "/private/var/run/lumen-tools", with: mounted.path)
+            .replacingOccurrences(of: "/usr/local/lumen", with: own.path)
+            .replacingOccurrences(of: "/usr/local", with: root.path)
+        let fixture = try onTestGround(script)
+        let good = "#!/bin/sh\nTOOLS_VERSION=16\nexit 0\n"
+        let old = "#!/bin/sh\nTOOLS_VERSION=15\n"
+        try Data(old.utf8).write(to: installed)
+        try Data(good.utf8).write(to: supplied)
+        try stub("stat", """
+            if [ "$2" = %d ]; then
+              if [ "$3" = '\(mounted.path)' ]; then echo 2; else echo 1; fi
+            else
+              echo "${DIRECTORY_MODE:-0:drwxr-xr-x}"
+            fi
+            """)
+        try stub("id", "if [ \"$AUTHORIZE\" = yes ]; then echo 0; else echo 501; fi")
+        try stub("install", """
+            : > '\(request.path)'
+            [ "$#" = 9 ] && [ "$1 $2 $3 $4 $5 $6 $7" = '-S -o root -g wheel -m 755' ] || exit 2
+            [ "$8" = '\(supplied.path)' ] && [ "$9" = '\(installed.path)' ] || exit 3
+            exec /usr/bin/install -S -m 755 "$8" "$9"
+            """)
+        func run(from directory: URL, authorized: Bool = false, mode: String = "0:drwxr-xr-x") throws -> Int32 {
+            let file = directory.appendingPathComponent(name)
+            try Data(fixture.utf8).write(to: file)
+            try? FileManager.default.removeItem(at: request)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = [file.path]
+            proc.environment = ["AUTHORIZE": authorized ? "yes" : "no", "DIRECTORY_MODE": mode]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        }
+        XCTAssertNotEqual(try run(from: share, authorized: true), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertNotEqual(try run(from: mounted, authorized: true, mode: "0:drwxrwxr-x"), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertNotEqual(try run(from: mounted), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), old)
+        XCTAssertEqual(try run(from: mounted, authorized: true), 0)
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), good)
+        for offer in [good, old] {
+            try Data(offer.utf8).write(to: supplied)
+            XCTAssertEqual(try run(from: mounted), 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+            XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), good)
+        }
+        try Data("#!/bin/sh\nTOOLS_VERSION=17\nif (\n".utf8).write(to: supplied)
+        XCTAssertNotEqual(try run(from: mounted, authorized: true), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), good)
+    }
+
     /// A later Lumen's boot script, in the tools' folder the Mac shares read-only, takes this one's
     /// place and runs in its stead; one that is not newer, or is not a script, does not.
     func testANewerScriptInTheToolsFolderTakesThisOnesPlace() throws {
@@ -900,6 +972,35 @@ final class VMGuestScriptTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: woke, withDestinationURL: secret)
         XCTAssertEqual(try boot(settings: settings).count(asked), 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: secret.path))
+    }
+
+    func testClipboardReceiptRetriesWithoutPastingTheSameTextAgain() throws {
+        var profile = VMProfile(name: "Test", lumenWallpaper: false)
+        let id = UUID().uuidString
+        let text = "первая строка\nsecond line\n"
+        let writes = root.appendingPathComponent("clipboard-writes")
+        let receipt = share.appendingPathComponent("lumen-clipboard-receipt")
+        try Data((id + "\n" + text).utf8).write(to: share.appendingPathComponent("lumen-clipboard"))
+        XCTAssertEqual(try boot(settings: VMGuestSettings(profile: profile).text).status, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: writes.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+
+        let firstAttempt = root.appendingPathComponent("receipt-attempt").path
+        try Data("""
+            #!/bin/sh
+            if [ "$1" = "-MFile::Temp=tempfile" ] && [ ! -e '\(firstAttempt)' ]; then
+              : > '\(firstAttempt)'
+              exit 1
+            fi
+            exec /usr/bin/perl "$@"
+
+            """.utf8).write(to: root.appendingPathComponent("bin/perl"))
+        profile.allowsClipboardImport = true
+        let run = try boot(settings: VMGuestSettings(profile: profile).text, environment: ["SLEEPS_BEFORE_SHUTDOWN": "3"])
+        XCTAssertEqual(run.status, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstAttempt))
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), id)
+        XCTAssertEqual(try String(contentsOf: writes, encoding: .utf8), text)
     }
 
     /// The Mac slept with the machine open, and woke — twice: the helper leaves a word of its own

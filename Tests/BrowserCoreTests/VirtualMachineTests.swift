@@ -944,6 +944,22 @@ final class VMGuestToolsTests: XCTestCase {
         XCTAssertEqual(VMGuestSettings.wallpaperFileName, "lumen-wallpaper.png")
     }
 
+    func testToolsUpdatePendingUsesTheRunningGuestsOwnReport() {
+        let settings = VMGuestSettings(profile: VMProfile(name: "Test"))
+        func status(version: Int, revision: String) -> VMGuestStatus {
+            VMGuestStatus(text: "LUMEN_TOOLS_VERSION=\(version)\nLUMEN_READY_REVISION=\(revision)\n")
+        }
+        let older = status(version: VMGuestTools.version - 1, revision: settings.revision)
+        XCTAssertTrue(older.toolsUpdatePending(for: settings))
+        let start = Date()
+        XCTAssertFalse(older.asOf(start: start, written: start.addingTimeInterval(-1)).toolsUpdatePending(for: settings))
+        XCTAssertTrue(older.asOf(start: nil, written: nil).toolsUpdatePending(for: settings))
+        XCTAssertFalse(status(version: VMGuestTools.version - 1, revision: "another").toolsUpdatePending(for: settings))
+        XCTAssertFalse(status(version: VMGuestTools.version, revision: settings.revision).toolsUpdatePending(for: settings))
+        XCTAssertFalse(status(version: VMGuestTools.version + 1, revision: settings.revision).toolsUpdatePending(for: settings))
+        XCTAssertFalse(VMGuestStatus(text: "").toolsUpdatePending(for: settings))
+    }
+
     func testTheScriptsWriteTheStatusTheAppReads() throws {
         for name in ["lumen-guest.sh", "install.sh"] {
             let text = try script(name)
@@ -993,7 +1009,7 @@ final class VMGuestToolsTests: XCTestCase {
     }
 
     func testTheScriptsParse() throws {
-        for name in ["lumen-guest.sh", "install.sh", "Install Lumen Tools.command"] {
+        for name in ["lumen-guest.sh", "install.sh", "Install Lumen Tools.command", "update.sh"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = ["-n", Self.folder.appendingPathComponent(name).path]

@@ -201,7 +201,7 @@ struct ProxyReport {
 
     /// The probe alone, as a profile's launch runs it: no request was made through the proxy.
     init(proxy: ProxySettings, diagnosis: ProxyDiagnosis) {
-        state = ProxyState(diagnosis: diagnosis)
+        state = proxy.kind == .xray && diagnosis.isWorking ? .unchecked : ProxyState(diagnosis: diagnosis)
         (explanation, advice) = Self.words(for: state, proxy: proxy, diagnosis: diagnosis)
         steps = Self.steps(proxy: proxy, diagnosis: diagnosis, check: nil)
     }
@@ -216,6 +216,10 @@ struct ProxyReport {
         case .unchecked, .checking, .works:
             return (nil, nil)
         case .noAnswerThrough:
+            if let link = proxy.shareLink {
+                return (String(format: L("proxies.explain.linkNoAnswer"), link.scheme.displayName, ShareLinkText.transport(link)),
+                        L("proxies.advice.linkNoAnswer"))
+            }
             return (L("proxies.explain.noAnswerThrough"), L("proxies.advice.noAnswerThrough"))
         case .invalidSettings:
             return (L("proxies.explain.invalid"), L("proxies.advice.invalid"))
@@ -279,6 +283,28 @@ struct ProxyReport {
     // MARK: Steps
 
     private static func steps(proxy: ProxySettings, diagnosis: ProxyDiagnosis, check: ProxyCheckResult?) -> [Step] {
+        // 6. A request through it, end to end, and where it came out.
+        let through: (Outcome, String)
+        if !diagnosis.isWorking || check == nil {
+            through = (.notReached, "")
+        } else if let check, check.isAlive {
+            through = (.passed, exitLine(check) ?? L("proxies.step.through.answered"))
+        } else if check?.failure == .needsCredentials {
+            through = (.failed, L("proxies.step.login.missing"))
+        } else {
+            through = (.failed, L("proxies.step.through.noAnswer"))
+        }
+        let request = Step(id: 6, title: L("proxies.step.through"), outcome: through.0, detail: through.1)
+
+        // A share link's SOCKS handshake is with Xray on loopback. It cannot attest to the
+        // provider's DNS, port or credentials. Only a response through the link proves that route.
+        if proxy.kind == .xray {
+            let relay = Step(id: 1, title: L("proxies.step.localRelay"),
+                             outcome: diagnosis.isWorking ? .passed : .failed,
+                             detail: diagnosis.isWorking ? L("proxies.step.through.answered") : L("proxies.step.through.noAnswer"))
+            return [relay, request]
+        }
+
         let failedStep = diagnosis.failedStep
         func outcome(_ step: Int) -> Outcome {
             guard let failedStep else { return .passed }
@@ -356,18 +382,7 @@ struct ProxyReport {
         steps.append(Step(id: 5, title: L("proxies.step.tunnel"), outcome: insideTLS ? .skipped : outcome(5),
                           detail: outcome(5) == .notReached ? "" : tunnel))
 
-        // 6. A request through it, end to end, and where it came out.
-        let through: (Outcome, String)
-        if !diagnosis.isWorking || check == nil {
-            through = (.notReached, "")
-        } else if let check, check.isAlive {
-            through = (.passed, exitLine(check) ?? L("proxies.step.through.answered"))
-        } else if check?.failure == .needsCredentials {
-            through = (.failed, L("proxies.step.login.missing"))
-        } else {
-            through = (.failed, L("proxies.step.through.noAnswer"))
-        }
-        steps.append(Step(id: 6, title: L("proxies.step.through"), outcome: through.0, detail: through.1))
+        steps.append(request)
 
         // 7. How long a tunnel takes.
         if let check, check.isAlive, let latency = check.latencyMilliseconds {
@@ -398,13 +413,6 @@ struct ProxyReport {
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)
         return parts.count == 4 && parts.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
     }
-}
-
-extension ProxySettings {
-    /// The host as it is written in an address: an IPv6 one in brackets.
-    var displayHost: String { host.contains(":") ? "[\(host)]" : host }
-    /// "host:port".
-    var displayAddress: String { "\(displayHost):\(port)" }
 }
 
 // MARK: - Views

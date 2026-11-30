@@ -427,6 +427,7 @@ jobs:
         env:
           # A check skipped on this runner fails the step, but for the ones this runner cannot make
           # (each said with its reason in the self-test's own SKIP line and summary).
+          PB_SELFTEST_DISPOSABLE_CLIPBOARD: "1"
           PB_SELFTEST_STRICT: "1"
           # The interface in Russian, this Mac's language English: the check of dates in the
           # person's language can only tell the two apart so. Until the interface took this Mac's

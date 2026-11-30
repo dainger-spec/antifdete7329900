@@ -2003,11 +2003,18 @@ final class AppModel: ObservableObject {
             return
         }
         let handler = AutomationHandler(manager: manager, repository: repository)
-        handler.waitForSync = { [weak self] in
-            while self?.isSyncing == true { try? await Task.sleep(nanoseconds: 100_000_000) }
+        let server = AutomationServer(settings: settings, handler: handler)
+        handler.allowsAutomation = { [weak self, weak server] in
+            guard let self, let server, self.automationServer === server, case .listening = server.state,
+                  self.lockTask == nil else { return false }
+            return self.license.allowsAutomation
+        }
+        handler.waitForSync = { [weak self, weak handler] in
+            while self?.isSyncing == true, handler?.allowsAutomation() == true {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
         }
         handler.onChange = { [weak self] in self?.refresh() }
-        handler.allowsAutomation = { [weak self] in self?.license.allowsAutomation ?? false }
         handler.createProfile = { [weak self] name, configuration in
             try self?.createProfile(name: name, configuration: configuration)
         }
@@ -2019,14 +2026,14 @@ final class AppModel: ObservableObject {
         handler.profileParameters = { [weak self] id, scenario, given in
             self?.scenarioValues.parametersJSON(for: id, readBy: scenario.source, over: given) ?? given
         }
-        let server = AutomationServer(settings: settings, handler: handler)
         // WebDriver, on the same listener: a session starts a profile as the API's start does.
         let webDriver = WebDriverService(manager: manager, repository: repository)
-        webDriver.allowsAutomation = { [weak self] in self?.license.allowsAutomation ?? false }
+        webDriver.allowsAutomation = handler.allowsAutomation
         webDriver.onChange = { [weak self] in self?.refresh() }
-        webDriver.launch = { [weak self, weak manager] id in
-            guard let self, let manager else { return "the vault is locked" }
-            while self.isSyncing { try? await Task.sleep(nanoseconds: 100_000_000) }
+        webDriver.launch = { [weak handler, weak manager] id in
+            guard let handler, let manager else { return "the vault is locked" }
+            await handler.waitForSync()
+            guard handler.allowsAutomation() else { return "automation access has ended" }
             do {
                 // Without a window of its own: the session opens the one it acts in.
                 try await manager.launch(id, openingWindow: false)

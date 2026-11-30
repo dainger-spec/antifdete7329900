@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=15
+TOOLS_VERSION=16
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -653,6 +653,7 @@ wake_screen() {
 # The share is guest-writable. Its offer is opened by the signed-in user without following
 # links or blocking on a pipe. Only plain text can reach that user's local pasteboard.
 last_clipboard_id=""
+pending_clipboard_receipt=""
 receive_clipboard() {
   transfer="$(as_user /usr/bin/perl -MFcntl=:DEFAULT -e '
     sysopen(my $in, $ARGV[0], O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or exit 1;
@@ -677,7 +678,12 @@ receive_clipboard() {
       return board.setStringForType($(value.slice(37)), $.NSPasteboardTypeString) ? id : ""
     }
   ' "$last_clipboard_id" 2>/dev/null)"
-  [ "${#transfer}" -eq 36 ] && only 'A-F0-9-' "$transfer" || return
+  if [ "${#transfer}" -eq 36 ] && only 'A-F0-9-' "$transfer"; then
+    # The paste succeeded even if writing its receipt fails. A retry must leave newly copied text alone.
+    last_clipboard_id="$transfer"
+    pending_clipboard_receipt="$transfer"
+  fi
+  [ -n "$pending_clipboard_receipt" ] || return
   # Keep the descriptor until the receipt is complete; the guest can rename entries in this folder.
   /usr/bin/perl -MFile::Temp=tempfile -e '
     my ($dir, $id) = @ARGV;
@@ -686,7 +692,7 @@ receive_clipboard() {
     print {$out} $id or exit 1;
     close $out or exit 1;
     rename $path, "$dir/lumen-clipboard-receipt" or exit 1;
-  ' "$share" "$transfer" && last_clipboard_id="$transfer"
+  ' "$share" "$pending_clipboard_receipt" && pending_clipboard_receipt=""
 }
 
 write_status ""

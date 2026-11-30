@@ -178,11 +178,7 @@ public struct ProxyListEntry: Codable, Equatable, Identifiable, Sendable {
         self.changesIPOnLaunch = changesIPOnLaunch
     }
 
-    /// "host:port", an IPv6 host in brackets.
-    public var address: String {
-        let host = proxy.host.contains(":") ? "[\(proxy.host)]" : proxy.host
-        return "\(host):\(proxy.port)"
-    }
+    public var address: String { proxy.displayAddress }
 
     /// The label, or the address without one.
     public var displayName: String { label.isEmpty ? address : label }

@@ -32,6 +32,8 @@ public struct RestorePoint: Codable, Equatable, Identifiable, Sendable {
     public var files: [String]
     /// The size of the copies, as the files were (a clone takes less room on disk).
     public var bytes: Int64
+    /// Sizes of the completed copies. Points created before this field used bytes for display only.
+    var fileSizes: [String: Int64]?
 
     public init(id: UUID = UUID(), name: String, createdAt: Date, kind: Kind, files: [String], bytes: Int64) {
         self.id = id
@@ -42,7 +44,7 @@ public struct RestorePoint: Codable, Equatable, Identifiable, Sendable {
         self.bytes = bytes
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, createdAt, kind, files, bytes }
+    private enum CodingKeys: String, CodingKey { case id, name, createdAt, kind, files, bytes, fileSizes }
 
     /// Tolerant of a kind a later version added: read as the person's own.
     public init(from decoder: Decoder) throws {
@@ -53,6 +55,7 @@ public struct RestorePoint: Codable, Equatable, Identifiable, Sendable {
         kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .manual
         files = try c.decode([String].self, forKey: .files)
         bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0
+        fileSizes = try c.decodeIfPresent([String: Int64].self, forKey: .fileSizes)
     }
 }
 
@@ -116,16 +119,23 @@ extension ProfileRepository {
         try SecureFile.ensureDirectory(folder)
         do {
             var files: [String] = []
+            var fileSizes = [String: Int64]()
             var bytes: Int64 = 0
             for file in Self.restorePointFiles {
                 let source = directory(for: id).appendingPathComponent(file)
-                guard FileManager.default.fileExists(atPath: source.path) else { continue }
-                try FileManager.default.copyItem(at: source, to: folder.appendingPathComponent(file))
+                guard try Self.regularFileSize(source) != nil else { continue }
+                let copy = folder.appendingPathComponent(file)
+                try FileManager.default.copyItem(at: source, to: copy)
+                guard let size = try Self.regularFileSize(copy) else { throw RestorePointProblem.damaged }
                 files.append(file)
-                bytes += Self.size(of: source)
+                fileSizes[file] = size
+                let (total, overflow) = bytes.addingReportingOverflow(size)
+                guard !overflow else { throw RestorePointProblem.damaged }
+                bytes = total
             }
-            let point = RestorePoint(id: pointID, name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
+            var point = RestorePoint(id: pointID, name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
                                      createdAt: date, kind: kind, files: files, bytes: bytes)
+            point.fileSizes = fileSizes
             try restorePointFile(pointID, for: id).save(point)
             return point
         } catch {
@@ -144,19 +154,28 @@ extension ProfileRepository {
     public func restore(_ pointID: UUID, for id: UUID, at date: Date = Date()) throws -> RestorePoint {
         guard let point = restorePoints(for: id).first(where: { $0.id == pointID }) else { throw RestorePointProblem.notFound }
         let folder = restorePointDirectory(pointID, for: id)
-        // Every copy is there before anything changes.
-        for file in point.files where !FileManager.default.fileExists(atPath: folder.appendingPathComponent(file).path) {
+        let filenames = Set(point.files)
+        guard filenames.count == point.files.count, filenames.isSubset(of: Self.restorePointFiles) else {
             throw RestorePointProblem.damaged
+        }
+        let staging = directory(for: id).appendingPathComponent(".\(UUID().uuidString).restoring", isDirectory: true)
+        try SecureFile.ensureDirectory(staging)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        if let sizes = point.fileSizes, Set(sizes.keys) != filenames { throw RestorePointProblem.damaged }
+        for file in point.files {
+            let source = folder.appendingPathComponent(file), copy = staging.appendingPathComponent(file)
+            guard try Self.regularFileSize(source) != nil else { throw RestorePointProblem.damaged }
+            try FileManager.default.copyItem(at: source, to: copy)
+            guard let size = try Self.regularFileSize(copy) else { throw RestorePointProblem.damaged }
+            if let expected = point.fileSizes?[file], expected != size { throw RestorePointProblem.damaged }
         }
         let kept = try createRestorePoint(for: id, name: "", kind: .beforeRestore, at: date)
         for file in Self.restorePointFiles {
             let current = directory(for: id).appendingPathComponent(file)
-            if point.files.contains(file) {
-                let copy = directory(for: id).appendingPathComponent(".\(file).\(UUID().uuidString).restoring")
-                try FileManager.default.copyItem(at: folder.appendingPathComponent(file), to: copy)
-                try SecureFile.replace(current, with: copy)
-            } else if FileManager.default.fileExists(atPath: current.path) {
-                try FileManager.default.removeItem(at: current)
+            if filenames.contains(file) {
+                try SecureFile.replace(current, with: staging.appendingPathComponent(file))
+            } else if kept.files.contains(file) {
+                guard unlink(current.path) == 0 || errno == ENOENT else { throw CoreError.io("remove \(file): errno \(errno)") }
             }
         }
         return kept
@@ -170,7 +189,13 @@ extension ProfileRepository {
         try FileManager.default.removeItem(at: folder)
     }
 
-    private static func size(of url: URL) -> Int64 {
-        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+    private static func regularFileSize(_ url: URL) throws -> Int64? {
+        var entry = stat()
+        if lstat(url.path, &entry) != 0 {
+            if errno == ENOENT { return nil }
+            throw CoreError.io("inspect \(url.lastPathComponent): errno \(errno)")
+        }
+        guard entry.st_mode & S_IFMT == S_IFREG else { throw RestorePointProblem.damaged }
+        return entry.st_size
     }
 }

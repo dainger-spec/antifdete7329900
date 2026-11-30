@@ -149,10 +149,12 @@ struct ProxyImportView: View {
                             Text(String(format: L("proxies.import.line"), problem.line))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Text(problem.text)
-                                .font(.system(size: 11, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            if !problem.text.isEmpty {
+                                Text(verbatim: problem.text)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
                         Text(problem.reason.words)
                             .font(.caption)
@@ -234,17 +236,32 @@ extension ProxyListImport.Reason {
         case .missingPort: return L("proxies.reason.missingPort")
         case let .duplicate(line): return String(format: L("proxies.reason.duplicate"), line)
         case let .tooMany(limit): return String(format: L("proxies.reason.tooMany"), limit)
-        case let .shareLink(problem): return shareLinkText(problem)
+        case let .shareLink(problem):
+            // An unrecognized field can contain credentials from a shifted or incomplete row.
+            switch problem {
+            case .invalidHost: return L("proxies.reason.host")
+            case .invalidPort: return L("proxies.reason.port")
+            case .unsupportedScheme: return L("proxies.reason.scheme")
+            case .unsupportedTransport: return L("proxies.reason.linkTransport")
+            case .unsupportedSecurity, .unsupportedEncryption, .unsupportedCipher: return L("proxies.reason.linkSecurity")
+            case .unsupportedFlow: return L("proxies.reason.linkFlow")
+            case .shadowsocksPlugin: return L("proxies.reason.linkPlugin")
+            case .invalidParameter: return L("proxies.reason.linkSettings")
+            case .unsupportedParameter(let name, _):
+                // The parser names the field from its own schema.
+                return String(format: L("proxies.reason.linkField"), name)
+            default: return shareLinkText(problem)
+            }
         case let .unreadable(problem):
             switch problem {
             case .empty, .containsWhitespace: return L("proxies.reason.whitespace")
-            case let .unsupportedScheme(scheme): return String(format: L("proxies.reason.scheme"), scheme)
+            case .unsupportedScheme: return L("proxies.reason.scheme")
             case .hasPath: return L("proxies.reason.path")
             case .emptyUserName: return L("proxies.reason.emptyUser")
             case .unterminatedIPv6, .textAfterIPv6: return L("proxies.reason.ipv6")
             case .notAHost: return L("proxies.reason.notAProxy")
-            case let .invalidPort(text): return String(format: L("proxies.reason.port"), text)
-            case let .invalidHost(host): return String(format: L("proxies.reason.host"), host)
+            case .invalidPort: return L("proxies.reason.port")
+            case .invalidHost: return L("proxies.reason.host")
             }
         }
     }

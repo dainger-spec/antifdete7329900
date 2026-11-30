@@ -95,6 +95,36 @@ final class RestorePointTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: repository.restorePointDirectory(other.id, for: id).path))
     }
 
+    func testATruncatedCopyIsRefusedBeforeAnyLiveFileChanges() throws {
+        try write("webdata.pbsa", "original website data")
+        try write("history.bin", "original history")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        try write("webdata.pbsa", "current website data")
+        try write("history.bin", "current history")
+        let savedHistory = repository.restorePointDirectory(point.id, for: id).appendingPathComponent("history.bin")
+        try Data("partial".utf8).write(to: savedHistory)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        XCTAssertEqual(read("webdata.pbsa"), "current website data")
+        XCTAssertEqual(read("history.bin"), "current history")
+        XCTAssertEqual(repository.restorePoints(for: id).map(\.id), [point.id])
+    }
+
+    func testUnexpectedDirectoryInTheProfileIsPreserved() throws {
+        try write("history.bin", "old")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        try write("history.bin", "current")
+        let contents = file("tabs.bin").appendingPathComponent("notes")
+        try SecureFile.write(Data("keep".utf8), to: contents)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        XCTAssertEqual(try Data(contentsOf: contents), Data("keep".utf8))
+        XCTAssertEqual(read("history.bin"), "current")
+        XCTAssertEqual(repository.restorePoints(for: id).map(\.id), [point.id])
+    }
+
     func testPointsAndTheJournalStayOnThisMacEncrypted() async throws {
         // No files of its own: the export below reads the real ones.
         let point = try repository.createRestorePoint(for: id, name: "Secret name")

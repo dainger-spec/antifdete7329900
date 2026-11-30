@@ -1465,6 +1465,7 @@ final class ProfileManager: ObservableObject {
     /// (`WindowProbe`); the answer comes back through `onWindowLook`. The self-test's only.
     @discardableResult
     func lookAtWindow(_ id: UUID, _ action: WindowProbeAction) -> Bool {
+        if case .audit = action, !WindowAudit.hasDisposableClipboard { return false }
         guard let child = children[id] else { return false }
         child.send(.lookAtWindow(action))
         return true

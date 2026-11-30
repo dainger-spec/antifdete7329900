@@ -204,7 +204,8 @@ public final class ProfileRepository: @unchecked Sendable {
 
     /// `create`, made at `createdAt`: a deleted profile brought back keeps when it was made, and with
     /// it its place in the list, which is in that order (`ProfileTransfer.bringBack`).
-    func create(name: String, configuration: ProfileConfiguration, createdAt: Date) throws -> ProfileSummary {
+    func create(name: String, configuration: ProfileConfiguration, createdAt: Date,
+                prepareFiles: (UUID, SymmetricKey) throws -> Void = { _, _ in }) throws -> ProfileSummary {
         try configuration.validate()
         let cleanName = try Self.validatedName(name)
         let id = UUID()
@@ -218,10 +219,10 @@ public final class ProfileRepository: @unchecked Sendable {
         }
         try SecureFile.ensureDirectory(directory(for: id))
         do {
-            // Its key in its own folder too, before the index: a folder left by a create that
-            // stopped before the index is a profile the next unlock takes in.
-            try writeKeyCopy(ProfileKeyCopy(id: id, name: cleanName, createdAt: summary.createdAt, wrappedKey: wrapped))
             try writeConfiguration(configuration, id: id, key: profileKey)
+            try prepareFiles(id, profileKey)
+            // Only complete profiles can be adopted at unlock or become visible to sync.
+            try writeKeyCopy(ProfileKeyCopy(id: id, name: cleanName, createdAt: summary.createdAt, wrappedKey: wrapped))
             try lock.withLock {
                 var updated = index
                 updated.entries.append(ProfileIndexEntry(summary: summary, wrappedKey: wrapped))
@@ -229,8 +230,7 @@ public final class ProfileRepository: @unchecked Sendable {
                 index = updated
             }
         } catch {
-            // Its key was only ever in the index: a folder the index never got is of no use, and
-            // the sweep no longer takes folders the index does not list.
+            // Only the folder allocated by this creation attempt.
             try? FileManager.default.removeItem(at: directory(for: id))
             throw error
         }

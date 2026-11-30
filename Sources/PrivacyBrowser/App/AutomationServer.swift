@@ -142,10 +142,10 @@ final class AutomationServer {
         waiting.insert(id)
         forgetOnClose(connection)
         connection.start(queue: .main)
-        receive(on: connection, buffer: Data())
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
+        receiveHead(on: connection, buffer: Data())
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self, weak connection] in
             MainActor.assumeIsolated {
-                guard let self, let connection = self.connections[id], !self.answering.contains(id) else { return }
+                guard let self, let connection, self.connections[id] === connection, !self.answering.contains(id) else { return }
                 connection.cancel()
             }
         }
@@ -194,78 +194,66 @@ final class AutomationServer {
                 self.send(AutomationHTTP.busy(firstBytes: data), on: connection)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
-            MainActor.assumeIsolated { self?.connections[id]?.cancel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requestTimeout) { [weak connection] in
+            connection?.cancel()
         }
     }
 
-    private func receive(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+    private func receiveHead(on connection: NWConnection, buffer: Data) {
+        let remaining = AutomationHTTP.maximumHeaderBytes + 4 - buffer.count
+        connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.connections[ObjectIdentifier(connection)] === connection else { return }
                 var buffer = buffer
                 if let data { buffer.append(data) }
-                switch AutomationHTTP.parse(buffer) {
+                switch AutomationHTTP.parseHead(buffer) {
                 case .incomplete:
                     if isComplete || error != nil {
                         connection.cancel()
                     } else {
-                        self.receive(on: connection, buffer: buffer)
+                        self.receiveHead(on: connection, buffer: buffer)
                     }
                 case .invalid(let response):
-                    self.waiting.remove(ObjectIdentifier(connection))
                     self.send(response, on: connection)
-                case .request(let request):
-                    // Arrived: however long its answer takes, it no longer counts against the
-                    // connections still sending theirs.
-                    self.waiting.remove(ObjectIdentifier(connection))
-                    self.answer(request, on: connection)
+                case .head(let request, let offset, let length):
+                    let body = Data(buffer.dropFirst(offset).prefix(length))
+                    if body.count < length && (isComplete || error != nil) {
+                        connection.cancel()
+                        return
+                    }
+                    self.authorize(request, on: connection, body: body, length: length)
                 }
             }
         }
     }
 
-    /// The WebDriver's sessions (`/wd/…`), on the same listener, each profile under a token of its
-    /// own made from the API's (`WebDriverRoute.token`).
+    /// The WebDriver's sessions on this listener use a token bound to one profile.
     var webDriver: WebDriverService?
 
-    /// A WebDriver request (docs/AUTOMATION.md, "WebDriver"): the profile's token is in the
-    /// address, the answer is the protocol's `{"value": …}`.
-    private func answerWebDriver(_ request: AutomationHTTP.Request, on connection: NWConnection) {
-        func reply(_ status: Int, _ body: Data) {
-            send(AutomationHTTP.Response(status: status, contentType: "application/json; charset=utf-8", body: body), on: connection)
-        }
-        if let refusal = AutomationGate.webDriverRefusal(of: request, port: listeningPort) {
-            reply(refusal.status, refusal.body)
-            return
-        }
-        switch WebDriverRoute.parse(method: request.method, path: request.path) {
-        case .failure(let error):
-            reply(error.status, error.body)
-        case .success(let parsed):
-            // The profile's own token (`WebDriverRoute.token`), for the profile the address names
-            // and no other; the API's token itself is not taken here.
-            guard let webDriver, let profileID = webDriver.profileID(parsed.profile),
-                  WebDriverRoute.tokenMatches(parsed.token, masterToken: settings.token, profile: profileID) else {
-                let refusal = WebDriverError("unknown error", 401,
-                                             "The token in the address is missing or not this profile's (…/wd/<profile's token>/<profile>): copy the profile's WebDriver address again.")
-                Self.log.notice("WebDriver refused a request: \(refusal.status)")
-                reply(refusal.status, refusal.body)
+    private func authorize(_ request: AutomationHTTP.Request, on connection: NWConnection, body: Data, length: Int) {
+        if WebDriverRoute.handles(request.path) {
+            func response(_ error: WebDriverError) -> AutomationHTTP.Response {
+                .init(status: error.status, contentType: "application/json; charset=utf-8", body: error.body)
+            }
+            if let refusal = AutomationGate.webDriverRefusal(of: request, port: listeningPort) {
+                send(response(refusal), on: connection)
                 return
             }
-            let id = ObjectIdentifier(connection)
-            answering.insert(id)
-            Task { @MainActor in
-                let answer = await webDriver.handle(parsed, body: request.body)
-                self.answering.remove(id)
-                reply(answer.status, answer.body)
+            switch WebDriverRoute.parse(method: request.method, path: request.path) {
+            case .failure(let error):
+                send(response(error), on: connection)
+            case .success(let parsed):
+                guard let webDriver, let profileID = webDriver.profileID(parsed.profile),
+                      WebDriverRoute.tokenMatches(parsed.token, masterToken: settings.token, profile: profileID) else {
+                    Self.log.notice("WebDriver refused a request: 401")
+                    send(response(WebDriverError("unknown error", 401, "Copy this profile's WebDriver address again: its token is missing or wrong.")), on: connection)
+                    return
+                }
+                receiveBody(body, length: length, on: connection) { data in
+                    let answer = await webDriver.handle(parsed, profileID: profileID, body: data)
+                    return .init(status: answer.status, contentType: "application/json; charset=utf-8", body: answer.body)
+                }
             }
-        }
-    }
-
-    private func answer(_ request: AutomationHTTP.Request, on connection: NWConnection) {
-        if WebDriverRoute.handles(request.path) {
-            answerWebDriver(request, on: connection)
             return
         }
         if let refusal = AutomationGate.refusal(of: request, token: settings.token, port: listeningPort) {
@@ -273,21 +261,43 @@ final class AutomationServer {
             send(refusal, on: connection)
             return
         }
-        // With the token, the plan comes next: without automation, whatever was asked (the lead, 9 November).
         if let refusal = handler.refusalWithoutThePlan() {
             send(refusal, on: connection)
             return
         }
-        switch AutomationRoute.of(request) {
-        case .failure(let refusal):
-            send(refusal.response, on: connection)
-        case .success(let route):
-            let id = ObjectIdentifier(connection)
+        receiveBody(body, length: length, on: connection) { [handler] data in
+            var request = request
+            request.body = data
+            switch AutomationRoute.of(request) {
+            case .failure(let refusal): return refusal.response
+            case .success(let route): return await handler.handle(route)
+            }
+        }
+    }
+
+    private func receiveBody(_ body: Data, length: Int, on connection: NWConnection,
+                             respond: @escaping @MainActor (Data) async -> AutomationHTTP.Response) {
+        let id = ObjectIdentifier(connection)
+        let missing = length - body.count
+        if missing == 0 {
+            waiting.remove(id)
             answering.insert(id)
             Task { @MainActor in
-                let response = await self.handler.handle(route)
-                self.answering.remove(id)
+                defer { self.answering.remove(id) }
+                guard self.connections[id] === connection else { return }
+                let response = await respond(body)
                 self.send(response, on: connection)
+            }
+            return
+        }
+        connection.receive(minimumIncompleteLength: missing, maximumLength: missing) { [weak self] data, _, isComplete, error in
+            MainActor.assumeIsolated {
+                guard let self, self.connections[id] === connection else { return }
+                guard let data, !data.isEmpty, data.count == missing || (!isComplete && error == nil) else {
+                    connection.cancel()
+                    return
+                }
+                self.receiveBody(body + data, length: length, on: connection, respond: respond)
             }
         }
     }
@@ -361,6 +371,7 @@ final class AutomationHandler {
             onChange()
             if request.start {
                 await waitForSync()
+                guard allowsAutomation() else { return .error(403, "forbidden", "Automation access has ended.") }
                 do {
                     try await manager.launch(id, openingWindow: request.window)
                 } catch {
@@ -376,6 +387,7 @@ final class AutomationHandler {
             return await profile(reference) { summary in
                 if manager.isRunning(summary.id) { return .json(200, entry(summary)) }
                 await waitForSync()
+                guard allowsAutomation() else { return .error(403, "forbidden", "Automation access has ended.") }
                 do {
                     try await manager.launch(summary.id, openingWindow: window)
                 } catch {

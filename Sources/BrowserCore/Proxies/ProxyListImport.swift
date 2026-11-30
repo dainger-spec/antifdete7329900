@@ -79,7 +79,7 @@ public enum ProxyListImport {
     public struct Problem: Equatable, Sendable {
         /// 1-based.
         public var line: Int
-        /// The line as written (shortened), so the user can find it.
+        /// A recognized endpoint, or empty when the input cannot be safely identified.
         public var text: String
         public var reason: Reason
 
@@ -119,9 +119,8 @@ public enum ProxyListImport {
             let trimmed = raw.trimmingCharacters(in: Self.junk)
             if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { continue }
             report.linesRead += 1
-            let shown = String(trimmed.prefix(120))
             guard report.proxies.count < maximumProxies else {
-                report.problems.append(Problem(line: number, text: shown, reason: .tooMany(maximumProxies)))
+                report.problems.append(Problem(line: number, text: "", reason: .tooMany(maximumProxies)))
                 break
             }
             let (written, label) = splitLabel(trimmed)
@@ -154,11 +153,11 @@ public enum ProxyListImport {
             }
             switch result {
             case .failure(let failure):
-                report.problems.append(Problem(line: number, text: shown, reason: failure.reason))
+                report.problems.append(Problem(line: number, text: "", reason: failure.reason))
             case .success(let (proxy, kindGiven)):
                 let identity = ProxyList.identity(of: proxy)
                 if let first = firstLine[identity] {
-                    report.problems.append(Problem(line: number, text: shown, reason: .duplicate(ofLine: first)))
+                    report.problems.append(Problem(line: number, text: proxy.displayAddress, reason: .duplicate(ofLine: first)))
                     continue
                 }
                 firstLine[identity] = number

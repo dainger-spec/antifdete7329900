@@ -859,9 +859,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     private func endClipboardTransfer() {
         clipboardTask?.cancel()
-        clipboardTask = nil
         if let files { try? VMClipboardTransfer(files: files).discard() }
-        titleBar?.clipboardPending = false
         titleBar?.clipboardReceipt = nil
     }
 
@@ -885,12 +883,14 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         titleBar?.clipboardReceipt = nil
         clipboardTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let status = await Task.detached { try? VMGuestStatus.read(from: statusURL).get() }.value
-            guard !Task.isCancelled else { return }
+            // Keep ownership until cleanup finishes, including when shutdown cancels a pending read.
             defer {
                 self.titleBar?.clipboardPending = false
                 self.clipboardTask = nil
             }
+            guard !Task.isCancelled else { return }
+            let status = await Task.detached { try? VMGuestStatus.read(from: statusURL).get() }.value
+            guard !Task.isCancelled else { return }
             guard window.isKeyWindow, window.attachedSheet == nil, !self.stopping else { return }
             if let version = status?.toolsVersion, version < VMGuestTools.clipboardImportFrom {
                 self.clipboardMessage("clipboardTools", "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.")

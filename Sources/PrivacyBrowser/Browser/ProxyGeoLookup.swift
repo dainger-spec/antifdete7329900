@@ -208,7 +208,7 @@ enum ProxyGeoLookup {
         } catch {
             // One the lookup no longer waits for (another answered, or its time is up) says nothing.
             if !Task.isCancelled {
-                log.notice("\(service.url.host ?? "?", privacy: .public) through the proxy failed: \(error.localizedDescription, privacy: .private)")
+                log.notice("\(service.url.host ?? "?", privacy: .public) through the proxy failed: \(error.logKind, privacy: .public) \(error.localizedDescription, privacy: .private)")
             }
             return Answer()
         }

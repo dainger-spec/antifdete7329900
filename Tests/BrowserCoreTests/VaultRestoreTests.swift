@@ -363,6 +363,56 @@ final class VaultRestoreTests: XCTestCase {
 
     // MARK: Nothing written over
 
+    func testRetryKeepsTheOriginalMoveJournalWhenAFileIsMissing() throws {
+        let original = try newVault("Original").vault
+        let root = base.appendingPathComponent("Destination")
+        let staged = try VaultRestore.open(original.header, password: "pw", root: root).vault
+        let names = ["index.bin", "settings.bin", "vault.json"]
+        let journalURL = staged.root.appendingPathComponent(VaultRestore.journalName)
+        let journal = try JSONEncoder().encode(VaultRestore.Journal(names: names))
+        try SecureFile.write(journal, to: journalURL)
+        let index = staged.root.appendingPathComponent("index.bin")
+        try SecureFile.write(Data("index".utf8), to: index)
+        XCTAssertFalse(VaultRestore.finishInterruptedMoves(in: root))
+        XCTAssertThrowsError(try VaultRestore.moveIntoPlace(staged, root: root))
+        XCTAssertFalse(MasterVault.exists(in: root))
+        XCTAssertEqual(try SecureFile.read(index), Data("index".utf8))
+        XCTAssertEqual(try SecureFile.read(journalURL), journal)
+
+        try SecureFile.write(Data("settings".utf8), to: staged.root.appendingPathComponent("settings.bin"))
+        _ = try VaultRestore.moveIntoPlace(staged, root: root)
+        XCTAssertEqual(try MasterVault.readHeader(in: root).vaultID, original.vaultID)
+        XCTAssertEqual(try SecureFile.read(root.appendingPathComponent("settings.bin")), Data("settings".utf8))
+    }
+
+    func testInterruptedMoveDoesNotCleanUpAgainstAnotherVault() throws {
+        let original = try newVault("Original").vault
+        let root = base.appendingPathComponent("Destination")
+        let staged = try VaultRestore.open(original.header, password: "pw", root: root).vault
+        let journalURL = staged.root.appendingPathComponent(VaultRestore.journalName)
+        try SecureFile.write(JSONEncoder().encode(VaultRestore.Journal(names: ["vault.json"])), to: journalURL)
+        let saved = base.appendingPathComponent("saved-header")
+        try FileManager.default.moveItem(at: MasterVault.headerURL(in: staged.root), to: saved)
+        let other = try MasterVault.create(in: root, password: "different", iterations: 1_000)
+        XCTAssertFalse(VaultRestore.finishInterruptedMoves(in: root))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+        XCTAssertEqual(try MasterVault.readHeader(in: root).vaultID, other.vaultID)
+    }
+
+    func testUnreadableStagedSettingsArePreservedOnRetry() async throws {
+        let original = try newVault("Original").vault
+        let staged = try VaultRestore.open(original.header, password: "pw", root: base.appendingPathComponent("Destination")).vault
+        let settings = staged.root.appendingPathComponent("settings.bin")
+        let partial = Data("partial write".utf8)
+        try SecureFile.write(partial, to: settings)
+        do {
+            _ = try await VaultRestore.download(into: staged, from: transport(original.vaultID), target: .account)
+            XCTFail("unreadable settings were accepted")
+        } catch {
+            XCTAssertEqual(try SecureFile.read(settings), partial)
+        }
+    }
+
     func testNothingOfAVaultOnThisMacIsWrittenOver() async throws {
         let (mac, _) = try await macWithTwoProfiles()
         let vaultID = mac.vault.vaultID
@@ -590,6 +640,7 @@ final class VaultRestoreTests: XCTestCase {
 
     func testRoomOnTheDiskIsAskedForBeforeAndAFullDiskIsSaid() throws {
         let mebibyte: Int64 = 1024 * 1024
+        XCTAssertEqual(VaultRestore.spaceProblem(free: .max, known: .max), .notEnoughSpace(free: .max, needed: .max))
         XCTAssertNil(VaultRestore.spaceProblem(free: nil, known: nil), "the system does not say: not refused for it")
         XCTAssertNil(VaultRestore.spaceProblem(free: 1024 * mebibyte, known: 100 * mebibyte))
         XCTAssertEqual(VaultRestore.spaceProblem(free: 10 * mebibyte, known: nil),

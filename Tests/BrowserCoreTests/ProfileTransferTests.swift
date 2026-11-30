@@ -158,9 +158,24 @@ final class ProfileTransferTests: XCTestCase {
         try bytes.write(to: file)
         XCTAssertThrowsError(try ProfileTransfer.importProfile(from: file, password: "pw", into: target))
         XCTAssertTrue(target.list().isEmpty, "a failed import leaves no profile behind")
+        XCTAssertTrue(target.currentIndex().deletedProfileIDs.isEmpty, "an unpublished import never enters the sync index")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.profilesDirectory.path), [])
         XCTAssertThrowsError(try ProfileTransfer.importProfile(from: file, password: "wrong", into: target))
         try Data("not an export".utf8).write(to: file)
         XCTAssertThrowsError(try ProfileTransfer.manifest(of: file, password: "pw"))
+    }
+
+    func testPreviewRejectsAFileCutOffDuringTheDocumentSection() throws {
+        let (id, _) = try makeProfile()
+        let file = root.appendingPathComponent("partial.\(ProfileTransfer.fileExtension)")
+        try ProfileTransfer.export(id, from: source, to: file, password: "pw", kdf: fastKDF)
+        let data = try Data(contentsOf: file)
+        let lengthOffset = ProfileTransfer.magic.count
+        let headerLength = data[lengthOffset..<(lengthOffset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+        let documentsStart = lengthOffset + 4 + headerLength + 4
+        try data.prefix(documentsStart + 1).write(to: file)
+        XCTAssertThrowsError(try ProfileTransfer.manifest(of: file, password: "pw"))
+        XCTAssertTrue(target.list().isEmpty)
     }
 
     /// A file is read only with a key derivation this app writes: Argon2id within its bounds, or

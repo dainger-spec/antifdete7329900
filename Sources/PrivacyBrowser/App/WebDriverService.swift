@@ -47,16 +47,15 @@ final class WebDriverService {
     }
 
     /// The request answered: the HTTP status and the JSON body.
-    func handle(_ request: WebDriverRequest, body: Data) async -> (status: Int, body: Data) {
+    func handle(_ request: WebDriverRequest, profileID: UUID, body: Data) async -> (status: Int, body: Data) {
         func fail(_ error: WebDriverError) -> (Int, Data) { (error.status, error.body) }
         func ok(_ json: String) -> (Int, Data) { (200, Data("{\"value\":\(json)}".utf8)) }
         guard allowsAutomation() else {
             return fail(.unsupported("WebDriver is part of the Professional and Team plans; this license's plan does not include it."))
         }
-        let profile: ProfileSummary
-        switch AutomationProfiles.find(request.profile, in: repository.list()) {
-        case .success(let found): profile = found
-        case .failure: return fail(WebDriverError("unknown error", 404, "The address names no profile of this vault (its id, or its exact name)."))
+        // Authorization already resolved the address. A name can change while the request body arrives.
+        guard let profile = try? repository.summary(for: profileID) else {
+            return fail(WebDriverError("unknown error", 404, "The profile for this address no longer exists."))
         }
         // A session whose profile was stopped under it is over: a client that ended without
         // quitting must not keep the profile from its next session.

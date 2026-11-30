@@ -972,6 +972,7 @@
 "proxies.advice.dead" = "Check it again: the check now says, step by step, where it fails.";
 "proxies.advice.hostNotFound" = "Check the address for a typo, or take the current one from the provider's dashboard.";
 "proxies.advice.invalid" = "Edit the proxy: the address is a host name or an IP address, the port 1–65535, and the user name and password are both set or both empty.";
+"proxies.advice.linkNoAnswer" = "Try the same link in another client on this Mac. If sites open there, send the connection type and Lumen diagnostics to support.";
 "proxies.advice.noAnswerThrough" = "The proxy may break HTTPS, or block the geolocation services. Open a site through it in a profile: if pages do not load, the proxy is not usable.";
 "proxies.advice.noUpstream" = "The proxy's own way out to the internet is down, or it blocks that site. Check again later; if it stays so, ask the provider.";
 "proxies.advice.notAProxy" = "Check the port: another service may be on it (a web server, SSH). A proxy spoken to through TLS is entered as https://.";
@@ -1001,6 +1002,7 @@
 "proxies.explain.dead" = "A check by an earlier version found it not answering; how is not known.";
 "proxies.explain.hostNotFound" = "The name “%@” does not resolve: there is no such host.";
 "proxies.explain.invalid" = "Its address, port or login cannot be applied, so nothing was sent: it could only have been checked by going around it.";
+"proxies.explain.linkNoAnswer" = "The local Lumen relay responded. The test services did not return a response over %@ (%@).";
 "proxies.explain.noAnswerThrough" = "The proxy took the login and opened a tunnel, and the request through it to the geolocation services got no answer.";
 "proxies.explain.noUpstream" = "It took the connection and the login, and its own connection out to the site failed. It said: “%@”.";
 "proxies.explain.notAProxy" = "It answered neither as a SOCKS5 nor as an HTTP proxy. It said: “%@”.";
@@ -1028,6 +1030,7 @@
 "proxies.menu.edit" = "Edit…";
 "proxies.origin.service" = "Given by Lumen's service";
 "proxies.origin.service.short" = "From the service";
+"proxies.step.localRelay" = "Local Lumen relay";
 "proxies.udp.supported" = "UDP works";
 "proxies.udp.unsupported" = "No UDP";
 "proxies.udp.unchecked" = "UDP unconfirmed";
@@ -1053,7 +1056,7 @@
 "proxies.state.credentialsNeeded" = "Needs a login";
 "proxies.state.credentialsRejected" = "Wrong login or password";
 "proxies.state.hostNotFound" = "Server not found";
-"proxies.state.noAnswerThrough" = "Sites don't open";
+"proxies.state.noAnswerThrough" = "No response to check";
 "proxies.state.noUpstream" = "No internet access";
 "proxies.state.notAProxy" = "Not a proxy";
 "proxies.state.refused" = "Refuses connections";
@@ -1150,13 +1153,19 @@
 "proxies.reason.duplicate" = "The same proxy as on line %ld";
 "proxies.reason.tooMany" = "No more than %ld proxies are read at once; the lines from here on were skipped";
 "proxies.reason.whitespace" = "Not read as one proxy. One proxy per line; when its parts are separated by spaces or tabs, they go host, port, user name, password";
-"proxies.reason.scheme" = "The scheme “%@” is not supported (use socks5, http or https)";
+"proxies.reason.scheme" = "Unsupported proxy scheme.";
 "proxies.reason.path" = "A proxy address has no path after its port";
 "proxies.reason.emptyUser" = "Empty user name before “@”";
 "proxies.reason.ipv6" = "An IPv6 address goes in square brackets: [2001:db8::1]:1080";
 "proxies.reason.notAProxy" = "This does not look like a proxy address";
-"proxies.reason.port" = "“%@” is not a port number (1–65535)";
-"proxies.reason.host" = "“%@” is not a host name or an IP address";
+"proxies.reason.port" = "Enter a port between 1 and 65535.";
+"proxies.reason.host" = "Enter a valid host name or IP address.";
+"proxies.reason.linkSettings" = "Check the connection settings in the share link.";
+"proxies.reason.linkTransport" = "This transport is unsupported.";
+"proxies.reason.linkSecurity" = "This security or encryption mode is unsupported.";
+"proxies.reason.linkFlow" = "This VLESS flow is unsupported.";
+"proxies.reason.linkPlugin" = "Shadowsocks plugins are unsupported.";
+"proxies.reason.linkField" = "Check the “%@” setting in the share link.";
 "proxies.assign.title" = "Assign Proxies to Profiles";
 "proxies.assign.explanation" = "Each ticked profile gets one of the ticked proxies in turn: the first profile the first proxy, the second the second, then round again. With one proxy, every profile gets it.";
 "proxies.assign.profiles" = "Profiles";
@@ -1239,7 +1248,7 @@
 "proxies.title.dead" = "The proxy did not answer";
 "proxies.title.hostNotFound" = "The proxy's address does not exist";
 "proxies.title.invalid" = "The proxy's settings cannot be used";
-"proxies.title.noAnswerThrough" = "The tunnel opens, and nothing answers through it";
+"proxies.title.noAnswerThrough" = "No response to the test request";
 "proxies.title.noUpstream" = "The proxy works, and cannot get out to the site";
 "proxies.title.notAProxy" = "Something answers on that port, but not a proxy";
 "proxies.title.refused" = "The proxy's host refuses the connection";
@@ -3116,6 +3125,9 @@
 "vm.row.udp.unknown" = "WebRTC and HTTP/3 are off: the proxy's UDP could not be checked";
 "vm.row.udp.directViaSystemProxy" = "WebRTC and HTTP/3 are off while the Mac's settings name a proxy";
 "vm.row.tools.old" = "Made with Lumen's old tools";
+"vm.row.tools.updatePending" = "This machine is running an earlier version of Lumen Tools";
+"vm.row.tools.updateManual" = "In Terminal inside this virtual machine, run sudo /bin/sh /var/run/lumen-tools/update.sh and enter the guest administrator’s password. After installation, shut down the machine and start it again.";
+"vm.row.tools.updatePending.detail" = "Shut down the machine and start it again. If the message returns, collect diagnostics in Lumen settings and send them to support. To update the tools for future copies, run Install Lumen Tools in the base system.";
 "vm.row.tools.old.detail" = "The wallpaper, appearance, accent colour and computer name do not apply in it. Update the tools in the base system (⋯ at the top of the section → Open the Base System… → Install Lumen Tools) and make the machine again.";
 "vm.row.wallpaper.failed" = "Lumen's wallpaper was not set in this machine";
 "vm.window.trouble" = "No internet — Lumen's list of machines says why";

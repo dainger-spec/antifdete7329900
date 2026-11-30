@@ -101,7 +101,7 @@ final class ProxyListImportTests: XCTestCase {
             .unreadable(.unterminatedIPv6),
         ])
         // Two proxies on one line: not read as the first with the second for its login.
-        XCTAssertEqual(report.problems[4].text, "1.2.3.4:1080 5.6.7.8:1080")
+        XCTAssertEqual(report.problems[4].text, "")
         XCTAssertEqual(report.failures.count, 10)
     }
 
@@ -124,12 +124,20 @@ final class ProxyListImportTests: XCTestCase {
         XCTAssertEqual(report.failures, [])
     }
 
+    func testDuplicateReportUsesOnlyTheEndpoint() {
+        let row = "socks5://sample:sample-password@proxy.example:1080[https://provider.example/change?key=test]"
+        let report = read(row + "\n" + row)
+        XCTAssertEqual(report.problems.map(\.text), ["proxy.example:1080"])
+        XCTAssertEqual(report.proxies.first?.proxy.password, "sample-password")
+    }
+
     func testAtMostTheListsLimitIsRead() {
         let lines = (0..<(ProxyListImport.maximumProxies + 2)).map { "10.\($0 / 65536 % 256).\($0 / 256 % 256).\($0 % 256):1080" }
         let report = read(lines.joined(separator: "\n"))
         XCTAssertEqual(report.proxies.count, ProxyListImport.maximumProxies)
         XCTAssertEqual(report.problems.map(\.reason), [.tooMany(ProxyListImport.maximumProxies)])
         XCTAssertEqual(report.problems.first?.line, ProxyListImport.maximumProxies + 1)
+        XCTAssertEqual(report.problems.first?.text, "")
     }
 
     func testOneFieldReadsWhatProvidersSellAsOneLineOfAList() {

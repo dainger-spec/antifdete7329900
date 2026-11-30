@@ -279,7 +279,17 @@ public struct VMGuestStatus: Equatable, Sendable {
         var status = self
         status.keyboardState = nil
         status.menuBarState = nil
+        status.readyRevision = nil
+        status.appliedRevision = nil
         return status
+    }
+
+    /// An older, self-updating helper is still in use after it applied these settings.
+    public func toolsUpdatePending(for settings: VMGuestSettings) -> Bool {
+        guard let toolsVersion, (VMGuestTools.updatesItselfFrom..<VMGuestTools.version).contains(toolsVersion) else {
+            return false
+        }
+        return appliedRevision == settings.revision || readyRevision == settings.revision
     }
 
     /// One thing the guest's system has that is not what its settings asked for.

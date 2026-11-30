@@ -41,6 +41,26 @@ final class AutomationAPITests: XCTestCase {
         XCTAssertEqual(String(decoding: request.body, as: UTF8.self), "{\"url\":\"https://a.test/\"}")
     }
 
+    func testHeadersCanAuthorizeBeforeTheBodyArrives() {
+        let wire = raw("POST", "/v1/profiles", headers: ["Host": "127.0.0.1:\(port)", "Authorization": "Bearer \(token)"], body: "{}")
+        let headers = wire.dropLast(2)
+        guard case let .head(request, offset, length) = AutomationHTTP.parseHead(headers) else { return XCTFail("missing headers") }
+        XCTAssertEqual(offset, headers.count)
+        XCTAssertEqual(length, 2)
+        XCTAssertTrue(request.body.isEmpty)
+        XCTAssertNil(AutomationGate.refusal(of: request, token: token, port: port))
+        XCTAssertEqual(AutomationHTTP.parse(headers), .incomplete)
+    }
+
+    func testHeaderDelimiterMayBeSplitAtTheLimit() {
+        let prefix = "GET / HTTP/1.1\r\nX-Label: "
+        let header = Data((prefix + String(repeating: "a", count: AutomationHTTP.maximumHeaderBytes - prefix.utf8.count)).utf8)
+        for n in 0..<4 {
+            XCTAssertEqual(AutomationHTTP.parse(header + Data("\r\n\r\n".utf8.prefix(n))), .incomplete)
+        }
+        guard case .request = AutomationHTTP.parse(header + Data("\r\n\r\n".utf8)) else { return XCTFail("complete headers refused") }
+    }
+
     func testWhatIsNotARequestThisAPITakesIsRefused() {
         XCTAssertEqual(status(AutomationHTTP.parse(Data("GARBAGE\r\n\r\n".utf8))), 400)
         XCTAssertEqual(status(AutomationHTTP.parse(raw("GET", "/v1/profiles", headers: ["Host": "a", "host": "b"]))), 400,

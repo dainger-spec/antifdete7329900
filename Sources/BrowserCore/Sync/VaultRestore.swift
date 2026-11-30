@@ -108,7 +108,10 @@ public enum VaultRestore {
         }
         // Only now, the password known to open it, is anything written.
         let url = MasterVault.headerURL(in: directory)
-        let continued = FileManager.default.fileExists(atPath: url.path)
+        try checkStagingDirectories(directory, in: root)
+        let headerType = try entryType(url)
+        guard headerType == nil || headerType == S_IFREG else { throw Problem.notThisVault }
+        let continued = headerType != nil
         if continued {
             // The header as the place has it now: the master password may have been changed on
             // another device since this restore began (the same key, wrapped anew).
@@ -201,7 +204,7 @@ public enum VaultRestore {
         do {
             let repository = try ProfileRepository(vault: staged)
             if let target {
-                var settings = (try? DeviceSettings.load(from: staged)) ?? DeviceSettings()
+                var settings = try DeviceSettings.load(from: staged)
                 if settings.syncTarget != target {
                     settings.syncTarget = target
                     try settings.save(to: staged)
@@ -224,7 +227,7 @@ public enum VaultRestore {
             // The run as this Mac's last sync — without what was withheld, which the place refused nothing of.
             var shown = report
             shown.deferred = []
-            var settings = (try? DeviceSettings.load(from: staged)) ?? DeviceSettings()
+            var settings = try DeviceSettings.load(from: staged)
             settings.lastSync = DeviceSettings.SyncStatus(report: shown)
             if let target { settings.syncTarget = target }
             try settings.save(to: staged)
@@ -296,60 +299,103 @@ public enum VaultRestore {
     /// anything is moved, where a vault is, or where anything the staging holds has a namesake in the
     /// vault's folder: the staging then stays whole, to be moved once the way is clear.
     public static func moveIntoPlace(_ staged: UnlockedVault, root: URL) throws -> UnlockedVault {
-        guard !MasterVault.exists(in: root) else { throw Problem.vaultHere }
-        let directory = staged.root
-        var names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0 != journalName && !$0.hasPrefix(".") }.sorted()
-        guard names.contains(vaultFileName) else { throw CoreError.vaultNotFound }
-        names.removeAll { $0 == vaultFileName }
-        names.append(vaultFileName)
-        let inTheWay = names.filter { blocks(root.appendingPathComponent($0)) }
-        guard inTheWay.isEmpty else { throw Problem.filesInTheWay(inTheWay) }
-        try SecureFile.write(JSONEncoder().encode(Journal(names: names)), to: directory.appendingPathComponent(journalName))
-        try carryOut(names, from: directory, to: root)
+        let directory = stagingDirectory(for: staged.vaultID, in: root)
+        guard directory.standardizedFileURL.path == staged.root.standardizedFileURL.path else { throw Problem.notThisVault }
+        try FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
+            guard !MasterVault.exists(in: root) else { throw Problem.vaultHere }
+            try completeMove(staged.vaultID, from: directory, to: root, mayBegin: true)
+        }
         return try staged.moved(to: root)
     }
 
     private static let vaultFileName = "vault.json"
 
-    /// At the app's start, before it looks for a vault: a move into place that was cut short — the
-    /// app quit or the Mac lost power between two renames — is finished, as its journal says. A
-    /// journal means the vault was all there and its move begun; nothing else is ever moved. Where
-    /// something stands in the way the rest stays as it is. Returns whether a move was finished.
+    /// Only a journal written before the first rename permits recovery on startup.
     @discardableResult
     public static func finishInterruptedMoves(in root: URL) -> Bool {
-        let stagings = (try? FileManager.default.contentsOfDirectory(atPath: stagingRoot(in: root).path)) ?? []
-        var finished = false
-        for name in stagings.sorted() where UUID(uuidString: name) != nil {
-            let directory = stagingRoot(in: root).appendingPathComponent(name, isDirectory: true)
-            guard let data = try? SecureFile.read(directory.appendingPathComponent(journalName)),
-                  let journal = try? JSONDecoder().decode(Journal.self, from: data), journal.format == 1,
-                  journal.names.last == vaultFileName,
-                  journal.names.allSatisfy({ !$0.isEmpty && !$0.contains("/") && !$0.hasPrefix(".") }) else { continue }
-            // The staging's own header still here while the vault's folder has one: another vault's,
-            // made since. Left alone.
-            let stagedHeader = FileManager.default.fileExists(atPath: MasterVault.headerURL(in: directory).path)
-            if MasterVault.exists(in: root), stagedHeader { continue }
-            if (try? carryOut(journal.names, from: directory, to: root)) != nil { finished = true }
-        }
-        return finished
+        let staging = stagingRoot(in: root)
+        guard (try? entryType(staging)) == S_IFDIR,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: staging.path),
+              !names.isEmpty else { return false }
+        return (try? FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
+            var finished = false
+            for name in names {
+                guard let id = UUID(uuidString: name) else { continue }
+                let directory = staging.appendingPathComponent(name, isDirectory: true)
+                if (try? completeMove(id, from: directory, to: root, mayBegin: false)) != nil { finished = true }
+            }
+            return finished
+        }) ?? false
     }
 
-    /// The renames, in the journal's order. One already made (its name gone from the staging) is
-    /// passed over; an empty folder in the way gives way, anything else stops the move where it is.
-    private static func carryOut(_ names: [String], from directory: URL, to root: URL) throws {
-        try SecureFile.ensureDirectory(root)
+    /// lstat keeps absence distinct from an unreadable entry and never follows the final link.
+    private static func entryType(_ url: URL) throws -> mode_t? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info.st_mode & S_IFMT }
+        if errno == ENOENT { return nil }
+        throw CoreError.io("inspect \(url.lastPathComponent): errno \(errno)")
+    }
+
+    private static func checkStagingDirectories(_ directory: URL, in root: URL) throws {
+        for path in [stagingRoot(in: root), directory] {
+            if let type = try entryType(path), type != S_IFDIR { throw Problem.filesInTheWay([path.lastPathComponent]) }
+        }
+    }
+
+    private static func completeMove(_ id: UUID, from directory: URL, to root: URL, mayBegin: Bool) throws {
+        guard try entryType(stagingRoot(in: root)) == S_IFDIR, try entryType(directory) == S_IFDIR else {
+            throw CoreError.vaultNotFound
+        }
+        let journalURL = directory.appendingPathComponent(journalName)
+        let journalType = try entryType(journalURL)
+        let journal: Journal
+        if journalType == S_IFREG {
+            journal = try JSONDecoder().decode(Journal.self, from: SecureFile.read(journalURL))
+        } else if journalType == nil && mayBegin {
+            let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            guard entries.contains(vaultFileName) else { throw CoreError.vaultNotFound }
+            journal = Journal(names: entries.filter { !$0.hasPrefix(".") && $0 != vaultFileName }.sorted() + [vaultFileName])
+        } else {
+            throw CoreError.corruptData("missing or unreadable restore journal")
+        }
+        let names = journal.names
+        guard journal.format == 1, names.last == vaultFileName,
+              Set(names.map { $0.lowercased() }).count == names.count,
+              names.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("/") && !$0.contains("\0")
+                  && $0.lowercased() != journalName && $0.lowercased() != stagingName }) else {
+            throw CoreError.corruptData("invalid restore journal")
+        }
+
+        // A successful prefix of renames can be absent from staging. Every one of those entries
+        // must exist at its destination, and the header, wherever it is, must belong to this restore.
+        var pending = [String]()
+        var conflicts = [String]()
         for name in names {
             let source = directory.appendingPathComponent(name), destination = root.appendingPathComponent(name)
-            guard FileManager.default.fileExists(atPath: source.path) else { continue }
-            if FileManager.default.fileExists(atPath: destination.path) {
+            let targetType = try entryType(destination)
+            if let type = try entryType(source) {
+                guard type == S_IFREG || type == S_IFDIR else { throw CoreError.corruptData("invalid staged entry: \(name)") }
+                pending.append(name)
+                if targetType != nil && (targetType != S_IFDIR || blocks(destination)) { conflicts.append(name) }
+            } else {
+                guard journalType != nil, pending.isEmpty, targetType == S_IFREG || targetType == S_IFDIR else {
+                    throw CoreError.corruptData("restore entry is missing or out of order: \(name)")
+                }
+            }
+        }
+        guard conflicts.isEmpty else { throw Problem.filesInTheWay(conflicts) }
+        let headerRoot = pending.isEmpty ? root : directory
+        guard try entryType(MasterVault.headerURL(in: headerRoot)) == S_IFREG,
+              try MasterVault.readHeader(in: headerRoot).vaultID == id else { throw Problem.notThisVault }
+        if journalType == nil {
+            try SecureFile.write(JSONEncoder().encode(journal), to: journalURL)
+        }
+        for name in pending {
+            let source = directory.appendingPathComponent(name), destination = root.appendingPathComponent(name)
+            if try entryType(destination) != nil {
                 guard rmdir(destination.path) == 0 else { throw Problem.filesInTheWay([name]) }
             }
-            do {
-                try FileManager.default.moveItem(at: source, to: destination)
-            } catch {
-                throw CoreError.io("move \(name) into the vault's folder: \(error)")
-            }
+            try FileManager.default.moveItem(at: source, to: destination)
         }
         // All of it is in place. What is left is the journal and, at most, temporary files an
         // interrupted write of this restore left (`SecureFile`): the restore's own, holding nothing
@@ -397,8 +443,9 @@ public enum VaultRestore {
     /// Never one whose move into place has begun (it is finished instead, `finishInterruptedMoves`).
     public static func discardStagingBecauseThePersonAsked(_ vaultID: UUID, in root: URL) throws {
         let restoreStaging = stagingDirectory(for: vaultID, in: root)
+        try checkStagingDirectories(restoreStaging, in: root)
         guard FileManager.default.fileExists(atPath: restoreStaging.path) else { return }
-        guard !FileManager.default.fileExists(atPath: restoreStaging.appendingPathComponent(journalName).path) else {
+        guard try entryType(restoreStaging.appendingPathComponent(journalName)) == nil else {
             throw CoreError.io("this restore is being moved into place; it is finished at the next start, not discarded")
         }
         do {
@@ -435,7 +482,8 @@ public enum VaultRestore {
     /// said then (`Problem.diskFull`). Nil: room enough, or the system does not say how much is free.
     public static func spaceProblem(free: Int64?, known: Int64?) -> Problem? {
         guard let free else { return nil }
-        let needed = max(0, known ?? 0) + spareBytes
+        let (needed, overflow) = max(0, known ?? 0).addingReportingOverflow(spareBytes)
+        if overflow { return .notEnoughSpace(free: free, needed: .max) }
         return free < needed ? .notEnoughSpace(free: free, needed: needed) : nil
     }
 
@@ -445,7 +493,9 @@ public enum VaultRestore {
         var total: Int64 = 0
         for case let file as URL in walker {
             guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true else { continue }
-            total += Int64(values.fileSize ?? 0)
+            let (next, overflow) = total.addingReportingOverflow(Int64(values.fileSize ?? 0))
+            if overflow { return .max }
+            total = next
         }
         return total
     }

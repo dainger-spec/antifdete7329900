@@ -278,7 +278,7 @@ public enum VMSetupState: Equatable, Sendable {
 /// sight a while, `VMScreenSleep`), and woken when the word is gone — only where the person's
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
-    public static let version = 15
+    public static let version = 16
     /// The first guest tools that accept a text transfer from the host.
     public static let clipboardImportFrom = 15
     /// The first tools whose script says which step it is at and when the settings are in.
@@ -286,6 +286,8 @@ public enum VMGuestTools {
     /// From this version on an installed boot script takes a newer copy of itself at a machine's
     /// start: a base with tools this new needs nothing done to it for a later version's settings.
     public static let updatesItselfFrom = 2
+    /// The first helper that mounts the dedicated, host-enforced read-only tools volume.
+    public static let readOnlyToolsFrom = 7
 
     /// Whether a base whose tools are `installed` must have them installed again (Install Lumen
     /// Tools, in the base) before the settings the boot script applies work in its machines.

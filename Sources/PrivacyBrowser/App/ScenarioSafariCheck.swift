@@ -69,9 +69,13 @@ enum ScenarioSafariCheck {
           draft.dataset.keys = '';
           draft.addEventListener('keydown', e => { if (e.key.length === 1) draft.dataset.keys += e.key; });
         });
-        await page.type('#draft', 'abcd', {delay:180});
-        if (await page.inputValue('#draft') !== 'abcd' || await page.getAttribute('#draft', 'data-keys') !== 'abcd')
-          throw Error('initialization cleared part of the edit or replayed its keys twice');
+        // Count physical key presses here. Letters unavailable on the current layout can
+        // legitimately arrive through text insertion, as the mixed-script form above checks.
+        await page.type('#draft', '1234', {delay:180});
+        const draftValue = await page.inputValue('#draft');
+        const draftKeys = await page.getAttribute('#draft', 'data-keys');
+        if (draftValue !== '1234' || draftKeys !== '1234')
+          throw Error('draft fixture mismatch ' + JSON.stringify({value: draftValue, keys: draftKeys}));
         await page.evaluate(() => {
           const draft = document.querySelector('#draft'); draft.value = '';
           draft.oninput = () => setTimeout(() => { draft.value = ''; }, 20);

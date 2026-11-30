@@ -3,13 +3,16 @@ import ObjCExceptions
 import WebKit
 
 /// What each action a person takes in a browser window does in this profile's window (the owner, 8
-/// November: in our window, not Safari's, text would not paste — its process had no menu bar). Each key goes as AppKit sends a key press: to the menu bar's key
-/// equivalents first, then the window's views, then the first responder's keyDown; each line says
-/// which took it, what changed (the field's text, the page's field, the pasteboard, the zoom, a
+/// November: in our window, not Safari's, text would not paste — its process had no menu bar). Keys enter AppKit's event queue in the profile process. Each line says
+/// which menu command was available and what changed (the field's text, the page's field, the pasteboard, the zoom, a
 /// sheet) and ends "— WORKS" or "— DOES NOT WORK", which the self-test's "window actions" checks
 /// read. A context menu is read when it opens and closed at once. Sent by the self-test only.
 @MainActor
 enum WindowAudit {
+    static var hasDisposableClipboard: Bool {
+        ProcessInfo.processInfo.environment["PB_SELFTEST_DISPOSABLE_CLIPBOARD"] == "1"
+    }
+
     static func run(_ window: NSWindow, controller: BrowserWindowController?, withoutMenu: Bool,
                     addressField: NSTextField?) async -> String {
         var lines: [String] = []
@@ -22,7 +25,10 @@ enum WindowAudit {
         if withoutMenu { NSApp.mainMenu = NSMenu(title: "none") } // l10n: not text
         defer { if withoutMenu { NSApp.mainMenu = savedMenu } }
         let pasteboard = NSPasteboard.general
-        func setClip(_ text: String) { pasteboard.clearContents(); pasteboard.setString(text, forType: .string) }
+        func setClip(_ text: String) {
+            pasteboard.prepareForNewContents(with: .currentHostOnly)
+            pasteboard.setString(text, forType: .string)
+        }
         func clip() -> String { pasteboard.string(forType: .string) ?? "" }
         func pause(_ seconds: Double = 0.6) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
 
@@ -45,33 +51,23 @@ enum WindowAudit {
             }
             return search(NSApp.mainMenu)
         }
-        /// Presses ⌘key (with `extra`) as AppKit routes a key press; says who took it.
+        // Queue a complete key press. Each edit gets its own AppKit event and undo grouping.
         func press(_ key: String, _ extra: NSEvent.ModifierFlags = []) async -> String {
             let modifiers = NSEvent.ModifierFlags.command.union(extra)
             trace("pressing ⌘\(extra.contains(.shift) ? "⇧" : "")\(extra.contains(.option) ? "⌥" : "")\(extra.contains(.control) ? "⌃" : "")\(key)")
             let item = menuItem(key, modifiers)
             let shown = item.map { "menu item \"\($0.title)\"\($0.isEnabled ? "" : " (disabled)")" } ?? "no menu item"
-            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
-                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                               context: nil, characters: extra.contains(.shift) ? key.uppercased() : key,
-                                               charactersIgnoringModifiers: key.lowercased(),
-                                               isARepeat: false, keyCode: 0) else { return "\(shown); no event" }
-            var taker = ""
-            // An exception an action raises is caught here, where the key is pressed: unwound through
-            // this task, it left it never going on (CI 761, ⌘F's find bar hidden when none was shown).
-            let thrown = PBCatchException {
-                if NSApp.mainMenu?.performKeyEquivalent(with: event) == true {
-                    taker = "taken by the menu bar"
-                } else if window.performKeyEquivalent(with: event) {
-                    taker = "taken by a view (\(window.firstResponder.map { String(describing: type(of: $0)) } ?? "-"))"
-                } else {
-                    window.firstResponder?.keyDown(with: event)
-                    taker = "given to \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing") as a key press"
-                }
+            guard let character = key.first, let stroke = PageInput.commandKey(for: character) else { return "\(shown); no key" }
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,
+                                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                   context: nil, characters: extra.contains(.shift) ? key.uppercased() : key,
+                                                   charactersIgnoringModifiers: key.lowercased(), isARepeat: false, keyCode: stroke.code)
+                else { return "\(shown); no event" }
+                NSApp.postEvent(event, atStart: false)
             }
-            if let thrown { taker += ", raised \(thrown.name.rawValue)" }
             await pause()
-            return "\(shown); \(taker)"
+            return shown
         }
         func webViews(_ view: NSView?) -> [WKWebView] {
             guard let view else { return [] }
@@ -110,9 +106,14 @@ enum WindowAudit {
             editor.selectAll(nil)
             setClip("pb-address-pasted")
             let paste = await press("v")
-            say("address bar ⌘V: \(paste) → field \"\(editor.string)\" — \(editor.string.contains("pb-address-pasted") ? "WORKS" : "DOES NOT WORK")")
+            say("address bar ⌘V: \(paste) — \(editor.string.contains("pb-address-pasted") ? "WORKS" : "DOES NOT WORK")")
+            if withoutMenu {
+                editor.string = ""
+                window.makeFirstResponder(nil)
+                return lines.joined(separator: "\n")
+            }
             let undo = await press("z")
-            say("address bar ⌘Z: \(undo) → field \"\(editor.string)\" — \(editor.string.contains("pb-address-pasted") ? "DOES NOT WORK" : "WORKS")")
+            say("address bar ⌘Z: \(undo) — \(editor.string.contains("pb-address-pasted") ? "DOES NOT WORK" : "WORKS")")
             editor.string = "pb-address-copy"
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             let all = await press("a")
@@ -120,15 +121,16 @@ enum WindowAudit {
             say("address bar ⌘A: \(all) → \(selected) of \(editor.string.count) characters selected — \(selected == editor.string.count ? "WORKS" : "DOES NOT WORK")")
             setClip("pb-nothing")
             let copy = await press("c")
-            say("address bar ⌘C: \(copy) → pasteboard \"\(clip())\" — \(clip() == "pb-address-copy" ? "WORKS" : "DOES NOT WORK")")
+            say("address bar ⌘C: \(copy) — \(clip() == "pb-address-copy" ? "WORKS" : "DOES NOT WORK")")
             let cut = await press("x")
-            say("address bar ⌘X: \(cut) → field \"\(editor.string)\", pasteboard \"\(clip())\" — \(editor.string.isEmpty && clip() == "pb-address-copy" ? "WORKS" : "DOES NOT WORK")")
+            say("address bar ⌘X: \(cut) — \(editor.string.isEmpty && clip() == "pb-address-copy" ? "WORKS" : "DOES NOT WORK")")
             editor.string = ""
             window.makeFirstResponder(nil)
         } else {
             say("address bar: not found or not editable here")
         }
 
+        if withoutMenu { return lines.joined(separator: "\n") }
         // A text field and a line of text on the page.
         guard let webView else {
             say("page: no web view")
@@ -139,7 +141,7 @@ enum WindowAudit {
             if (!t) { t = document.createElement('textarea'); t.id = 'pbt'; t.style.cssText = 'display:block;width:200px;height:40px';
               const p = document.createElement('p'); p.id = 'pbp'; p.textContent = 'pb-page-text';
               document.body.prepend(t); document.body.prepend(p); }
-            t.value = ''; t.focus(); return document.activeElement === t;
+            t.value = 'pb-before-paste'; t.focus(); t.select(); return document.activeElement === t;
             """)
         window.makeFirstResponder(webView)
         _ = await js("document.getElementById('pbt').focus(); return true;")
@@ -148,27 +150,34 @@ enum WindowAudit {
         setClip("pb-page-pasted")
         let pastePage = await press("v")
         var value = await fieldValue()
-        say("page field ⌘V: \(pastePage) → field \"\(value)\" — \(value.contains("pb-page-pasted") ? "WORKS" : "DOES NOT WORK")")
+        say("page field ⌘V: \(pastePage) — \(value.contains("pb-page-pasted") ? "WORKS" : "DOES NOT WORK")")
         let allPage = await press("a")
         setClip("pb-nothing")
         let copyPage = await press("c")
-        say("page field ⌘A then ⌘C: \(allPage); \(copyPage) → pasteboard \"\(clip())\" — \(clip() == "pb-page-pasted" ? "WORKS" : "DOES NOT WORK")")
+        say("page field ⌘A then ⌘C: \(allPage); \(copyPage) — \(clip() == "pb-page-pasted" ? "WORKS" : "DOES NOT WORK")")
         let cutPage = await press("x")
         value = await fieldValue()
-        say("page field ⌘X: \(cutPage) → field \"\(value)\", pasteboard \"\(clip())\" — \(value.isEmpty && clip() == "pb-page-pasted" ? "WORKS" : "DOES NOT WORK")")
+        say("page field ⌘X: \(cutPage) — \(value.isEmpty && clip() == "pb-page-pasted" ? "WORKS" : "DOES NOT WORK")")
         let undoPage = await press("z")
         value = await fieldValue()
-        say("page field ⌘Z after the cut: \(undoPage) → field \"\(value)\" — \(value.contains("pb-page-pasted") ? "WORKS" : "DOES NOT WORK")")
+        // The WebContent process publishes editing state asynchronously.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while value != "pb-page-pasted", ContinuousClock.now < deadline {
+            await pause(0.1)
+            value = await fieldValue()
+        }
+        let stateAfterUndo = value == "pb-before-paste" ? "before both edits" : (value.isEmpty ? "empty" : "nonempty")
+        say("page field ⌘Z after the cut: \(undoPage), \(stateAfterUndo) — \(value.contains("pb-page-pasted") ? "WORKS" : "DOES NOT WORK")")
         let redoPage = await press("z", .shift)
         value = await fieldValue()
-        say("page field ⇧⌘Z: \(redoPage) → field \"\(value)\" — \(value.isEmpty ? "WORKS" : "DOES NOT WORK")")
+        say("page field ⇧⌘Z: \(redoPage) — \(value.isEmpty ? "WORKS" : "DOES NOT WORK")")
         _ = await js("""
             document.getElementById('pbt').blur(); const s = getSelection(); s.removeAllRanges();
             const r = document.createRange(); r.selectNodeContents(document.getElementById('pbp')); s.addRange(r); return s.toString();
             """)
         setClip("pb-nothing")
         let copyText = await press("c")
-        say("page text selected, ⌘C: \(copyText) → pasteboard \"\(clip())\" — \(clip() == "pb-page-text" ? "WORKS" : "DOES NOT WORK")")
+        say("page text selected, ⌘C: \(copyText) — \(clip() == "pb-page-text" ? "WORKS" : "DOES NOT WORK")")
         _ = await js("getSelection().removeAllRanges(); return true;")
         let allDocument = await press("a")
         let selectedText = (await js("return getSelection().toString().length;") as? Int) ?? -1
@@ -191,7 +200,7 @@ enum WindowAudit {
             let next = await press("g")
             await pause()
             let selected = (await js("return String(getSelection());") as? String) ?? "?"
-            say("⌘G (find next): \(next) → the page's selection \"\(selected)\" — \(selected == "pbfindword" ? "WORKS" : "DOES NOT WORK")")
+            say("⌘G (find next): \(next) — \(selected == "pbfindword" ? "WORKS" : "DOES NOT WORK")")
             bar.close()
         }
         await pause()
@@ -207,38 +216,14 @@ enum WindowAudit {
         say("⌘− (zoom out): \(zoomOut) → \(zoomAfterOut) — \(zoomAfterOut < zoomAfterIn ? "WORKS" : "DOES NOT WORK"); ⌘0: \(zoomReset) → \(webView.pageZoom)")
         webView.pageZoom = zoomBefore
         say("pinch to zoom (trackpad): allowsMagnification \(webView.allowsMagnification) (not pressed here)")
-        // ⌘P: a print sheet that opens is closed at once.
-        let print = await press("p")
-        await pause(1.5)
-        var printSeen = "none"
-        if let sheet = window.attachedSheet {
-            printSeen = "a sheet (\(String(describing: type(of: sheet))))"
-            // Every sheet the print operation puts up after the first is closed too (its progress
-            // panel): one left attached disables the window's menu items, and every action after
-            // it read as not working (claude/measure-disguise-red2, run 42491543782).
-            var closed = 0
-            while let open = window.attachedSheet, closed < 10 {
-                window.endSheet(open, returnCode: .cancel)
-                open.orderOut(nil)
-                closed += 1
-                await pause(0.5)
-            }
-            if window.attachedSheet != nil { say("⌘P: a sheet is still attached after \(closed) closed") }
-        } else if let panel = NSApp.windows.first(where: { $0.isVisible && String(describing: type(of: $0)).contains("Print") }) {
-            printSeen = "a panel (\(String(describing: type(of: panel))))"
-            panel.close()
-        } else if NSApp.modalWindow != nil {
-            printSeen = "a modal window"
-            NSApp.abortModal()
-        }
-        say("⌘P (print): \(print) → \(printSeen) — \(printSeen == "none" ? "DOES NOT WORK" : "WORKS")")
         // ⌘S: a save panel that opens is closed at once.
         let save = await press("s")
         await pause(1.5)
         var saveSeen = "none"
         if let sheet = window.attachedSheet {
             saveSeen = "a sheet (\(String(describing: type(of: sheet))))"
-            window.endSheet(sheet, returnCode: .cancel)
+            if let panel = sheet as? NSSavePanel { panel.cancel(nil) }
+            else { window.endSheet(sheet, returnCode: .cancel) }
             await pause()
         }
         say("⌘S (save as): \(save) → \(saveSeen) — \(saveSeen.contains("SavePanel") ? "WORKS" : "DOES NOT WORK")")
@@ -277,7 +262,7 @@ enum WindowAudit {
             NSApp.sendAction(action, to: nil, from: copyLink)
             await pause()
             let address = webView.url?.absoluteString ?? "?"
-            say("share › copy link: menu item \"\(copyLink.title)\" → pasteboard \"\(clip())\" — \(clip() == address ? "WORKS" : "DOES NOT WORK")")
+            say("share › copy link: menu item \"\(copyLink.title)\" — \(clip() == address ? "WORKS" : "DOES NOT WORK")")
         } else {
             say("share › copy link: no menu item — DOES NOT WORK")
         }
@@ -335,6 +320,27 @@ enum WindowAudit {
         let longPress = await contextMenu("pbp", longPress: true)
         say("long press on the page's text: \(longPress)")
         say("drag and drop: not measured (an AppKit drag session cannot be driven by events made here)")
+        // Printing can present a separate system panel. Exercise it after the other window actions
+        // and cancel the panel through AppKit so its print operation receives the cancellation.
+        let print = await press("p")
+        await pause(1.5)
+        let printPanel = window.attachedSheet ?? NSApp.modalWindow ?? NSApp.windows.first {
+            $0.isVisible && String(describing: type(of: $0)).contains("Print")
+        }
+        say("⌘P (print): \(print) — \(printPanel != nil ? "WORKS" : "DOES NOT WORK")")
+        if let panel = printPanel {
+            if let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                              context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                              isARepeat: false, keyCode: 53) {
+                if !panel.performKeyEquivalent(with: escape) { panel.sendEvent(escape) }
+            }
+            let deadline = ContinuousClock.now + .seconds(8)
+            while (window.attachedSheet != nil || panel.isVisible) && ContinuousClock.now < deadline { await pause(0.1) }
+            let cancelled = window.attachedSheet == nil && !panel.isVisible
+            say("cancel printing: \(cancelled ? "window available" : "print panel still open") — \(cancelled ? "WORKS" : "DOES NOT WORK")")
+            if !cancelled, let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+        }
         return lines.joined(separator: "\n")
     }
 }

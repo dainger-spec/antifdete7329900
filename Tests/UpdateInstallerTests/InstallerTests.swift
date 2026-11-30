@@ -291,6 +291,15 @@ final class InstallerTests: XCTestCase {
         XCTAssertNil(UpdateRelaunchWish.read(from: staging))
     }
 
+    func testAFutureRelaunchWishStartsNothing() async throws {
+        try stage(privateKey: UpdateSigner.newKey().privateKey)
+        try UpdateRelaunchWish(at: start.addingTimeInterval(3600)).write(to: staging)
+        let outcome = await installer().run()
+        XCTAssertEqual(outcome.result, .refused)
+        XCTAssertTrue(launched.isEmpty)
+        XCTAssertNil(UpdateRelaunchWish.read(from: staging))
+    }
+
     /// An old wish (another install's) starts nothing.
     func testAnOldRelaunchWishStartsNothing() async throws {
         try stage(privateKey: UpdateSigner.newKey().privateKey)
@@ -354,6 +363,8 @@ final class InstallerTests: XCTestCase {
         try stage(appPath: root.appendingPathComponent("Elsewhere/PrivacyBrowser.app").path)
         try await assertRefused("the request is for")
         try stage(requestedAt: start.addingTimeInterval(-3600))
+        try await assertRefused("not from this quit")
+        try stage(requestedAt: start.addingTimeInterval(UpdateStepAside.clockTolerance))
         try await assertRefused("not from this quit")
     }
 

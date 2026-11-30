@@ -111,6 +111,9 @@ public enum UpdateStepAside {
         case waitForInstaller
     }
 
+    /// Small differences between the writer’s clock and the reader’s are allowed.
+    public static let clockTolerance: TimeInterval = 5
+
     /// A marker not rewritten for this long belongs to an installer that is gone (it rewrites it
     /// at every step and every few seconds while it waits).
     public static let heartbeatLimit: TimeInterval = 120
@@ -132,14 +135,14 @@ public enum UpdateStepAside {
         if let marker, same(marker.appPath) {
             let quiet = now.timeIntervalSince(marker.updatedAt)
             let working = now.timeIntervalSince(marker.startedAt)
-            guard marker.pid > 0, quiet > -5, quiet < heartbeatLimit, working > -5, working < longest, isAlive(marker.pid) else {
+            guard marker.pid > 0, quiet > -clockTolerance, quiet < heartbeatLimit, working > -clockTolerance, working < longest, isAlive(marker.pid) else {
                 return .start
             }
             return .stepAside
         }
         if let request {
             let age = now.timeIntervalSince(request.requestedAt)
-            if age > -5, age < requestWindow { return .waitForInstaller }
+            if age > -clockTolerance, age < requestWindow { return .waitForInstaller }
         }
         return .start
     }
