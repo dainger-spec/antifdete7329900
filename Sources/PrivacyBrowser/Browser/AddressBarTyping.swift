@@ -302,7 +302,7 @@ enum AddressBarTyping {
         }
         guard post(.leftMouseDown, at: point, time: down), post(.leftMouseUp, at: point, time: up) else { return (false, "no mouse event") }
         for _ in 0..<60 {
-            if !popup.isVisible, let url = SafariChromeHost.frontPage(in: window)?.url,
+            if !popup.isVisible, let page = SafariChromeHost.frontPage(in: window), !page.isLoading, let url = page.url,
                AddressBarIntent.isResultsHost(url.host ?? "", of: .google),
                URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "q", value: query)) == true,
                AddressBarCommit.current?.confirmedSearch == url,

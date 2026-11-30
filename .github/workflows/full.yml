@@ -451,7 +451,8 @@ jobs:
       - name: What follows the SDK on macOS 27 — the build as made, and a copy that declares Xcode 27's SDK (a measurement)
         if: always()
         continue-on-error: true
-        timeout-minutes: 6
+        # Both SDK variants render the full gallery (over 250 screens each).
+        timeout-minutes: 15
         run: |
           scripts/sdk_check.sh build/unsandboxed/Lumen.app build/egress27/sdk-check "macOS 27 - SDK behaviors" \
             "$(xcrun --show-sdk-version)" build/egress27/sdk-check/ui
@@ -1294,7 +1295,8 @@ jobs:
         # whether WebKit's switch (SDKBehaviors) puts a page where Safari's is. Never fails the build.
         if: always()
         continue-on-error: true
-        timeout-minutes: 6
+        # Both SDK variants render the full gallery (over 250 screens each).
+        timeout-minutes: 15
         run: |
           # Xcode 26 builds declare their SDK (26.5); the copy declares what an Xcode 27 build does (14.0).
           scripts/sdk_check.sh build/unsandboxed/Lumen.app build/sdk-check "SDK behaviors" \

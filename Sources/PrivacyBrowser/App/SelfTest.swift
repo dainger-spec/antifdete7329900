@@ -9332,6 +9332,7 @@ private final class SelfTestUIDelegate: NSObject, WKUIDelegate {}
 /// Awaits one main-frame navigation of a web view.
 @MainActor
 private final class PageLoader: NSObject, WKNavigationDelegate {
+    private var requestedNavigation: WKNavigation?
     private var continuation: CheckedContinuation<Void, Error>?
 
     struct Timeout: LocalizedError {
@@ -9350,13 +9351,17 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     /// person, and gets the web view back once the page has loaded.
     private weak var tabDelegate: WKNavigationDelegate?
 
-    private func run(_ webView: WKWebView, start: (WKWebView) -> Void) async throws {
+    private func run(_ webView: WKWebView, start: (WKWebView) -> WKNavigation?) async throws {
         tabDelegate = webView.navigationDelegate
         webView.navigationDelegate = self
         defer { webView.navigationDelegate = tabDelegate }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             self.continuation = continuation
-            start(webView)
+            guard let navigation = start(webView) else {
+                finish(.failure(URLError(.cannotLoadFromNetwork)))
+                return
+            }
+            requestedNavigation = navigation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 self?.finish(.failure(Timeout()))
@@ -9380,14 +9385,17 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let navigation, navigation === requestedNavigation else { return }
         finish(.success(()))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard let navigation, navigation === requestedNavigation else { return }
         finish(.failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard let navigation, navigation === requestedNavigation else { return }
         finish(.failure(error))
     }
 }
