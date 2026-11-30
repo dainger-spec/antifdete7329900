@@ -7,6 +7,16 @@ import Foundation
 /// Nothing here is logged with what it carries: a request's body may hold a password or a key, and
 /// tokens never say themselves (`ServerToken`, `AccountKey`).
 public struct AccountRequest: Sendable {
+    /// Both the initial account request and any HTTP redirect must stay on the configured origin.
+    public static func isOnServer(_ url: URL, base: URL) -> Bool {
+        guard let scheme = base.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = base.host?.lowercased(), !host.isEmpty,
+              url.scheme?.lowercased() == scheme, url.host?.lowercased() == host,
+              url.user == nil, url.password == nil else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (url.port ?? defaultPort) == (base.port ?? defaultPort)
+    }
+
     public enum Method: String, Sendable {
         case get = "GET"
         case post = "POST"

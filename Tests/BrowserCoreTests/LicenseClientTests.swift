@@ -10,6 +10,18 @@ import XCTest
 /// The account server's conversations (§6, §9) against a server played here: what each answer makes
 /// of this Mac's account state, and how long the Mac works when the server says nothing at all.
 final class LicenseClientTests: XCTestCase {
+    func testAccountRequestsStayOnConfiguredOrigin() throws {
+        let base = try XCTUnwrap(URL(string: "https://account.example"))
+        for (address, expected) in [
+            ("/v1/account", true), ("https://ACCOUNT.example:443/v1/account", true),
+            ("https://account.example:444/v1/account", false), ("http://account.example/", false),
+            ("//other.example/v1/account", false), ("https://name@account.example/", false),
+        ] {
+            let url = try XCTUnwrap(URL(string: address, relativeTo: base)?.absoluteURL)
+            XCTAssertEqual(AccountRequest.isOnServer(url, base: base), expected, address)
+        }
+    }
+
     private let signer = Curve25519.Signing.PrivateKey()
     private let machineID = MachineID.compute(platformUUID: "8C5E5A2D-1B3F-4E6A-9D7C-0A1B2C3D4E5F")
     private let deviceID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"

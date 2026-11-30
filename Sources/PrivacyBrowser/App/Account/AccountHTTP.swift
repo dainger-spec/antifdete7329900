@@ -87,7 +87,8 @@ final class AccountHTTP: AccountTransport, @unchecked Sendable {
     func send(_ request: AccountRequest) async throws -> AccountResponse {
         // A profile's own process never talks to the account server (§2).
         guard !CommandLine.arguments.contains("--profile-session") else { throw URLError(.cancelled) }
-        guard let url = URL(string: request.path, relativeTo: base)?.absoluteURL else { throw URLError(.badURL) }
+        guard let url = URL(string: request.path, relativeTo: base)?.absoluteURL,
+              AccountRequest.isOnServer(url, base: base) else { throw URLError(.badURL) }
         var http = URLRequest(url: url)
         http.httpMethod = request.method.rawValue
         http.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -99,9 +100,21 @@ final class AccountHTTP: AccountTransport, @unchecked Sendable {
         if let bearer = request.bearer {
             http.setValue("Bearer " + bearer.unredacted(), forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: http)
+        let (data, response) = try await session.data(for: http, delegate: AccountRedirects())
         guard let answer = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return AccountResponse(status: answer.statusCode, body: data, retryAfter: answer.value(forHTTPHeaderField: "Retry-After"))
+    }
+}
+
+private final class AccountRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let base = task.originalRequest?.url, let target = request.url,
+              AccountRequest.isOnServer(target, base: base) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 
