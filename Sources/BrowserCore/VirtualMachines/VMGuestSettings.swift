@@ -43,13 +43,14 @@ public struct VMGuestSettings: Equatable, Sendable {
     public var keyboard: [VMKeyboardLayout]
     /// The machine is shown as a browser: the menu bar and the Dock stay out of sight. (Tools 11.)
     public var browserMode: Bool
-    public var allowsClipboardImport: Bool
+    public var transfersFiles: Bool
+    public var sharesClipboard: Bool
 
     public init(timeZone: String?, language: String?, hostName: String, startURL: String?, computerName: String? = nil,
                 appearance: VMAppearance? = nil, accent: VMAccent? = nil, opensSafari: Bool = true, wallpaper: Bool = false,
                 region: String? = nil, hourCycle: VMHourCycle? = nil, firstWeekday: Int? = nil, dockPosition: VMDockPosition? = nil,
                 dockAutohide: Bool? = nil, dockSize: VMDockSize? = nil, scrollBars: VMScrollBars? = nil, moreStartURLs: [String] = [],
-                keyboard: [VMKeyboardLayout] = [], browserMode: Bool = false, allowsClipboardImport: Bool = false) {
+                keyboard: [VMKeyboardLayout] = [], browserMode: Bool = false, sharesClipboard: Bool = false, transfersFiles: Bool = false) {
         self.timeZone = timeZone.flatMap { Self.isTimeZone($0) ? $0 : nil }
         self.language = language.flatMap { LocalePlaces.isLanguageTag($0) ? $0 : nil }
         self.computerName = computerName.flatMap(Self.computerName)
@@ -72,7 +73,8 @@ public struct VMGuestSettings: Equatable, Sendable {
         // After a first page only: pages without one would be Safari's own start, and these.
         self.moreStartURLs = self.startURL == nil ? [] : Array(moreStartURLs.compactMap(Self.startURL).prefix(VMProfile.moreStartURLsLimit))
         self.keyboard = keyboard
-        self.allowsClipboardImport = allowsClipboardImport
+        self.transfersFiles = transfersFiles
+        self.sharesClipboard = sharesClipboard
         self.browserMode = browserMode
         revision = ""
         revision = Self.revision(of: lines(withRevision: false))
@@ -98,7 +100,7 @@ public struct VMGuestSettings: Equatable, Sendable {
                   dockSize: profile.dockSize.flatMap(VMDockSize.init(rawValue:)),
                   scrollBars: profile.scrollBars.flatMap(VMScrollBars.init(rawValue:)), moreStartURLs: profile.moreStartURLs,
                   keyboard: VMKeyboardLayout.layouts(setting: profile.keyboard, language: profile.language),
-                  browserMode: profile.browserMode, allowsClipboardImport: profile.allowsClipboardImport)
+                  browserMode: profile.browserMode, sharesClipboard: profile.sharesClipboard, transfersFiles: profile.transfersFiles)
     }
 
     public static let fileName = "lumen-settings.env"
@@ -148,7 +150,11 @@ public struct VMGuestSettings: Equatable, Sendable {
         if let startURL { lines.append("LUMEN_START_URL=\(startURL)") }
         for (index, url) in moreStartURLs.enumerated() { lines.append("LUMEN_START_URL_\(index + 2)=\(url)") }
         if !keyboard.isEmpty { lines.append("LUMEN_KEYBOARD=\(keyboard.map(\.rawValue).joined(separator: ","))") }
-        if allowsClipboardImport { lines.append("LUMEN_CLIPBOARD_IMPORT=1") }
+        if transfersFiles { lines.append("LUMEN_FILE_TRANSFER=1") }
+        if sharesClipboard {
+            lines.append("LUMEN_CLIPBOARD_IMPORT=1") // Tools 15–16 can still receive text.
+            lines.append("LUMEN_CLIPBOARD_SYNC=1")
+        }
         if browserMode { lines.append("LUMEN_BROWSER_MODE=1") }
         return lines
     }
@@ -221,6 +227,7 @@ public struct VMGuestSettings: Equatable, Sendable {
 /// settings it has applied. Read tolerantly: unknown keys are ignored, a value is only ever shown
 /// or compared.
 public struct VMGuestStatus: Equatable, Sendable {
+    public var filesReady: Bool
     public var toolsVersion: Int?
     public var systemVersion: String?
     public var systemBuild: String?
@@ -277,6 +284,7 @@ public struct VMGuestStatus: Equatable, Sendable {
         guard let start else { return self }
         if let written, written >= start { return self }
         var status = self
+        status.filesReady = false
         status.keyboardState = nil
         status.menuBarState = nil
         status.readyRevision = nil
@@ -332,6 +340,7 @@ public struct VMGuestStatus: Equatable, Sendable {
             guard value.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 0x20 && $0.value < 0x7F }) else { continue }
             values[key] = String(value)
         }
+        filesReady = values["LUMEN_FILES_READY"] == "1"
         toolsVersion = values["LUMEN_TOOLS_VERSION"].flatMap(Int.init)
         systemVersion = values["LUMEN_MACOS_VERSION"]
         systemBuild = values["LUMEN_MACOS_BUILD"]

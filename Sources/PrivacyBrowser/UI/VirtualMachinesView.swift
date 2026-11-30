@@ -20,7 +20,7 @@ struct VirtualMachinesView: View {
     }
 }
 
-private struct VirtualMachinesScreen: View {
+struct VirtualMachinesScreen: View {
     @ObservedObject var center: VMCenter
     @ObservedObject var license: LicenseModel
     let proxyList: ProxyListModel?
@@ -32,6 +32,7 @@ private struct VirtualMachinesScreen: View {
     @State private var networkOf: VMProfile?
     @State private var startingAnew: VMProfile?
     @State private var showingStorage = false
+    @State private var selectedID: UUID?
     @State private var error: String?
 
     private enum Stage: Equatable { case unavailable(String), signedOut, notInPlan, setup, machines }
@@ -58,17 +59,22 @@ private struct VirtualMachinesScreen: View {
     private var centersContent: Bool { stage != .machines }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            GeometryReader { geometry in
-                ScrollView {
-                    content(width: geometry.size.width)
-                        .padding(.horizontal, 28)
-                        .padding(.bottom, 28)
-                        .frame(maxWidth: 1180, alignment: .leading)
-                        .frame(maxWidth: .infinity, minHeight: geometry.size.height,
-                               alignment: centersContent ? .leading : .topLeading)
+        HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                GeometryReader { geometry in
+                    ScrollView {
+                        content(width: geometry.size.width)
+                            .padding(.horizontal, geometry.size.width < 500 ? 14 : 28)
+                            .padding(.bottom, 28)
+                            .frame(maxWidth: 1180, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: geometry.size.height,
+                                   alignment: centersContent ? .leading : .topLeading)
+                    }
                 }
+            }
+            if stage == .machines, let selectedID, let profile = center.profiles.first(where: { $0.id == selectedID }) {
+                inspector(profile)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -105,20 +111,35 @@ private struct VirtualMachinesScreen: View {
     // MARK: The header
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L("vm.title"))
-                    .lumenPageTitle()
-                    .foregroundStyle(Theme.textPrimary)
-                Text(summary)
-                    .font(.lumenBody)
-                    .foregroundStyle(Theme.textSecondary)
-                    .monospacedDigit()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                headerTitle.fixedSize()
+                Spacer(minLength: 0)
+                headerActions.fixedSize()
             }
-            .lineLimit(1)
-            .fixedSize()
-            Spacer(minLength: 12)
-            // What the machines take on disk, and how to have it back: wherever anything is there.
+            VStack(alignment: .leading, spacing: 10) {
+                headerTitle
+                headerActions
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: ProfilesScreen.headerHeight)
+        .padding(.leading, 28)
+        .padding(.trailing, ProfilesScreen.headerTrailing)
+        .padding(.top, ProfilesScreen.headerTop)
+        .padding(.bottom, 16)
+    }
+
+    private var headerTitle: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L("vm.title")).lumenPageTitle().minimumScaleFactor(0.78).foregroundStyle(Theme.textPrimary)
+            Text(summary).font(.lumenBody).foregroundStyle(Theme.textSecondary).monospacedDigit()
+        }
+        .lineLimit(1)
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 10) {
             if center.totalDiskUsage > 0 {
                 Button { showingStorage = true } label: {
                     Label(VMText.bytes(center.totalDiskUsage), systemImage: "internaldrive")
@@ -134,11 +155,6 @@ private struct VirtualMachinesScreen: View {
                     .help(center.isReady ? L("vm.new") : L("vm.new.needsBase"))
             }
         }
-        .frame(height: ProfilesScreen.headerHeight)
-        .padding(.leading, 28)
-        .padding(.trailing, ProfilesScreen.headerTrailing)
-        .padding(.top, ProfilesScreen.headerTop)
-        .padding(.bottom, 16)
     }
 
     private var summary: String {
@@ -188,7 +204,7 @@ private struct VirtualMachinesScreen: View {
                 VMSetupPanel(center: center, width: width)
             }
         case .machines:
-            machines
+            machines(compact: width < 500)
         }
     }
 
@@ -211,7 +227,7 @@ private struct VirtualMachinesScreen: View {
     }
 
     @ViewBuilder
-    private var machines: some View {
+    private func machines(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if !allowed {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -264,23 +280,7 @@ private struct VirtualMachinesScreen: View {
             } else {
                 VStack(spacing: 8) {
                     ForEach(center.profiles) { profile in
-                        VMRow(profile: profile, state: center.running[profile.id], problem: center.problems[profile.id],
-                              exit: center.exits[profile.id], guest: center.guests[profile.id],
-                              disk: center.diskUsage[profile.id],
-                              asleep: center.asleep.contains(profile.id), wakeNote: center.wakeNotes[profile.id],
-                              canStart: allowed && center.runningCount < VMRequirements.runningLimit,
-                              startRefusal: allowed ? nil : L("vm.error.notInPlan"),
-                              start: { center.start(profile.id) }, stop: { center.stop(profile.id) },
-                              forceStop: { center.forceStop(profile.id) },
-                              shutDown: { center.shutDown(profile.id) },
-                              startAnew: { startingAnew = profile },
-                              network: { networkOf = profile },
-                              guestFullScreen: { center.toggleGuestFullScreen(profile.id) },
-                              edit: { editing = VMEditorView.Draft(profile: profile, isNew: false) },
-                              delete: { deleting = profile },
-                              openStorage: { showingStorage = true },
-                              canDuplicate: center.loadError == nil && allowed && center.isReady,
-                              duplicate: { newMachine(like: profile) })
+                        row(for: profile, compact: compact)
                     }
                 }
             }
@@ -288,6 +288,33 @@ private struct VirtualMachinesScreen: View {
             VMNote.keyed("vm.note.disks", tone: .plain, symbol: "lock.open")
         }
         .frame(maxWidth: 980, alignment: .leading)
+    }
+
+    private func row(for profile: VMProfile, compact: Bool = false) -> VMRow {
+        VMRow(profile: profile, state: center.running[profile.id], problem: center.problems[profile.id],
+              exit: center.exits[profile.id], guest: center.guests[profile.id],
+              disk: center.diskUsage[profile.id],
+              asleep: center.asleep.contains(profile.id), wakeNote: center.wakeNotes[profile.id],
+              canStart: allowed && center.runningCount < VMRequirements.runningLimit,
+              startRefusal: allowed ? nil : L("vm.error.notInPlan"),
+              start: { center.start(profile.id) }, stop: { center.stop(profile.id) },
+              forceStop: { center.forceStop(profile.id) },
+              shutDown: { center.shutDown(profile.id) },
+              startAnew: { startingAnew = profile },
+              network: { networkOf = profile },
+              guestFullScreen: { center.toggleGuestFullScreen(profile.id) },
+              edit: { editing = VMEditorView.Draft(profile: profile, isNew: false) },
+              delete: { deleting = profile },
+              openStorage: { showingStorage = true },
+              canDuplicate: center.loadError == nil && allowed && center.isReady,
+              duplicate: { newMachine(like: profile) },
+              selected: selectedID == profile.id, select: { selectedID = profile.id }, compact: compact)
+    }
+
+    private func inspector(_ profile: VMProfile) -> some View {
+        VMInspector(row: row(for: profile), proxyEntry: profile.proxy.flatMap { proxyList?.list.entry(for: $0) },
+                    dismiss: { selectedID = nil })
+            .id(profile.id)
     }
 
     /// Above the list, while there is no base system to make new machines from: its setup, where
@@ -358,6 +385,7 @@ private struct VirtualMachinesScreen: View {
     private func delete(_ profile: VMProfile) {
         do {
             try center.deleteMachineBecauseThePersonAsked(profile.id)
+            if selectedID == profile.id { selectedID = nil }
             error = nil
         } catch {
             self.error = errorText(error)
@@ -525,9 +553,12 @@ private struct VMRow: View {
     /// A new machine can be made now (the base system is there, the plan has machines).
     var canDuplicate = true
     var duplicate: () -> Void = {}
+    var selected = false
+    var select: (() -> Void)?
+    var compact = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
+        HStack(alignment: .center, spacing: compact ? 8 : 14) {
             VMGlyph(profile: profile, running: state != nil)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -614,7 +645,7 @@ private struct VMRow: View {
                 }
             }
             Spacer(minLength: 10)
-            if let state, state.phase == .running {
+            if !compact, let state, state.phase == .running {
                 Text(verbatim: "↑ \(VMText.bytes(state.bytesUp))  ↓ \(VMText.bytes(state.bytesDown))")
                     .font(.lumenSecondary)
                     .foregroundStyle(Theme.textTertiary)
@@ -622,14 +653,28 @@ private struct VMRow: View {
                     .lineLimit(1)
                     .help(L("vm.row.traffic.help"))
             }
-            action
+            if compact {
+                action.labelStyle(.iconOnly)
+            } else {
+                action
+            }
             menu
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(padding: 0)
+        .overlay {
+            if selected {
+                RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous)
+                    .strokeBorder(Theme.edgeStrong, lineWidth: 1).allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
+        .onTapGesture { select?() }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAction(named: Text(L("vm.inspector.open"))) { select?() }
         .contextMenu { menuItems }
     }
 
@@ -664,7 +709,7 @@ private struct VMRow: View {
         return (exit?.countryCode ?? profile.countryCode)?.uppercased()
     }
 
-    private var status: String? {
+    fileprivate var status: String? {
         switch state?.phase {
         case .checkingProxy?: return L(profile.proxy == nil ? "vm.row.checkingConnection" : "vm.row.checkingProxy")
         case .starting?: return L("vm.row.starting")
@@ -716,7 +761,7 @@ private struct VMRow: View {
     }
 
     @ViewBuilder
-    private var action: some View {
+    fileprivate var action: some View {
         switch state?.phase {
         case nil:
             // One mark for both: a sleeping machine's row already says "opens at once" beside its name
@@ -783,6 +828,75 @@ private struct VMRow: View {
     }
 }
 
+private struct VMInspector: View {
+    let row: VMRow
+    let proxyEntry: ProxyListEntry?
+    let dismiss: () -> Void
+    private var profile: VMProfile { row.profile }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        VMGlyph(profile: profile, running: row.state?.phase == .running, size: 54)
+                        Spacer()
+                        Button(action: row.edit) { Image(systemName: "pencil") }
+                            .accessibilityLabel(L("vm.row.edit")).help(L("vm.row.edit"))
+                        Button(action: dismiss) { Image(systemName: "xmark") }
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityLabel(L("common.close")).help(L("common.close"))
+                    }.buttonStyle(.lumenGhost)
+                    Text(verbatim: profile.name).lumenHeadingTitle().textSelection(.enabled)
+                    Text(row.status ?? L("vm.inspector.off"))
+                        .font(.lumenSecondary).foregroundStyle(row.state?.phase == .running ? Theme.running : Theme.textSecondary)
+                    Text(profile.lastLaunchedAt.map { String(format: L("vm.inspector.lastLaunch"), date($0)) }
+                         ?? L("vm.inspector.neverLaunched"))
+                        .font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
+                    row.action
+                }.padding(20)
+                if !profile.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    InspectorNoteSection(notes: profile.notes)
+                }
+                inspectorSection(L("inspector.network")) {
+                    if let proxy = profile.proxy {
+                        if let label = proxyEntry?.label, !label.isEmpty { inspectorFact(L("inspector.proxy"), label) }
+                        inspectorFact(L(proxyEntry?.label.isEmpty == false ? "vm.inspector.address" : "inspector.proxy"),
+                                      proxy.redactedAddress, mono: true)
+                        if proxy.kind != .xray { inspectorFact(L("proxies.column.type"), ProxyReport.kindName(of: proxy)) }
+                        if let check = proxyEntry?.lastCheck, check.isAlive, let ip = check.exitIP {
+                            inspectorFact(L("vm.inspector.checkedIP"), ip, mono: true)
+                        }
+                    } else {
+                        inspectorFact(L("inspector.exit"), L("vm.row.direct"))
+                    }
+                    if row.state?.phase == .running {
+                        Button(L("vm.row.network"), action: row.network).buttonStyle(.lumenSecondary)
+                    }
+                }
+                inspectorSection(L("vm.editor.section.system")) {
+                    inspectorFact(L("inspector.device"), profile.display.name)
+                    inspectorFact(L("vm.editor.memory"), String(format: L("vm.row.memory"), profile.memoryGB))
+                    if let system = row.guest?.systemVersion { inspectorFact("macOS", system) } // l10n: not text
+                    if let disk = row.disk, disk > 0 { inspectorFact(L("vm.inspector.disk"), VMText.bytes(disk)) }
+                    inspectorFact(L("vm.inspector.created"), date(profile.createdAt))
+                }
+            }
+        }
+        .frame(width: ProfilesScreen.inspectorWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .padding(.top, ProfilesScreen.inspectorTop)
+        .background(Theme.sidebar.opacity(0.8))
+        .overlay(alignment: .leading) { Rectangle().fill(Theme.divider).frame(width: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L("vm.inspector.open"))
+    }
+
+    private func date(_ value: Date) -> String {
+        value.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Localization.locale))
+    }
+}
+
 /// The machines' rows as they say what happened, with sample machines — for
 /// `--render-ui-snapshots`, which has no vault and runs no machine: running, asleep, a proxy that
 /// did not pass the start's check, a disk that is nearly full, a start macOS refused, a machine
@@ -819,7 +933,7 @@ struct VMListPreview: View {
 
 // MARK: - The editor
 
-/// A machine's sign in the list: the Mac its screen is, on the machine's colour.
+/// A small hardware portrait. Only the horizon inside the display takes the profile’s colour.
 struct VMGlyph: View {
     let profile: VMProfile
     var running = false
@@ -833,12 +947,49 @@ struct VMGlyph: View {
     }
 
     var body: some View {
-        let colors = ProfileAvatar.palette[Self.colorIndex(of: profile)]
-        Image(systemName: profile.display.id.hasPrefix("macbook") ? "laptopcomputer" : "desktopcomputer")
-            .font(.system(size: size * 0.44, weight: .regular))
-            .foregroundStyle(Color(hex: colors.text))
+        let tint = Color(hex: ProfileAvatar.palette[Self.colorIndex(of: profile)].text)
+        let notebook = profile.display.id.hasPrefix("macbook")
+        Canvas { context, bounds in
+            context.scaleBy(x: bounds.width / 36, y: bounds.height / 36)
+            let shell = CGRect(x: notebook ? 3.5 : 2, y: notebook ? 6.5 : 4.5,
+                               width: notebook ? 29 : 32, height: notebook ? 20 : 22)
+            let metal = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [Color(white: 0.78), Color(white: 0.46), Color(white: 0.65)]),
+                startPoint: CGPoint(x: 4, y: 4), endPoint: CGPoint(x: 28, y: 31))
+            context.fill(Path(roundedRect: shell, cornerRadius: 2.6), with: metal)
+            let screen = CGRect(x: shell.minX + 1, y: shell.minY + 1, width: shell.width - 2,
+                                height: shell.height - (notebook ? 2.2 : 4))
+            let panel = Path(roundedRect: screen, cornerRadius: 1.7)
+            var display = context
+            display.clip(to: panel)
+            display.fill(panel, with: .color(Color(white: 0.075)))
+            let light = CGPoint(x: screen.midX + 3, y: screen.maxY)
+            display.fill(panel, with: .radialGradient(
+                Gradient(colors: [tint.opacity(0.79), tint.opacity(0.32), tint.opacity(0)]),
+                center: light, startRadius: 0, endRadius: screen.width * 0.76))
+            let planet = Path(ellipseIn: CGRect(x: screen.midX - 31, y: screen.maxY - 5,
+                                                 width: 62, height: 30))
+            display.fill(planet, with: .color(Color(white: 0.075)))
+            display.stroke(planet, with: .color(tint.opacity(0.8)), lineWidth: 0.65)
+
+            if notebook {
+                var base = Path()
+                base.move(to: CGPoint(x: 0.7, y: 27))
+                base.addLine(to: CGPoint(x: 35.3, y: 27))
+                base.addQuadCurve(to: CGPoint(x: 32, y: 29.3), control: CGPoint(x: 35, y: 29.3))
+                base.addLine(to: CGPoint(x: 4, y: 29.3))
+                base.addQuadCurve(to: CGPoint(x: 0.7, y: 27), control: CGPoint(x: 1, y: 29.3))
+                base.closeSubpath()
+                context.fill(base, with: metal)
+                context.fill(Path(roundedRect: CGRect(x: 14, y: 26.8, width: 8, height: 0.9),
+                                  cornerRadius: 0.4), with: .color(Color(white: 0.26)))
+            } else {
+                context.fill(Path(CGRect(x: 15.8, y: 26, width: 4.4, height: 4.5)), with: metal)
+                context.fill(Path(roundedRect: CGRect(x: 11, y: 30, width: 14, height: 1.4),
+                                  cornerRadius: 0.7), with: metal)
+            }
+        }
             .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous).fill(Color(hex: colors.fill)))
             .overlay(alignment: .bottomTrailing) {
                 if running {
                     Circle().fill(Theme.greenDot)
@@ -891,7 +1042,8 @@ struct VMEditorView: View {
     @State private var lumenWallpaper: Bool
     @State private var startURL: String
     @State private var morePages: String
-    @State private var allowsClipboardImport: Bool
+    @State private var sharesClipboard: Bool
+    @State private var transfersFiles: Bool
     @State private var startsFullScreen: Bool
     @State private var instantWake: Bool
     @State private var browserMode: Bool
@@ -945,7 +1097,8 @@ struct VMEditorView: View {
         _lumenWallpaper = State(initialValue: profile.lumenWallpaper)
         _startURL = State(initialValue: profile.startURL ?? "")
         _morePages = State(initialValue: profile.moreStartURLs.joined(separator: "\n"))
-        _allowsClipboardImport = State(initialValue: profile.allowsClipboardImport)
+        _sharesClipboard = State(initialValue: profile.sharesClipboard)
+        _transfersFiles = State(initialValue: profile.transfersFiles)
         _startsFullScreen = State(initialValue: profile.startsFullScreen)
         _instantWake = State(initialValue: profile.instantWake)
         _browserMode = State(initialValue: profile.browserMode)
@@ -1326,11 +1479,18 @@ struct VMEditorView: View {
         if toolsAreOld {
             note(L("vm.editor.tools.old"), warns: true)
         }
-        EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: $allowsClipboardImport)
-        if allowsClipboardImport {
+        EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: $sharesClipboard)
+        if sharesClipboard {
             let installed = draft.isNew ? center.library.baseInfo()?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
-            if let installed, installed < VMGuestTools.clipboardImportFrom {
+            if let installed, installed < VMGuestTools.clipboardExportFrom {
                 note(L(draft.isNew ? "vm.editor.clipboard.oldBase" : "vm.editor.clipboard.oldGuest"), warns: true)
+            }
+        }
+        EditorToggle(L("vm.editor.files"), detail: L("vm.editor.files.detail"), isOn: $transfersFiles)
+        if transfersFiles {
+            let installed = draft.isNew ? center.library.baseInfo()?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
+            if let installed, installed < VMGuestTools.fileTransferFrom {
+                note(L("vm.editor.files.update"), warns: true)
             }
         }
     }
@@ -1418,7 +1578,8 @@ struct VMEditorView: View {
         profile.accent = accent.isEmpty ? nil : accent
         profile.opensSafari = opensSafari || browserMode
         profile.lumenWallpaper = lumenWallpaper
-        profile.allowsClipboardImport = allowsClipboardImport
+        profile.sharesClipboard = sharesClipboard
+        profile.transfersFiles = transfersFiles
         profile.startsFullScreen = startsFullScreen
         profile.instantWake = instantWake
         profile.browserMode = browserMode

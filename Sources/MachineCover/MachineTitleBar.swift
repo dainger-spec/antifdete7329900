@@ -7,12 +7,13 @@ import SwiftUI
 /// a network that does not work.
 public final class MachineTitleBarModel: ObservableObject {
     public let name: String
-    public var importClipboard: (() -> Void)?
-    @Published public var clipboardPending = false
-    @Published public var clipboardReceipt: UUID?
+    @Published public var clipboardStatus: String?
+    public var showReceivedFiles: (() -> Void)?
+    @Published public var fileTransferFeedback: String?
+    @Published public var fileTransferStatus: String?
     public let bar: VMHelperRequest.WindowBar
     /// The words (`VMHelperRequest.texts`, the keys `bar.…`); English where one is missing.
-    public let texts: [String: String]
+    @Published public var texts: [String: String]
     /// How long the proxy took to take a connection, in milliseconds; nil: not measured yet, or it
     /// did not answer (`latencyFailed`).
     @Published public var latency: Int?
@@ -28,14 +29,6 @@ public final class MachineTitleBarModel: ObservableObject {
         self.name = name
         self.bar = bar
         self.texts = texts
-    }
-
-    public func confirmClipboardReceipt(_ id: UUID) {
-        clipboardReceipt = id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard self?.clipboardReceipt == id else { return }
-            self?.clipboardReceipt = nil
-        }
     }
 
     func text(_ key: String, _ fallback: String) -> String { texts[key] ?? fallback }
@@ -83,23 +76,24 @@ public struct MachineTitleBar: View {
             latency
             udp
             traffic
-            if let transfer = model.importClipboard {
-                let label = model.text("clipboard", "Transfer Text from Mac")
-                Button(action: transfer) {
-                    HStack(spacing: 4) {
-                        Image(systemName: model.clipboardReceipt != nil ? "checkmark" : "clipboard")
-                        Text(verbatim: model.clipboardReceipt != nil ? model.text("clipboardReady", "Ready to paste") :
-                             model.text("clipboardShort", "Text from Mac"))
-                    }
-                    .fixedSize()
-                    .padding(.horizontal, 7)
-                    .frame(height: 21)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.08)))
+            if let feedback = model.fileTransferFeedback {
+                Text(verbatim: feedback).lineLimit(1).accessibilityAddTraits(.updatesFrequently)
+            }
+            if let receive = model.showReceivedFiles {
+                Menu {
+                    if let status = model.fileTransferStatus { Text(verbatim: status) }
+                    Button(model.text("files.files", "Files from VM"), action: receive)
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down.circle").frame(width: 22, height: 20)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.clipboardPending)
-                .help(label)
-                .accessibilityLabel(label)
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel(model.text("files.files", "Files from VM"))
+                .help(model.fileTransferStatus ?? model.text("files.ready", "Drag a file into the VM window"))
+            }
+            if let status = model.clipboardStatus {
+                Image(systemName: "clipboard")
+                    .help(status)
+                    .accessibilityLabel(status)
             }
         }
         .font(.system(size: 11.5))

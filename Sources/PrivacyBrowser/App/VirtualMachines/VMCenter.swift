@@ -602,6 +602,7 @@ final class VMCenter: ObservableObject {
         var baseTexts = Self.helperTexts
         if info.stage != .ready {
             baseTexts["guide"] = L("vm.base.guide")
+            baseTexts.merge(MachineSetupGuide.texts(localize: L)) { _, new in new }
         }
         let run = beginRun()
         activity = .guestSetup
@@ -1077,17 +1078,22 @@ final class VMCenter: ObservableObject {
             routed.proxy = transport
             let helper = VMHelperProcess(onEvent: { [weak self] event in self?.take(event, of: id) },
                                          onEnd: { [weak self] failure in self?.ended(id, failure: failure) })
+            var words = Self.helperTexts
+            if profile.transfersFiles {
+                words.merge(Self.fileTransferTexts(for: profile.language ?? guests[id]?.languageNow)) { _, new in new }
+            }
             var request = VMHelperRequest.run(profile: routed, library: library,
-                                              hostCores: ProcessInfo.processInfo.activeProcessorCount, texts: Self.helperTexts,
-                                              udp: udp)
+                                              hostCores: ProcessInfo.processInfo.activeProcessorCount, texts: words, udp: udp)
+            if profile.transfersFiles, profile.language == nil {
+                request.fileTransferLocalizations = Dictionary(uniqueKeysWithValues: Localization.supported.map {
+                    ($0, Self.fileTransferTexts(for: $0))
+                })
+            }
             // The app's own "animations off": the start's cover moves nothing, as under Reduce Motion.
             if !AppearancePreferences.animationsEnabled { request.reducesMotion = true }
             request.windowBar = Self.windowBar(for: profile, exit: exits[id], udp: udp)
             try helper.start(request)
             helpers[id] = helper
-            var updated = list
-            updated.markLaunched(id)
-            if (try? updated.save(to: vault)) != nil { list = updated }
         } catch {
             if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
             running[id] = nil
@@ -1098,7 +1104,12 @@ final class VMCenter: ObservableObject {
     private func take(_ event: VMHelperEvent, of id: UUID) {
         switch event.kind {
         case .started:
-            if running[id]?.phase == .starting { running[id]?.phase = .running }
+            if running[id]?.phase == .starting {
+                running[id]?.phase = .running
+                var updated = list
+                updated.markLaunched(id)
+                if (try? updated.save(to: vault)) != nil { list = updated }
+            }
             running[id]?.woke = event.woke == true
             wakeNotes[id] = event.notWoken.flatMap(VMWakeRefusal.init(rawValue:))
             // Started anew, its macOS has what the one before wrote for "the next start"; woken,
@@ -1427,18 +1438,25 @@ final class VMCenter: ObservableObject {
     }
 
     /// The helper's few words, in the person's language (it has no strings of its own).
+    private static func fileTransferTexts(for language: String?) -> [String: String] {
+        let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
+        let bundle = code.flatMap { Localization.supported.contains($0) ? Bundle.main.path(forResource: $0, ofType: "lproj") : nil }
+            .flatMap(Bundle.init(path:)) ?? Localization.bundle
+        let keys = ["drop", "dropDetail", "files", "receive", "empty", "save", "failed", "sent", "saved", "ready", "waiting", "old", "unmounted", "pending", "image"]
+        return Dictionary(uniqueKeysWithValues: keys.map { key in
+            ("files." + key, bundle.localizedString(forKey: "vm.files." + key, value: nil, table: nil))
+        })
+    }
+
     static var helperTexts: [String: String] {
         ["stop": L("vm.window.stop"), "stopQuestion": L("vm.window.stopQuestion"), "stopDetail": L("vm.window.stopDetail"),
          "stopNow": L("vm.window.stopNow"), "cancel": L("common.cancel"), "stopping": L("vm.window.stopping"),
          "sleep": L("vm.window.sleep"), "sleeping": L("vm.window.sleeping"),
          "clipboard": L("vm.window.clipboard"),
-         "clipboardShort": L("vm.window.clipboardShort"),
-         "clipboardReady": L("vm.window.clipboardReady"),
          "clipboardTools": L("vm.window.clipboardTools"),
+         "clipboardImportOnly": L("vm.window.clipboardImportOnly"),
          "clipboardWait": L("vm.window.clipboardWait"),
-         "clipboardChanged": L("vm.window.clipboardChanged"),
-         "clipboardEmpty": L("vm.window.clipboardEmpty"),
-         "clipboardLimit": L("vm.window.clipboardLimit"),
+         "clipboardDenied": L("vm.window.clipboardDenied"),
          "clipboardFailed": L("vm.window.clipboardFailed"),
          "guestFullScreen": L("vm.window.guestFullScreen"), "nextStartQuestion": L("vm.window.nextStartQuestion"),
          "nextStartDetail": L("vm.window.nextStartDetail"), "keep": L("vm.window.keep"),

@@ -15,6 +15,15 @@ final class ProfileLabelsTests: XCTestCase {
         XCTAssertFalse(ProfileTags.contains(["Ads"], "Ad"))
     }
 
+    func testGeneratedProfileGlyphUsesTheNumberUnlessOverridden() {
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: "Профиль 12", style: nil), "12")
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: " Profile 999 ", style: nil), "999")
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: "Профиль 9", style: .init(letters: "€")), "€")
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: "Profile EU", style: nil), "P")
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: "🇫🇮 Helsinki", style: nil), "🇫🇮")
+        XCTAssertEqual(ProfileAvatarStyle.glyph(for: "  ", style: nil), "·")
+    }
+
     func testTheGlyphKeepsOnlyWhatTheAppCanShow() {
         XCTAssertNil(ProfileAvatarStyle().normalized, "nothing chosen: the default look")
         XCTAssertNil(ProfileAvatarStyle(color: ProfileAvatarStyle.colorCount, letters: "  ").normalized)

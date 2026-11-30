@@ -29,10 +29,6 @@ struct InspectorInfo {
 /// actions. 320 pt, over the light at 80 % like the sidebar.
 struct ProfileInspectorView: View {
     @Environment(\.tagColors) private var tagColors
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var noteExpanded = false
-    @State private var notePreviewHeight: CGFloat = 0
-    @State private var fullNoteHeight: CGFloat = 0
     let row: ProfileRowItem
     let info: InspectorInfo
     let actions: ProfileActions
@@ -57,10 +53,10 @@ struct ProfileInspectorView: View {
                     }
                 }
                 if !row.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    noteSection
+                    InspectorNoteSection(notes: row.notes)
                 }
                 if let warmUp = row.warmUp {
-                    section(L("inspector.warmUp"), trailing: String(format: L("inspector.warmUp.page"), warmUp.currentPage, warmUp.total)) {
+                    inspectorSection(L("inspector.warmUp"), trailing: String(format: L("inspector.warmUp.page"), warmUp.currentPage, warmUp.total)) {
                         LumenProgressBar(fraction: warmUp.fraction, width: 272)
                             .padding(.top, 2)
                         if warmUp.cookies > 0 {
@@ -74,10 +70,10 @@ struct ProfileInspectorView: View {
                 }
                 if let details = info.details {
                     network(details)
-                    section(L("inspector.seen")) {
-                        fact(L("inspector.device"), row.appearsAs)
-                        fact(L("inspector.languages"), details.languages)
-                        fact(L("inspector.window"), details.window)
+                    inspectorSection(L("inspector.seen")) {
+                        inspectorFact(L("inspector.device"), row.appearsAs)
+                        inspectorFact(L("inspector.languages"), details.languages)
+                        inspectorFact(L("inspector.window"), details.window)
                     }
                 }
                 links
@@ -86,7 +82,7 @@ struct ProfileInspectorView: View {
                 // What the profile went through lately (`ProfileJournal`); the whole of it is in its
                 // restore points' sheet.
                 if let events = info.counts?.recentEvents, !events.isEmpty {
-                    section(L("journal.title")) {
+                    inspectorSection(L("journal.title")) {
                         ForEach(events) { event in JournalLine(event: event) }
                         Button(L("journal.all")) { actions.restorePoints(row.id) }
                             .buttonStyle(.lumenGhost)
@@ -97,7 +93,6 @@ struct ProfileInspectorView: View {
             }
         }
         .scrollIndicators(.automatic)
-        .onChange(of: row.notes) { _, _ in noteExpanded = false }
     }
 
     private var head: some View {
@@ -205,44 +200,6 @@ struct ProfileInspectorView: View {
         }
     }
 
-    private var noteSection: some View {
-        section(L("inspector.note"), accessory: {
-            if fullNoteHeight > notePreviewHeight {
-                Button {
-                    withAnimation(Motion.isReduced(reduceMotion) ? nil : Motion.reflow) { noteExpanded.toggle() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(noteExpanded ? L("inspector.note.less") : L("inspector.note.more"))
-                        Image(systemName: noteExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(.lumenSecondary)
-                    .foregroundStyle(Theme.textSecondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }) {
-            noteText(limited: !noteExpanded)
-                .textSelection(.enabled)
-                .background(alignment: .topLeading) {
-                    // Measure the other layout at the very same width, without adding it to the scroll area.
-                    noteText(limited: noteExpanded).hidden().accessibilityHidden(true)
-                }
-        }
-    }
-
-    private func noteText(limited: Bool) -> some View {
-        Text(verbatim: row.notes)
-            .font(.lumenBody)
-            .foregroundStyle(Theme.textPrimary)
-            .lineLimit(limited ? 3 : nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                if limited { notePreviewHeight = height } else { fullNoteHeight = height }
-            }
-    }
-
     // MARK: Network
 
     /// How it reaches the web: where it exits, through what, in which time zone, and what its
@@ -250,8 +207,8 @@ struct ProfileInspectorView: View {
     /// when that check reached it and found the same country.
     private func network(_ details: ProfileDetails) -> some View {
         let check = info.proxyCheck.flatMap { $0.isAlive ? $0 : nil }
-        return section(L("inspector.network")) {
-            fact(L("inspector.exit"), exitText(check: check), help: exitHelp)
+        return inspectorSection(L("inspector.network")) {
+            inspectorFact(L("inspector.exit"), exitText(check: check), help: exitHelp)
             if case .proxy(_, nil) = row.exit, let note = row.exitNote {
                 // Why the country is not known, said, not only on hover.
                 Text(note)
@@ -269,20 +226,20 @@ struct ProfileInspectorView: View {
                     .padding(.bottom, 4)
             }
             if let ip = details.exitIP ?? check?.exitIP {
-                fact(L("inspector.exitIP"), ip, mono: true)
+                inspectorFact(L("inspector.exitIP"), ip, mono: true)
             }
             if let endpoint = details.proxyEndpoint {
-                fact(L("inspector.proxy"), [details.proxyKind, endpoint].compactMap { $0 }.joined(separator: " · "), mono: true)
+                inspectorFact(L("inspector.proxy"), [details.proxyKind, endpoint].compactMap { $0 }.joined(separator: " · "), mono: true)
             }
             if let latency = check?.latencyMilliseconds, let checked = check?.checkedAt {
-                fact(L("inspector.latency"), String(format: L("inspector.latency.value"), latency),
+                inspectorFact(L("inspector.latency"), String(format: L("inspector.latency.value"), latency),
                      help: String(format: L("inspector.latency.checked"), checked.shownRelative))
             }
             if details.proxyCarriesUDP, let check, let label = check.udpLabel {
-                fact(L("inspector.udp"), ProxyUDPText.short(label), help: ProxyUDPText.help(check))
+                inspectorFact(L("inspector.udp"), ProxyUDPText.short(label), help: ProxyUDPText.help(check))
             }
-            fact(L("inspector.timeZone"), details.timeZone)
-            fact(L("inspector.webRTC"), webRTCText(details))
+            inspectorFact(L("inspector.timeZone"), details.timeZone)
+            inspectorFact(L("inspector.webRTC"), webRTCText(details))
             if details.proxyEndpoint != nil {
                 Button { actions.showProxy(row.id) } label: {
                     HStack(spacing: 4) {
@@ -348,7 +305,7 @@ struct ProfileInspectorView: View {
     /// dots, on one line, and is not selectable: a selection would copy the dots, and without the
     /// concealed mark. Copy gives the whole address.
     private func automation(_ address: String) -> some View {
-        section(L("inspector.webDriver")) {
+        inspectorSection(L("inspector.webDriver")) {
             Text(verbatim: Self.tokenHidden(address)) // l10n: not text
                 .font(.lumenMono)
                 .foregroundStyle(Theme.textPrimary)
@@ -450,44 +407,6 @@ struct ProfileInspectorView: View {
     }
 
     // MARK: Parts
-
-    private func section<Accessory: View, Content: View>(_ title: String, trailing: String? = nil,
-                                                       @ViewBuilder accessory: () -> Accessory = { EmptyView() },
-                                                       @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title).lumenCaps().accessibilityAddTraits(.isHeader)
-                Spacer()
-                if let trailing {
-                    Text(trailing).font(.lumenSecondary).foregroundStyle(Theme.textSecondary).monospacedDigit()
-                }
-                accessory()
-            }
-            .padding(.bottom, 8)
-            content()
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .top) { Rectangle().fill(Theme.divider).frame(height: 1) }
-    }
-
-    private func fact(_ key: String, _ value: String, mono: Bool = false, help: String? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(key)
-                .font(.lumenBody)
-                .foregroundStyle(Theme.textTertiary)
-                .frame(width: 104, alignment: .leading)
-            Text(value)
-                .font(mono ? Font.lumenMono : Font.lumenBody)
-                .foregroundStyle(Theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        }
-        .padding(.vertical, 4)
-        .help(ifAny: help)
-        .accessibilityElement(children: .combine)
-    }
 
     private func advice(title: String, text: String) -> some View {
         advice(title: title, text: text) { EmptyView() }
@@ -709,5 +628,92 @@ struct LumenCopyButton: View {
         }
         .buttonStyle(.lumenSecondary)
         .accessibilityLabel(copied ? L("passwords.code.copied") : title)
+    }
+}
+
+@MainActor
+func inspectorSection<Accessory: View, Content: View>(_ title: String, trailing: String? = nil,
+                                                   @ViewBuilder accessory: () -> Accessory = { EmptyView() },
+                                                   @ViewBuilder content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        HStack {
+            Text(title).lumenCaps().accessibilityAddTraits(.isHeader)
+            Spacer()
+            if let trailing {
+                Text(trailing).font(.lumenSecondary).foregroundStyle(Theme.textSecondary).monospacedDigit()
+            }
+            accessory()
+        }
+        .padding(.bottom, 8)
+        content()
+    }
+    .padding(.horizontal, 24)
+    .padding(.vertical, 18)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .overlay(alignment: .top) { Rectangle().fill(Theme.divider).frame(height: 1) }
+}
+
+@MainActor
+func inspectorFact(_ key: String, _ value: String, mono: Bool = false, help: String? = nil) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 12) {
+        Text(key)
+            .font(.lumenBody)
+            .foregroundStyle(Theme.textTertiary)
+            .frame(width: 104, alignment: .leading)
+        Text(value)
+            .font(mono ? Font.lumenMono : Font.lumenBody)
+            .foregroundStyle(Theme.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+    .padding(.vertical, 4)
+    .help(ifAny: help)
+    .accessibilityElement(children: .combine)
+}
+
+struct InspectorNoteSection: View {
+    let notes: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var noteExpanded = false
+    @State private var notePreviewHeight: CGFloat = 0
+    @State private var fullNoteHeight: CGFloat = 0
+
+    var body: some View {
+        inspectorSection(L("inspector.note"), accessory: {
+            if fullNoteHeight > notePreviewHeight {
+                Button {
+                    withAnimation(Motion.isReduced(reduceMotion) ? nil : Motion.reflow) { noteExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(noteExpanded ? L("inspector.note.less") : L("inspector.note.more"))
+                        Image(systemName: noteExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }) {
+            noteText(limited: !noteExpanded)
+                .textSelection(.enabled)
+                .background(alignment: .topLeading) {
+                    // Measure the other layout at the very same width, without adding it to the scroll area.
+                    noteText(limited: noteExpanded).hidden().accessibilityHidden(true)
+                }
+        }
+        .onChange(of: notes) { _, _ in noteExpanded = false }
+    }
+
+    private func noteText(limited: Bool) -> some View {
+        Text(verbatim: notes)
+            .font(.lumenBody)
+            .foregroundStyle(Theme.textPrimary)
+            .lineLimit(limited ? 3 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if limited { notePreviewHeight = height } else { fullNoteHeight = height }
+            }
     }
 }

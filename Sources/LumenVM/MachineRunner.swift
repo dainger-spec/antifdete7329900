@@ -258,7 +258,13 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var machine: VZVirtualMachine?
     private var network: MachineNetwork?
     private var window: NSWindow?
+    private var receiver: MachineFileReceiver?
+    private var fileWords: [String: String]?
+    private var hasFileFolders = false
+    private var checkingFileFolders = false
+    private var sendingFiles = false
     private var clipboardTask: Task<Void, Never>?
+    private var clipboardWindowResignedAt = -Double.infinity
     private var trafficTimer: Timer?
     private var lastTraffic: VMNetCounters?
     private var lastTrouble: String?
@@ -319,7 +325,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     var isRunning: Bool { machine != nil && !finished }
 
-    private func text(_ key: String, _ fallback: String) -> String { request.texts[key] ?? fallback }
+    private func text(_ key: String, _ fallback: String) -> String { fileWords?[key] ?? request.texts[key] ?? fallback }
 
     func run() {
         guard let directory = request.machineDirectory else { HelperIO.fail("The request names no machine.") }
@@ -438,9 +444,19 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     // MARK: The window
 
     private func showWindow(for machine: VZVirtualMachine) {
-        let view = VZVirtualMachineView()
+        let view = MachineFileDropView()
+        if request.transfersFiles == true {
+            view.words = request.texts
+            view.isAvailable = { [weak self] in
+                guard let self else { return false }
+                return self.hasFileFolders && !self.sendingFiles && !self.stopping && !self.finished
+            }
+            view.receive = { [weak self] urls in self?.sendFiles(urls) }
+            view.receiveImage = { [weak self] data, type in self?.sendFiles([], image: data, imageType: type) }
+        }
         machineView = view
         view.virtualMachine = machine
+        if request.transfersFiles == true { view.registerForDraggedTypes([.fileURL, .png, .tiff]) }
         view.capturesSystemKeys = true
         // The guest's screen stays the Mac's it is, whatever size this window has: scaled, not changed.
         view.automaticallyReconfiguresDisplay = false
@@ -462,7 +478,10 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         if let guide {
             // What to press on each of macOS's setup screens, beside them: people chose what made
             // a poor base (an Apple ID in every machine, FileVault) with one line to go by.
-            window.contentView = Self.content(of: view, beside: guide)
+            let panel: NSView = request.texts["guide.title"] != nil
+                ? NSHostingView(rootView: MachineSetupGuide(texts: request.texts))
+                : Self.legacyGuide(guide)
+            window.contentView = Self.content(of: view, beside: panel)
         } else if let hint = request.texts["hint"], !hint.isEmpty {
             // What is left to do in this machine, said in its own window: the app's window, which
             // has the same words, is behind this one.
@@ -482,7 +501,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             window.setContentSize(NSSize(width: size.width, height: size.height + titleHeight))
             window.contentMinSize = NSSize(width: 480, height: 480 * CGFloat(display.pixelsHigh) / CGFloat(display.pixelsWide) + titleHeight)
             let model = MachineTitleBarModel(name: request.windowTitle, bar: bar, texts: request.texts)
-            if request.allowsClipboardImport == true { model.importClipboard = { [weak self] in self?.transferClipboard() } }
+            if request.sharesClipboard == true { model.clipboardStatus = text("clipboardWait", "Waiting for the guest clipboard") }
+            if request.transfersFiles == true {
+                model.fileTransferStatus = text("files.waiting", "Waiting for guest macOS")
+                model.showReceivedFiles = { [weak self] in self?.showFileReceiver() }
+            }
             titleBar = model
             let host = NSHostingView(rootView: MachineTitleBar(model: model))
             // The AppKit constraints already place this strip across the title bar.
@@ -567,7 +590,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    static let guideWidth: CGFloat = 320
+    static let guideWidth = MachineSetupGuide.width
 
     // MARK: Where the window was left
 
@@ -611,6 +634,10 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         let write = DispatchWorkItem { [weak self] in self?.keepWindowPlacement() }
         placementWrite = write
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: write)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        clipboardWindowResignedAt = ProcessInfo.processInfo.systemUptime
     }
 
     func windowDidMove(_ notification: Notification) { windowPlacementChanged() }
@@ -857,79 +884,166 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         }
     }
 
+    private func checkFileFolders() {
+        guard request.transfersFiles == true, !hasFileFolders, !checkingFileFolders, !stopping, !finished,
+              let files, let revision = request.settingsRevision else { return }
+        checkingFileFolders = true
+        let start = woken ? nil : startedAt
+        Task { @MainActor [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                let written = (try? FileManager.default.attributesOfItem(atPath: files.status.path))?[.modificationDate] as? Date
+                return (try? VMGuestStatus.read(from: files.status).get())?.asOf(start: start, written: written)
+            }.value
+            guard let self else { return }
+            self.checkingFileFolders = false
+            guard !self.stopping, !self.finished, let status, status.stage == .ready else { return }
+            if let language = status.languageNow.flatMap({ Locale(identifier: $0).language.languageCode?.identifier }),
+               let words = self.request.fileTransferLocalizations?[language], self.fileWords != words {
+                self.fileWords = words
+                (self.machineView as? MachineFileDropView)?.words = words
+                self.titleBar?.texts.merge(words) { _, new in new }
+                self.receiver?.updateWords(words, machineName: self.request.windowTitle)
+            }
+            if (status.toolsVersion ?? 0) < VMGuestTools.fileTransferFrom {
+                self.titleBar?.fileTransferStatus = self.text("files.old", "Update Lumen Tools in the VM")
+            } else if status.readyRevision == revision {
+                self.hasFileFolders = status.filesReady
+                self.titleBar?.fileTransferStatus = status.filesReady ? self.text("files.ready", "Drag a file into the VM window")
+                    : self.text("files.unmounted", "Transfer folders are unavailable")
+            }
+        }
+    }
+
+    @objc private func showFileReceiver() {
+        guard request.transfersFiles == true, !finished, let files else { return }
+        if receiver == nil {
+            receiver = MachineFileReceiver(directory: files.filesFromGuest, words: fileWords ?? request.texts, machineName: request.windowTitle)
+        }
+        receiver?.show()
+    }
+
+    private func sendFiles(_ urls: [URL], image: Data? = nil, imageType: NSPasteboard.PasteboardType = .png) {
+        guard hasFileFolders, !sendingFiles, !stopping, !finished, let files else { return }
+        sendingFiles = true
+        titleBar?.fileTransferStatus = text("files.pending", "Copying…")
+        titleBar?.fileTransferFeedback = titleBar?.fileTransferStatus
+        let imageName = text("files.image", "Image") + (imageType == .png ? ".png" : ".tiff")
+        let count = urls.count + (image == nil ? 0 : 1)
+        Task { @MainActor [weak self] in
+            let failures = await Task.detached(priority: .userInitiated) {
+                var failed: [String] = []
+                if let image {
+                    let temporary = files.directory.appendingPathComponent(".image-" + UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: temporary) }
+                    do {
+                        try image.write(to: temporary, options: .withoutOverwriting)
+                        try VMFileTransfer.copy(temporary, to: files.filesToGuest, name: imageName, fromGuest: false)
+                    } catch { failed.append(imageName) }
+                }
+                for url in urls {
+                    let accessing = url.startAccessingSecurityScopedResource()
+                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                    do { try VMFileTransfer.copy(url, to: files.filesToGuest, name: url.lastPathComponent, fromGuest: false) }
+                    catch { failed.append(url.lastPathComponent) }
+                }
+                return failed
+            }.value
+            guard let self else { return }
+            self.sendingFiles = false
+            let sent = String(format: self.text("files.sent", "Sent to VM: %ld"), count - failures.count)
+            self.titleBar?.fileTransferStatus = sent
+            self.titleBar?.fileTransferFeedback = sent
+            let titleBar = self.titleBar
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if titleBar?.fileTransferFeedback == sent { titleBar?.fileTransferFeedback = nil }
+            }
+            if !failures.isEmpty, let window = self.window {
+                let alert = NSAlert()
+                alert.messageText = self.text("files.failed", "Couldn’t copy files")
+                alert.informativeText = failures.joined(separator: ", ")
+                await alert.beginSheetModal(for: window)
+            }
+        }
+    }
+
     private func endClipboardTransfer() {
         clipboardTask?.cancel()
+        clipboardTask = nil
         if let files { try? VMClipboardTransfer(files: files).discard() }
-        titleBar?.clipboardReceipt = nil
     }
 
-    private func clipboardMessage(_ key: String, _ fallback: String) {
-        guard let window, window.attachedSheet == nil else { return }
-        let alert = NSAlert()
-        alert.messageText = text(key, fallback)
-        alert.beginSheetModal(for: window)
-    }
+    private static let clipboardOrigin = NSPasteboard.PasteboardType("io.lumenbrowser.vm-clipboard-origin")
 
-    @objc private func transferClipboard() {
-        guard request.allowsClipboardImport == true, let window, window.isKeyWindow,
-              window.attachedSheet == nil, machine?.state == .running, !stopping, !waking, !finished,
-              clipboardTask == nil else { return }
+    private func startClipboardSync() {
+        guard request.sharesClipboard == true, let revision = request.settingsRevision,
+              let files, clipboardTask == nil, !stopping, !finished else { return }
         let transfer = VMClipboardTransfer(files: files)
-        let statusURL = files.status
-        let revision = request.settingsRevision
         let board = NSPasteboard.general
-        let selectedChange = board.changeCount
-        titleBar?.clipboardPending = true
-        titleBar?.clipboardReceipt = nil
+        let start = woken ? nil : startedAt
+        let session = UUID()
         clipboardTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            // Keep ownership until cleanup finishes, including when shutdown cancels a pending read.
-            defer {
-                self.titleBar?.clipboardPending = false
-                self.clipboardTask = nil
-            }
-            guard !Task.isCancelled else { return }
-            let status = await Task.detached { try? VMGuestStatus.read(from: statusURL).get() }.value
-            guard !Task.isCancelled else { return }
-            guard window.isKeyWindow, window.attachedSheet == nil, !self.stopping else { return }
-            if let version = status?.toolsVersion, version < VMGuestTools.clipboardImportFrom {
-                self.clipboardMessage("clipboardTools", "Text transfer requires Lumen Tools 15 or later. For new machines, run Install Lumen Tools in the base system before creating a copy.")
-                return
-            }
-            guard status?.stage == .ready, revision != nil, status?.readyRevision == revision, (status?.toolsVersion ?? 0) >= VMGuestTools.clipboardImportFrom else {
-                self.clipboardMessage("clipboardWait", "Wait for the guest to finish starting. If needed, shut it down and start it again.")
-                return
-            }
-            do {
-                let value = try VMClipboardTransfer.selectedText(at: selectedChange, changeCount: { board.changeCount }) {
-                    guard board.availableType(from: [.fileURL]) == nil else { return nil }
-                    return board.string(forType: .string)
-                }
-                guard window.isKeyWindow, !self.stopping else { return }
-                let id = try transfer.send(value)
-                defer { try? transfer.discard() }
-                for _ in 0..<40 {
-                    try await Task.sleep(nanoseconds: 250_000_000)
-                    let received = await Task.detached { transfer.acknowledged(id) }.value
-                    try Task.checkCancellation()
-                    if received {
-                        self.titleBar?.confirmClipboardReceipt(id)
-                        NSAccessibility.post(element: window, notification: .announcementRequested,
-                            userInfo: [.announcement: self.text("clipboardReady", "Ready to paste"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
-                        return
+            var sync = VMClipboardSync(transfer: transfer)
+            var toolsVersion: Int?
+            var guestMaySend = false
+            while !Task.isCancelled {
+                guard let self, !self.stopping, !self.finished else { return }
+                var delay = 200
+                if self.machine?.state == .running {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    do {
+                        if toolsVersion == nil {
+                            let status = await Task.detached {
+                                let written = (try? files.status.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                                return (try? VMGuestStatus.read(from: files.status).get())?.asOf(start: start, written: written)
+                            }.value
+                            guard !Task.isCancelled, self.machine?.state == .running else { return }
+                            if status?.stage == .ready, status?.readyRevision == revision { toolsVersion = status?.toolsVersion }
+                        }
+                        if let version = toolsVersion, version >= VMGuestTools.clipboardImportFrom {
+                            if version >= VMGuestTools.clipboardExportFrom, !guestMaySend {
+                                try transfer.enableGuestCopies(session: session)
+                                guestMaySend = true
+                            }
+                            let change = board.changeCount
+                            try sync.retireOffer(for: change, now: now)
+                            let macChanged = sync.needsText(at: change)
+                            let guestText = guestMaySend ? await Task.detached { transfer.takeGuestCopy(session: session) }.value : nil
+                            guard !Task.isCancelled, self.machine?.state == .running else { return }
+                            if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
+                                self.titleBar?.clipboardStatus = self.text("clipboardDenied", "Allow clipboard access in macOS settings")
+                                delay = 1000
+                            } else {
+                                if macChanged {
+                                    try sync.copy(at: change, now: now, changeCount: { board.changeCount }) {
+                                        let excluded: [NSPasteboard.PasteboardType] = [.fileURL, Self.clipboardOrigin,
+                                            .init("org.nspasteboard.ConcealedType"), .init("org.nspasteboard.TransientType")]
+                                        guard board.availableType(from: excluded) == nil else { return nil }
+                                        return board.string(forType: .string)
+                                    }
+                                } else if let guestText, board.changeCount == change,
+                                          self.window?.isKeyWindow == true || ProcessInfo.processInfo.systemUptime - self.clipboardWindowResignedAt < 1.5 {
+                                    // A copy can arrive just after switching back to the Mac. An idle
+                                    // background VM must never replace what the person is copying.
+                                    let item = NSPasteboardItem()
+                                    if item.setString(guestText, forType: .string),
+                                       item.setString(session.uuidString, forType: Self.clipboardOrigin) {
+                                        board.prepareForNewContents(with: .currentHostOnly)
+                                        guard board.writeObjects([item]) else { throw CocoaError(.fileWriteUnknown) }
+                                    }
+                                }
+                                self.titleBar?.clipboardStatus = guestMaySend ? self.text("clipboard", "Shared clipboard")
+                                    : self.text("clipboardImportOnly", "Mac to VM only. Update Lumen Tools for both directions.")
+                            }
+                        } else {
+                            if toolsVersion != nil { self.titleBar?.clipboardStatus = self.text("clipboardTools", "Update Lumen Tools to sync text") }
+                            delay = toolsVersion == nil ? 500 : 2000
+                        }
+                    } catch {
+                        self.titleBar?.clipboardStatus = self.text("clipboardFailed", "Clipboard sync temporarily unavailable")
+                        delay = 1000
                     }
                 }
-                self.clipboardMessage("clipboardFailed", "The machine did not confirm the transfer. Please try again.")
-            } catch is CancellationError {
-                return
-            } catch VMClipboardTransfer.Failure.changed {
-                self.clipboardMessage("clipboardChanged", "The clipboard changed. Click the transfer button again to send the current text.")
-            } catch VMClipboardTransfer.Failure.empty {
-                self.clipboardMessage("clipboardEmpty", "Copy some text on your Mac first.")
-            } catch VMClipboardTransfer.Failure.tooLarge {
-                self.clipboardMessage("clipboardLimit", "Choose a shorter text (up to 64 KB).")
-            } catch {
-                self.clipboardMessage("clipboardFailed", "The machine did not confirm the transfer. Please try again.")
+                do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
             }
         }
     }
@@ -939,7 +1053,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// The machine's screen with a panel beside it: what to press on each of macOS's setup
     /// screens, the choices that matter marked. Lines of `guide`: "# " a title, "! " a step that
     /// matters, "> " a note, anything else a step; the steps are numbered here.
-    private static func content(of view: NSView, beside guide: String) -> NSView {
+    private static func legacyGuide(_ guide: String) -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -987,10 +1101,6 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         panel.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1).cgColor
         panel.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(scroll)
-        let container = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(panel)
-        container.addSubview(view)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: document.topAnchor),
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
@@ -1003,6 +1113,17 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             scroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+        ])
+        return panel
+    }
+
+    private static func content(of view: NSView, beside panel: NSView) -> NSView {
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(panel)
+        container.addSubview(view)
+        NSLayoutConstraint.activate([
             panel.topAnchor.constraint(equalTo: container.topAnchor),
             panel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             panel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -1058,6 +1179,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             sleep.target = self
             menu.addItem(sleep)
         }
+        if request.transfersFiles == true {
+            let files = NSMenuItem(title: text("files.files", "Files from VM"), action: #selector(showFileReceiver), keyEquivalent: "")
+            files.target = self
+            menu.addItem(files)
+        }
         let stop = NSMenuItem(title: text("stop", "Shut Down the Virtual Machine…"), action: #selector(stopFromMenu), keyEquivalent: "")
         stop.target = self
         menu.addItem(stop)
@@ -1065,11 +1191,6 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         let full = NSMenuItem(title: text("guestFullScreen", "Full Screen in the Machine"), action: #selector(guestFullScreenFromMenu), keyEquivalent: "")
         full.target = self
         menu.addItem(full)
-        if request.allowsClipboardImport == true {
-            let paste = NSMenuItem(title: text("clipboard", "Transfer Text from Mac"), action: #selector(transferClipboard), keyEquivalent: "")
-            paste.target = self
-            menu.addItem(paste)
-        }
         item.submenu = menu
         main.addItem(item)
         NSApp.mainMenu = main
@@ -1126,6 +1247,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 switch result {
                 case .failure(let error): self.fail(error)
                 case .success:
+                    self.startClipboardSync()
                     HelperIO.emit(VMHelperEvent(kind: .started, notWoken: refusal?.rawValue))
                 }
             }
@@ -1161,7 +1283,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                             self.woken = true
                             self.tellTheGuestItWoke()
                             HelperIO.emit(VMHelperEvent(kind: .started, woke: true))
-                            if self.sleepAfterWake { self.sleep() }
+                            if self.sleepAfterWake { self.sleep() } else { self.startClipboardSync() }
                         }
                     }
                 }
@@ -1382,6 +1504,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     private func reportTraffic() {
+        checkFileFolders()
         reportHosts()
         guard let network, let counters = network.counters() else { return }
         if let notes = network.takeNotes() { HelperIO.log("way out: " + notes) }

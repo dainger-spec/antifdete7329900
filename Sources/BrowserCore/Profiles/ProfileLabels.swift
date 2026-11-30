@@ -57,6 +57,19 @@ public struct ProfileAvatarStyle: Codable, Equatable, Sendable {
     /// How many of the palette's colours a profile's id picks among (as before there was a choice).
     public static let idColorCount = 5
 
+    /// Generated names use the same initial for every profile; their number identifies them
+    /// even after switching the app language. A manually chosen glyph always takes priority.
+    public static func glyph(for name: String, style: Self?) -> String {
+        if let letters = style?.letters, !letters.isEmpty { return letters }
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let separator = title.lastIndex(of: " "),
+           ["Profile", "Профиль"].contains(String(title[..<separator])) {
+            let number = title[title.index(after: separator)...]
+            if (1...4).contains(number.count), number.utf8.allSatisfy({ (48...57).contains($0) }) { return String(number) }
+        }
+        return title.first.map { String($0).uppercased() } ?? "·"
+    }
+
     /// The colour a profile's id gives when none was chosen: an index into the palette, the same at
     /// every launch (from the id's bytes; `hashValue` is seeded per launch).
     public static func color(for id: UUID) -> Int {

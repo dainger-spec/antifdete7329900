@@ -607,12 +607,7 @@ struct LumenEmptyHint: View {
     }
 }
 
-/// A profile's glyph (the design's `av`): its letters — the first of its name, or the ones the
-/// person chose — on a circle in the profile's colour, dark, with the letters in a light tone of it,
-/// and a hairline. `running`: the green dot at its corner, ringed in the window's black, with its
-/// glow. The colour is the person's choice (`ProfileConfiguration.avatar`) or, without one, one
-/// from its id: the quickest way to tell profiles apart by eye among dozens, which nothing else in
-/// the design does without reading or a click (the owner, 1 November).
+/// The profile’s monogram above a single coloured horizon, as on a Lumen machine.
 struct ProfileAvatar: View {
     let name: String
     let id: UUID
@@ -648,27 +643,43 @@ struct ProfileAvatar: View {
     }
 
     var body: some View {
-        let large = size >= 44
         let colors = Self.colors(for: id, style: style)
-        Text(glyph)
-            // An emoji fills more of the circle than a letter does: it has no colour of the
-            // palette's to stand out with.
-            .font(.system(size: size * (isEmoji ? 0.5 : (glyph.count > 1 ? 0.34 : 0.4)), weight: .semibold))
-            .foregroundStyle(Color(hex: colors.text))
-            .frame(width: size, height: size)
-            .background(Circle().fill(Color(hex: colors.fill)))
-            .overlay(Circle().strokeBorder(large ? Theme.strongBorder : Theme.hairline, lineWidth: 1))
-            .overlay(alignment: .bottomTrailing) {
-                if running {
-                    let dot = large ? 12.0 : max(7, size * 0.3)
-                    Circle().fill(Theme.greenDot)
-                        .frame(width: dot, height: dot)
-                        .shadow(color: Theme.greenDot.opacity(0.55), radius: 4)
-                        .overlay(Circle().stroke(Theme.backdrop, lineWidth: large ? 3 : 2))
-                        .offset(x: large ? -1 : 1, y: large ? -1 : 1)
-                }
+        let tint = Color(hex: colors.text)
+        let shape = RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+        ZStack {
+            shape.fill(Color(hex: 0x181A1F))
+            Canvas { context, bounds in
+                let w = bounds.width, h = bounds.height
+                let rim = Path(ellipseIn: CGRect(x: -w * 0.45, y: h * 0.78, width: w * 1.9, height: h))
+                let light = CGPoint(x: w * 0.5, y: h * 0.84)
+                context.fill(Path(CGRect(origin: .zero, size: bounds)), with: .radialGradient(
+                    Gradient(colors: [tint.opacity(0.38), tint.opacity(0)]),
+                    center: light, startRadius: 0, endRadius: w * 0.66))
+                context.fill(rim, with: .color(Color(hex: 0x101115)))
+                context.stroke(rim, with: .linearGradient(
+                    Gradient(colors: [tint.opacity(0.12), tint.opacity(0.90), tint.opacity(0.12)]),
+                    startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: w, y: 0)),
+                    lineWidth: max(0.6, w * 0.021))
             }
-            .accessibilityHidden(true)
+            Text(verbatim: glyph)
+                .font(.system(size: size * (isEmoji ? 0.57 : 0.47), weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Color(white: 0.96))
+                .lineLimit(1).minimumScaleFactor(0.45)
+                .padding(.horizontal, size * 0.09)
+                .offset(y: -size * 0.055)
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(0.13), lineWidth: 0.65))
+        .overlay(alignment: .bottomTrailing) {
+            if running {
+                Circle().fill(Theme.greenDot)
+                    .frame(width: max(6, size * 0.23), height: max(6, size * 0.23))
+                    .overlay(Circle().strokeBorder(Theme.backdrop, lineWidth: size >= 44 ? 2 : 1.5))
+            }
+        }
+        .accessibilityHidden(true)
     }
 
     /// The glyph is a picture (an emoji, a flag), not letters or a sign drawn in the text's colour.
@@ -676,11 +687,8 @@ struct ProfileAvatar: View {
         glyph.unicodeScalars.contains { $0.properties.isEmojiPresentation || $0.value == 0xFE0F }
     }
 
-    /// The letters chosen, else the first letter of the name.
-    private var glyph: String {
-        if let letters = style?.letters, !letters.isEmpty { return letters }
-        return name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "·"
-    }
+    private var glyph: String { ProfileAvatarStyle.glyph(for: name, style: style) }
+
 }
 
 /// A profile's tags as small chips, at most `limit` and "+N" for the rest — and only as many whole

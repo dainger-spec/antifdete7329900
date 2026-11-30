@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=16
+TOOLS_VERSION=18
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -166,7 +166,9 @@ fi
 revision="" timezone="" language="" locale="" hostname="" start_url="" computer="" appearance="" accent="" open_safari=1
 wallpaper=0 hours="" first_weekday="" dock_position="" dock_autohide="" dock_size="" scrollbars=""
 start_url_2="" start_url_3="" start_url_4="" start_url_5="" start_url_6="" keyboard="" browser_mode=0
-clipboard_import=0
+clipboard_import=0 clipboard_sync=0
+file_transfer=0
+transfer_mounted=0
 settings="$share/lumen-settings.env"
 if [ -n "$share" ] && [ -f "$settings" ] && [ ! -L "$settings" ]; then
   revision="$(value LUMEN_REVISION "$settings")"
@@ -193,7 +195,9 @@ if [ -n "$share" ] && [ -f "$settings" ] && [ ! -L "$settings" ]; then
   start_url_6="$(value LUMEN_START_URL_6 "$settings")"
   keyboard="$(value LUMEN_KEYBOARD "$settings")"
   browser_mode="$(value LUMEN_BROWSER_MODE "$settings")"
+  file_transfer="$(value LUMEN_FILE_TRANSFER "$settings")"
   clipboard_import="$(value LUMEN_CLIPBOARD_IMPORT "$settings")"
+  clipboard_sync="$(value LUMEN_CLIPBOARD_SYNC "$settings")"
 fi
 only 'A-Za-z0-9' "$revision" || revision=""
 only 'A-Za-z0-9_+/-' "$timezone" || timezone=""
@@ -308,6 +312,7 @@ write_status() {
   [ -n "$safari_version" ] \
     || safari_version="$(/usr/bin/defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString 2>/dev/null)"
   {
+    [ "$transfer_mounted" = 0 ] || printf 'LUMEN_FILES_READY=1\n'
     printf 'LUMEN_TOOLS_VERSION=%s\n' "$TOOLS_VERSION"
     printf 'LUMEN_MACOS_VERSION=%s\n' "$macos_version"
     printf 'LUMEN_MACOS_BUILD=%s\n' "$macos_build"
@@ -466,6 +471,48 @@ set_keyboard() {
 
 # The person's side — the language Safari tells sites, and Safari itself — once someone is signed
 # in (automatic sign-in: at once; otherwise when the person has typed the password).
+# The two transfer folders belong to this machine and are presented only when enabled.
+# Finder shortcuts are created as the signed-in user, never by root in a user's home.
+setup_file_transfer() {
+  transfer_volume="$share"
+  marker=/usr/local/lumen/.file-transfer-enabled
+  [ "$file_transfer" = 1 ] || [ -f "$marker" ] || return 0
+  if [ "$file_transfer" = 1 ]; then
+    for folder in "From Mac" "To Mac"; do
+      [ -d "$transfer_volume/$folder" ] && [ ! -L "$transfer_volume/$folder" ] || return 1
+    done
+    : > "$marker"
+  fi
+  as_user /usr/bin/perl -e '
+    use strict;
+    my ($volume, $enabled, $language) = @ARGV;
+    my $desktop = (getpwuid($<))[7] . "/Desktop";
+    my @names = ("From Mac", "To Mac");
+    my @ru = ("Файлы с Mac", "На Mac");
+    for my $i (0, 1) {
+      my $target = "$volume/$names[$i]";
+      my $chosen = $language =~ /^ru(?:-|$)/i ? $ru[$i] : $names[$i];
+      for my $base ($names[$i], $ru[$i]) {
+        my $wanted = $enabled eq "1" && $base eq $chosen;
+        my $free;
+        my $found = 0;
+        for my $n (1..99) {
+          my $link = "$desktop/$base" . ($n == 1 ? "" : " ($n)");
+          if ((readlink($link) // "") eq $target) {
+            if ($wanted) { $found = 1; last; }
+            unlink $link;
+          } elsif ($wanted && !defined($free) && !-e $link && !-l $link) {
+            $free = $link;
+          }
+        }
+        if ($wanted && !$found) {
+          defined($free) && symlink($target, $free) or exit 1;
+        }
+      }
+    }
+  ' "$transfer_volume" "$file_transfer" "${language:-${language_now:-}}" || return 1
+  if [ "$file_transfer" = 1 ]; then transfer_mounted=1; else /bin/rm -f "$marker"; fi
+}
 user_done=0
 apply_for_user() {
   user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null)"
@@ -602,6 +649,7 @@ apply_for_user() {
       as_user /usr/bin/open -a Safari 2>/dev/null
     fi
   fi
+  setup_file_transfer
   stage=ready
   write_status "$revision"
   user_done=1
@@ -674,8 +722,11 @@ receive_clipboard() {
       const id = value.slice(0, 36)
       if (!/^[A-F0-9]{8}(-[A-F0-9]{4}){3}-[A-F0-9]{12}$/.test(id) || id === args[0]) return ""
       const board = $.NSPasteboard.generalPasteboard
+      const item = $.NSPasteboardItem.alloc.init
+      if (!item.setStringForType($(value.slice(37)), $.NSPasteboardTypeString) ||
+          !item.setStringForType($(id), $("io.lumenbrowser.vm-clipboard-origin"))) return ""
       board.prepareForNewContentsWithOptions($.NSPasteboardContentsCurrentHostOnly)
-      return board.setStringForType($(value.slice(37)), $.NSPasteboardTypeString) ? id : ""
+      return board.writeObjects($.NSArray.arrayWithObject(item)) ? id : ""
     }
   ' "$last_clipboard_id" 2>/dev/null)"
   if [ "${#transfer}" -eq 36 ] && only 'A-F0-9-' "$transfer"; then
@@ -695,14 +746,66 @@ receive_clipboard() {
   ' "$share" "$pending_clipboard_receipt" && pending_clipboard_receipt=""
 }
 
+# One observer in the signed-in GUI session. Only a new user copy is exported. Imported
+# items carry our origin type, so they cannot echo. The host renews its grant at each start.
+watch_guest_clipboard() {
+  umask 077
+  as_user /usr/bin/osascript -l JavaScript - "$share" "$$" <<'LUMEN_CLIPBOARD_JS'
+ObjC.import("AppKit")
+ObjC.bindFunction("open", ["int", ["string", "int"]])
+ObjC.bindFunction("getpgid", ["int", ["int"]])
+
+function sessionAt(path) {
+    const fd = $.open(path, 0x104) // Darwin O_NOFOLLOW | O_NONBLOCK
+    if (fd < 0) return null
+    const file = $.NSFileHandle.alloc.initWithFileDescriptorCloseOnDealloc(fd, true)
+    try {
+        const data = file.readDataOfLength(37)
+        if (Number(data.length) !== 36) return null
+        const id = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding))
+        return /^[A-F0-9]{8}(-[A-F0-9]{4}){3}-[A-F0-9]{12}$/.test(id) ? id : null
+    } finally { file.closeFile }
+}
+
+function run(args) {
+    const board = $.NSPasteboard.generalPasteboard
+    const blocked = $(["public.file-url", "org.nspasteboard.ConcealedType",
+                       "org.nspasteboard.TransientType", "io.lumenbrowser.vm-clipboard-origin"])
+    const path = args[0] + "/lumen-clipboard-from-guest"
+    let previous = board.changeCount
+    let expires = 0
+    while ($.getpgid(Number(args[1])) >= 0) {
+        $.NSThread.sleepForTimeInterval(0.2)
+        try {
+            const change = board.changeCount
+            if (change === previous && (!expires || Date.now() < expires)) continue
+            if (expires) {
+                $.NSFileManager.defaultManager.removeItemAtPathError($(path), null)
+                expires = 0
+            }
+            if (change === previous) continue
+            previous = change
+            const session = sessionAt(args[0] + "/lumen-clipboard-session")
+            if (!session || !board.availableTypeFromArray(blocked).isNil()) continue
+            const text = board.stringForType($.NSPasteboardTypeString)
+            if (text.isNil() || Number(text.length) === 0 || Number(text.length) > 65536 ||
+                text.lengthOfBytesUsingEncoding($.NSUTF8StringEncoding) > 65536 || board.changeCount !== change) continue
+            const data = $(session + "\n" + ObjC.unwrap(text)).dataUsingEncoding($.NSUTF8StringEncoding)
+            if (data.writeToFileOptionsError($(path), $.NSDataWritingAtomic, null)) expires = Date.now() + 10000
+        } catch (_) {
+            // The pasteboard provider or the private share can disappear during a copy.
+        }
+    }
+}
+LUMEN_CLIPBOARD_JS
+}
+
+clipboard_watcher=""
 write_status ""
 ticks=0
 woke_word=""
 while :; do
   [ "$user_done" = 1 ] || apply_for_user
-  if [ "$clipboard_import" = 1 ] && [ "$user_done" = 1 ] && [ -n "$share" ] && [ -f "$share/lumen-clipboard" ]; then
-    receive_clipboard
-  fi
   # Lumen woke this machine from a saved state (it leaves a word of its own in the shared folder
   # each time): this script went on where it was, and so did the clock — at the moment the
   # machine was put to sleep. The time is asked for; the machine's network answers with the
@@ -749,5 +852,18 @@ while :; do
     screen_asked=0
     [ "$screen_asleep" = 0 ] || wake_screen
   fi
-  if [ "$screen_asleep" = 1 ]; then /bin/sleep 1; else /bin/sleep 2; fi
+  if [ "$clipboard_import" = 1 ] && [ "$user_done" = 1 ] && [ -n "$share" ]; then
+    if [ "$clipboard_sync" = 1 ] && { [ -z "$clipboard_watcher" ] || ! kill -0 "$clipboard_watcher" 2>/dev/null; }; then
+      watch_guest_clipboard >/dev/null 2>&1 &
+      clipboard_watcher=$!
+    fi
+    # Look for new text during the existing wait, without speeding up the rest of the guest loop.
+    polls=8
+    [ "$screen_asleep" != 1 ] || polls=4
+    while [ "$polls" -gt 0 ]; do
+      if [ -f "$share/lumen-clipboard" ]; then receive_clipboard; fi
+      /bin/sleep 0.25
+      polls=$((polls - 1))
+    done
+  elif [ "$screen_asleep" = 1 ]; then /bin/sleep 1; else /bin/sleep 2; fi
 done

@@ -305,6 +305,19 @@ enum UISnapshots {
         // The update's windows alone, for a quick look (a scratch run of CI): PB_SNAPSHOTS_ONLY=updates.
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "updates" { return await updateWindows(into: folder) }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-tools" { return await guestToolsNotice(into: folder) }
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-onboarding" {
+            return await machineOnboarding(into: folder)
+        }
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-list" {
+            var failures = await machinesList(into: folder)
+            failures += await Shot(name: "vm-clipboard-setting", size: CGSize(width: 570, height: 110), titled: false) {
+                EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: .constant(false))
+                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.surface)
+            }.capture(into: folder)
+            return failures
+        }
         let rows = sampleRows()
         let clicks = ClickLog()
         var actions = ProfileActions()
@@ -1360,6 +1373,125 @@ enum UISnapshots {
         }.capture(into: folder)
     }
 
+    /// Focused review of the first-launch guide and selection in the two lists. The VM
+    /// screen reads real profiles from a disposable vault; no guest is booted.
+    private static func machineOnboarding(into folder: URL) async -> Int {
+        let guide = MachineSetupGuide(texts: MachineSetupGuide.texts(localize: L))
+        var problems = await Shot(name: "vm-setup-guide-full", size: CGSize(width: MachineSetupGuide.width, height: 1230), titled: false) {
+            guide
+        }.capture(into: folder)
+        problems += await Shot(name: "vm-setup-guide-top", size: CGSize(width: MachineSetupGuide.width, height: 540), titled: false) {
+            guide
+        }.capture(into: folder) { window in
+            @MainActor func scrollView(in view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView { return scroll }
+                return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+            }
+            guard let host = window.contentView, let scroll = scrollView(in: host), let document = scroll.documentView,
+                  document.bounds.height > scroll.contentSize.height else { print("FAIL guide does not scroll"); return 1 }
+            let clip = scroll.contentView
+            clip.scroll(to: NSPoint(x: 0, y: document.bounds.height - clip.bounds.height))
+            scroll.reflectScrolledClipView(clip)
+            try? await Task.sleep(for: .milliseconds(300))
+            guard scroll.documentVisibleRect.maxY >= document.bounds.maxY - 1 else { print("FAIL end of guide unreachable"); return 1 }
+            return capture(window, name: "vm-setup-guide-end", into: folder)
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-inspector-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let vault = try MasterVault.create(in: root, password: "snapshots", iterations: 10_000)
+            problems += try await profileEmoji(into: folder, vault: vault)
+            let library = VMLibrary(root: root.appendingPathComponent("machines-preview"))
+            let base = library.base
+            try FileManager.default.createDirectory(at: base.directory, withIntermediateDirectories: true)
+            for url in [base.disk, base.auxiliaryStorage, base.hardwareModel, base.machineIdentifier] { try Data().write(to: url) }
+            try library.saveBaseInfo(.init(stage: .ready, version: "26.1", build: "preview", toolsVersion: VMGuestTools.version))
+            let entry = sampleProxyEntries()[0]
+            try ProxyList(entries: [entry]).save(to: vault)
+            let proxies = ProxyListModel(vault: vault) { print("FAIL preview proxy list: \($0)") }
+            let center = VMCenter(vault: vault, library: library) { print("FAIL preview VM list: \($0)") }
+            var first = VMProfile(name: "Studio", proxy: entry.proxy, countryCode: "DE", memoryGB: 6)
+            first.createdAt = Date().addingTimeInterval(-9 * 86400)
+            first.lastLaunchedAt = Date().addingTimeInterval(-3600)
+            first.notes = String(repeating: "Каталог для команды. Сначала проверить фотографии, затем обновить описания. ", count: 4) // l10n: not text
+            for profile in [first, VMProfile(name: "Design"), VMProfile(name: "Archive")] { try center.save(profile) } // l10n: not text
+            let license = LicenseModel(preview: AccountRecord(), state: nil, configuration: nil)
+            for width in [ProfilesScreen.sidebarWidth + 1040, ProfilesScreen.minimumWindowWidth] {
+                let size = CGSize(width: width, height: 700)
+                problems += await Shot(name: "vm-selection-empty-\(Int(width))", size: size, edges: true) {
+                    ProfilesPreview(rows: sampleRows(), section: .virtualMachines, virtualMachines: AnyView(
+                        VirtualMachinesScreen(center: center, license: license, proxyList: proxies, openAccount: {})))
+                }.capture(into: folder) { window in
+                    window.makeKeyAndOrderFront(nil)
+                    try? await Task.sleep(for: .milliseconds(200))
+                    click(window, at: CGPoint(x: ProfilesScreen.sidebarWidth + 120, y: size.height - ProfilesScreen.headerTop - ProfilesScreen.headerHeight - 42))
+                    try? await Task.sleep(for: .milliseconds(400))
+                    var issues = capture(window, name: "vm-selection-\(Int(width))", into: folder)
+                    if width > ProfilesScreen.minimumWindowWidth {
+                        click(window, at: CGPoint(x: width - 50, y: size.height - ProfilesScreen.inspectorTop - 243))
+                        try? await Task.sleep(for: .milliseconds(380))
+                        issues += capture(window, name: "vm-note-expanded", into: folder)
+                        click(window, at: CGPoint(x: ProfilesScreen.sidebarWidth + 120, y: size.height - 225))
+                        try? await Task.sleep(for: .milliseconds(300))
+                        issues += capture(window, name: "vm-selection-direct", into: folder)
+                        click(window, at: CGPoint(x: width - 38, y: size.height - ProfilesScreen.inspectorTop - 34))
+                        try? await Task.sleep(for: .milliseconds(300))
+                        issues += capture(window, name: "vm-selection-closed", into: folder)
+                    }
+                    return issues
+                }
+            }
+        } catch {
+            print("FAIL VM inspector sample: \(error)")
+            problems += 1
+        }
+        return problems
+    }
+
+    /// Exercise the same picker, draft and encrypted settings as profile creation. Some palette
+    /// entries (flags, keycaps, joined emoji) contain several Unicode scalars in a single character.
+    private static func profileEmoji(into folder: URL, vault: UnlockedVault) async throws -> Int {
+        let repository = try ProfileRepository(vault: vault)
+        var draft = ProfileDraft()
+        draft.name = "Studio" // l10n: not text
+        let profileID = UUID()
+        let developer = "🧑‍💻"
+        var problems = await Shot(name: "profile-emoji-picker", size: CGSize(width: 620, height: 440), titled: false) {
+            AvatarGlyphPicker(draft: Binding(get: { draft }, set: { draft = $0 }), avatarID: profileID, sectionKey: "faces")
+        }.capture(into: folder) { window in
+            click(window, at: CGPoint(x: 526, y: 440 - 146))
+            try? await Task.sleep(for: .milliseconds(250))
+            guard draft.avatarLetters == developer else { print("FAIL choosing joined emoji"); return 1 }
+            return 0
+        }
+        let profile = try repository.create(name: draft.name, configuration: draft.makeConfiguration())
+        let saved = try repository.loadConfiguration(profile.id)
+        guard saved.avatar?.letters == developer else { print("FAIL saving the chosen emoji"); return problems + 1 }
+
+        var rows = sampleRows()
+        for i in rows.indices { rows[i].name = String(format: L("editor.defaultName"), i + 1) }
+        rows[0].avatar = .init(letters: "🦊")
+        rows[1].avatar = .init(letters: "🇩🇪")
+        rows[2].avatar = saved.avatar
+        rows[3].avatar = .init(letters: "€")
+        rows[4].avatar = .init(letters: "1️⃣")
+        problems += await Shot(name: "profile-avatars", size: CGSize(width: 1450, height: 680), edges: true) {
+            ProfilesPreview(rows: rows, showsInspector: true, selected: [rows[2].id])
+        }.capture(into: folder)
+        let choices = AvatarGlyphSection.all.flatMap(\.glyphs)
+        for item in choices {
+            draft.avatarLetters = item.glyph
+            try repository.saveConfiguration(draft.makeConfiguration(), for: profile.id)
+            let reread = try repository.loadConfiguration(profile.id)
+            if ProfileAvatarStyle.glyph(for: profile.name, style: reread.avatar) != item.glyph {
+                print("FAIL avatar round trip: \(item.name)")
+                problems += 1
+            }
+        }
+        if problems == 0 { print("PASS picker, creation and all \(choices.count) avatar choices") }
+        return problems
+    }
+
     private static func proxyList(into folder: URL) async -> Int {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pb-snapshots-proxies-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2401,6 +2533,7 @@ private struct ProfilesPreview: View {
     var section: ProfilesSection = .profiles
     var proxyCount: Int? = 9
     var proxies: AnyView?
+    var virtualMachines: AnyView?
     var indexNotice: AppModel.IndexNotice?
     var keptDeleted: [ProfileRepository.KeptDeletedProfile] = []
     var showsInspector = false
@@ -2417,7 +2550,7 @@ private struct ProfilesPreview: View {
 
     var body: some View {
         ProfilesScreen(rows: rows, isWorking: isWorking, sync: sync, filter: $filter, search: $search, actions: actions,
-                       section: .constant(section), proxyCount: proxyCount, proxies: proxies, indexNotice: indexNotice,
+                       section: .constant(section), proxyCount: proxyCount, proxies: proxies, virtualMachines: virtualMachines, indexNotice: indexNotice,
                        keptDeleted: keptDeleted, showsInspector: .constant(showsInspector), order: .constant(order),
                        inspectorInfo: inspectorInfo,
                        guardReady: true, initialSelection: selected, initialBannersExpanded: bannersExpanded,

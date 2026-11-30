@@ -112,6 +112,9 @@ enum MachineConfiguration {
         let tools = VZVirtioFileSystemDeviceConfiguration(tag: VMGuestSettings.toolsShareTag)
         tools.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: files.tools, readOnly: true))
         configuration.directorySharingDevices = [share, tools]
+        if request.mode == .run {
+            try VMFileTransfer.configure(files, enabled: request.transfersFiles == true)
+        }
         return configuration
     }
 }

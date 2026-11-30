@@ -61,6 +61,9 @@ public struct VMLibrary: Equatable, Sendable {
         public var hardwareModel: URL { directory.appendingPathComponent("hardware-model.bin") }
         public var machineIdentifier: URL { directory.appendingPathComponent("machine-id.bin") }
         public var share: URL { directory.appendingPathComponent("share", isDirectory: true) }
+        public var transferDirectory: URL { directory.appendingPathComponent("transfer", isDirectory: true) }
+        public var filesToGuest: URL { share.appendingPathComponent("From Mac", isDirectory: true) }
+        public var filesFromGuest: URL { share.appendingPathComponent("To Mac", isDirectory: true) }
         public var settings: URL { share.appendingPathComponent(VMGuestSettings.fileName) }
         public var status: URL { share.appendingPathComponent(VMGuestSettings.statusFileName) }
         /// The helper's word to the guest that its display may sleep (`VMScreenSleep`), there only
@@ -278,9 +281,11 @@ public enum VMSetupState: Equatable, Sendable {
 /// sight a while, `VMScreenSleep`), and woken when the word is gone — only where the person's
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
-    public static let version = 16
+    public static let version = 18
+    public static let fileTransferFrom = 18
     /// The first guest tools that accept a text transfer from the host.
     public static let clipboardImportFrom = 15
+    public static let clipboardExportFrom = 17
     /// The first tools whose script says which step it is at and when the settings are in.
     public static let saysWhenReady = 13
     /// From this version on an installed boot script takes a newer copy of itself at a machine's

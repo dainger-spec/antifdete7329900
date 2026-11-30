@@ -1,9 +1,12 @@
 import Foundation
 import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
 @testable import BrowserCore
 
 final class VMClipboardTransferTests: XCTestCase {
-    func testOnlyThePasteboardVersionSelectedByTheUserIsReadAndTransferred() throws {
+    func testOnlyAStablePasteboardRevisionIsReadAndTransferred() throws {
         var revision = 7
         let selected = revision
         let original = try VMClipboardTransfer.selectedText(at: selected, changeCount: { revision }) { "chosen" }
@@ -20,24 +23,152 @@ final class VMClipboardTransferTests: XCTestCase {
 
     func testCreationMigrationDuplicationAndLaunchRequireOptIn() throws {
         var profile = VMProfile(name: "Test")
-        XCTAssertFalse(profile.allowsClipboardImport)
-        profile.allowsClipboardImport = true
+        XCTAssertFalse(profile.sharesClipboard)
+        profile.sharesClipboard = true
         let data = try JSONCoding.encoder.encode(profile)
-        XCTAssertTrue(try JSONCoding.decoder.decode(VMProfile.self, from: data).allowsClipboardImport)
+        XCTAssertTrue(try JSONCoding.decoder.decode(VMProfile.self, from: data).sharesClipboard)
         var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        legacy.removeValue(forKey: "allowsClipboardImport")
+        legacy.removeValue(forKey: "sharesClipboard")
+        legacy["allowsClipboardImport"] = true // An earlier per-click grant is not an automatic grant.
         let old = try JSONCoding.decoder.decode(VMProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
-        XCTAssertFalse(old.allowsClipboardImport)
-        XCTAssertFalse(profile.duplicate(named: "Copy").allowsClipboardImport)
+        XCTAssertFalse(old.sharesClipboard)
+        XCTAssertFalse(profile.duplicate(named: "Copy").sharesClipboard)
 
         let library = VMLibrary(root: FileManager.default.temporaryDirectory)
         let enabled = VMHelperRequest.run(profile: profile, library: library, hostCores: 8, texts: [:])
         let disabled = VMHelperRequest.run(profile: old, library: library, hostCores: 8, texts: [:])
-        XCTAssertEqual(try VMHelperRequest.parse(enabled.line()).allowsClipboardImport, true)
-        XCTAssertNil(disabled.allowsClipboardImport)
+        XCTAssertEqual(try VMHelperRequest.parse(enabled.line()).sharesClipboard, true)
+        XCTAssertNil(disabled.sharesClipboard)
         XCTAssertNotEqual(enabled.stateStamp, disabled.stateStamp)
         XCTAssertTrue(VMGuestSettings(profile: profile).text.contains("LUMEN_CLIPBOARD_IMPORT=1\n"))
+        XCTAssertTrue(VMGuestSettings(profile: profile).text.contains("LUMEN_CLIPBOARD_SYNC=1\n"))
         XCTAssertFalse(VMGuestSettings(profile: old).text.contains("CLIPBOARD"))
+    }
+
+    func testAutomaticSyncCoalescesEditsAndCleansUpAfterReceiptOrTimeout() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let files = VMLibrary(root: root).machine(for: UUID())
+        try fm.createDirectory(at: files.share, withIntermediateDirectories: true)
+        let transfer = VMClipboardTransfer(files: files)
+        var sync = VMClipboardSync(transfer: transfer)
+        let offer = files.share.appendingPathComponent("lumen-clipboard")
+        let receipt = files.share.appendingPathComponent("lumen-clipboard-receipt")
+
+        try sync.copy(at: 4, now: 1, changeCount: { 4 }, read: { "first" })
+        let oldID = try String(contentsOf: offer, encoding: .utf8).prefix(36)
+        try sync.retireOffer(for: 5, now: 2)
+        try sync.copy(at: 5, now: 2, changeCount: { 5 }, read: { "вторая строка\n🙂" })
+        let current = try String(contentsOf: offer, encoding: .utf8)
+        XCTAssertTrue(current.hasSuffix("\nвторая строка\n🙂"))
+        try Data(oldID.utf8).write(to: receipt)
+        try sync.retireOffer(for: 5, now: 3)
+        XCTAssertTrue(fm.fileExists(atPath: offer.path))
+        try Data(current.prefix(36).utf8).write(to: receipt)
+        try sync.retireOffer(for: 5, now: 4)
+        XCTAssertFalse(fm.fileExists(atPath: offer.path))
+        try sync.copy(at: 5, now: 5, changeCount: { 5 }, read: { XCTFail("Guest-local copies must survive"); return nil })
+
+        try sync.copy(at: 6, now: 6, changeCount: { 7 }, read: { XCTFail("Revision changed"); return nil })
+        XCTAssertTrue(sync.needsText(at: 7))
+        try sync.copy(at: 7, now: 7, changeCount: { 7 }, read: { "third" })
+        try sync.retireOffer(for: 7, now: 18)
+        XCTAssertFalse(fm.fileExists(atPath: offer.path))
+        try sync.copy(at: 8, now: 19, changeCount: { 8 }, read: { nil })
+        XCTAssertFalse(sync.needsText(at: 8))
+        try sync.copy(at: 9, now: 20, changeCount: { 9 }, read: { String(repeating: "x", count: VMClipboardTransfer.maximumBytes + 1) })
+        XCTAssertFalse(fm.fileExists(atPath: offer.path))
+    }
+
+    #if canImport(AppKit)
+    /// Run the shipped guest observer with a private macOS pasteboard. JXA bridges NSUInteger
+    /// values differently from Swift, so the live runtime matters here.
+    func testGuestObserverExportsNewPlainTextAndSkipsMarkedCopies() throws {
+        let files = VMLibrary.MachineFiles(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let fm = FileManager.default
+        try fm.createDirectory(at: files.share, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: files.directory) }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/VMGuest/lumen-guest.sh")
+        let shell = try String(contentsOf: source, encoding: .utf8)
+        let start = try XCTUnwrap(shell.range(of: "<<'LUMEN_CLIPBOARD_JS'\n")).upperBound
+        let end = try XCTUnwrap(shell[start...].range(of: "\nLUMEN_CLIPBOARD_JS")).lowerBound
+        let observer = String(shell[start..<end]).replacingOccurrences(of: "$.NSPasteboard.generalPasteboard",
+                                                                      with: "$.NSPasteboard.pasteboardWithName($(args[2]))")
+        let script = files.directory.appendingPathComponent("observer.js")
+        try Data(observer.utf8).write(to: script)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let transfer = VMClipboardTransfer(files: files)
+        let session = UUID()
+        try transfer.enableGuestCopies(session: session)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        child.arguments = ["-l", "JavaScript", script.path, files.share.path,
+                           String(ProcessInfo.processInfo.processIdentifier), board.name.rawValue]
+        try child.run()
+        defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+
+        let text = "Гость → Mac\nsecond line"
+        let limit = Date().addingTimeInterval(8)
+        var received: String?
+        repeat {
+            board.clearContents()
+            XCTAssertTrue(board.setString(text, forType: .string))
+            Thread.sleep(forTimeInterval: 0.35)
+            received = transfer.takeGuestCopy(session: session)
+        } while received == nil && child.isRunning && Date() < limit
+        XCTAssertEqual(received, text)
+        for type in ["io.lumenbrowser.vm-clipboard-origin", "org.nspasteboard.ConcealedType",
+                     "org.nspasteboard.TransientType", "public.file-url"] {
+            let item = NSPasteboardItem()
+            item.setString("skip", forType: .string)
+            item.setString("marked", forType: .init(type))
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+            Thread.sleep(forTimeInterval: 0.45)
+            XCTAssertNil(transfer.takeGuestCopy(session: session), type)
+        }
+        XCTAssertTrue(child.isRunning)
+    }
+    #endif
+
+    func testGuestCopiesBelongToOneSessionAndAreConsumedOnlyOnce() throws {
+        let fm = FileManager.default
+        let files = VMLibrary.MachineFiles(directory: fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        try fm.createDirectory(at: files.share, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: files.directory) }
+        let transfer = VMClipboardTransfer(files: files)
+        let grant = files.share.appendingPathComponent("lumen-clipboard-session")
+        let offer = files.share.appendingPathComponent("lumen-clipboard-from-guest")
+        let session = UUID()
+        try transfer.enableGuestCopies(session: session)
+        XCTAssertEqual(try String(contentsOf: grant, encoding: .utf8), session.uuidString)
+
+        func send(_ text: String, from id: UUID) throws {
+            try Data((id.uuidString + "\n" + text).utf8).write(to: offer, options: .atomic)
+        }
+        let text = "Первая строка\n第二行 🌓\n"
+        try send(text, from: UUID())
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        try send(text, from: session)
+        XCTAssertEqual(transfer.takeGuestCopy(session: session), text)
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        try send("", from: session)
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        try send(String(repeating: "я", count: VMClipboardTransfer.maximumBytes / 2 + 1), from: session)
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        try Data([0xFF]).write(to: offer)
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        let target = files.directory.appendingPathComponent("outside-share")
+        try Data("untouched".utf8).write(to: target)
+        try fm.createSymbolicLink(at: offer, withDestinationURL: target)
+        XCTAssertNil(transfer.takeGuestCopy(session: session))
+        try transfer.discard()
+        XCTAssertFalse(fm.fileExists(atPath: offer.path))
+        XCTAssertFalse(fm.fileExists(atPath: grant.path))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "untouched")
     }
 
     func testOneOfferIsPrivateBoundedAndAcknowledgedOnlyByItsMachine() throws {

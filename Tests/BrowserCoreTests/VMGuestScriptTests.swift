@@ -162,6 +162,7 @@ final class VMGuestScriptTests: XCTestCase {
                               ("/var/run/lumen-share", root.appendingPathComponent("run").path), ("/var/run/lumen-tools", tools.path)] {
             text = text.replacingOccurrences(of: place, with: mine)
         }
+        text = text.replacingOccurrences(of: #"(getpwuid($<))[7] . "/Desktop""#, with: "\"" + root.appendingPathComponent("Desktop").path + "\"")
         let pattern = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_./$-])/(?:usr/bin|usr/sbin|bin|sbin)/([A-Za-z_]+)"#)
         let range = NSRange(text.startIndex..., in: text)
         var called: Set<String> = []
@@ -228,6 +229,34 @@ final class VMGuestScriptTests: XCTestCase {
     }
 
     // MARK: - What a profile's settings do
+
+    func testFileExchangeMountAndDesktopLinksFollowOptInAndLanguage() throws {
+        let mount = share
+        let desktop = root.appendingPathComponent("Desktop")
+        for directory in [desktop, mount.appendingPathComponent("From Mac"), mount.appendingPathComponent("To Mac")] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        var profile = VMProfile(name: "Files", language: "ru-RU", localeFollowsProxy: false)
+        profile.transfersFiles = true
+        _ = try boot(settings: VMGuestSettings(profile: profile).text)
+        XCTAssertTrue(status().filesReady)
+        let incoming = desktop.appendingPathComponent("Файлы с Mac")
+        let outgoing = desktop.appendingPathComponent("На Mac")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: incoming.path), mount.appendingPathComponent("From Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: outgoing.path), mount.appendingPathComponent("To Mac").path)
+        try FileManager.default.removeItem(at: incoming)
+        try Data("keep".utf8).write(to: incoming)
+        _ = try boot(settings: VMGuestSettings(profile: profile).text)
+        let alternate = desktop.appendingPathComponent("Файлы с Mac (2)")
+        XCTAssertTrue(status().filesReady)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alternate.path), mount.appendingPathComponent("From Mac").path)
+        profile.transfersFiles = false
+        _ = try boot(settings: VMGuestSettings(profile: profile).text)
+        XCTAssertFalse(status().filesReady)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: alternate.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outgoing.path))
+        XCTAssertEqual(try String(contentsOf: incoming, encoding: .utf8), "keep")
+    }
 
     func testEverySettingBecomesTheCommandThatSetsIt() throws {
         let profile = VMProfile(name: "Vienna", timeZoneIdentifier: "Europe/Berlin", language: "de-DE", localeFollowsProxy: false,
@@ -996,7 +1025,7 @@ final class VMGuestScriptTests: XCTestCase {
             exec /usr/bin/perl "$@"
 
             """.utf8).write(to: root.appendingPathComponent("bin/perl"))
-        profile.allowsClipboardImport = true
+        profile.sharesClipboard = true
         let run = try boot(settings: VMGuestSettings(profile: profile).text, environment: ["SLEEPS_BEFORE_SHUTDOWN": "3"])
         XCTAssertEqual(run.status, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: firstAttempt))

@@ -1,7 +1,7 @@
 import BrowserCore
 import SwiftUI
 
-/// One thing a profile's circle can show instead of the first letter of its name: an emoji or a
+/// One thing a profile’s avatar can show instead of the first letter of its name: an emoji or a
 /// currency's sign.
 ///
 /// No company is among them, neither by its logo nor by its letters (the owner, 12 November: a
@@ -120,8 +120,8 @@ struct AvatarGlyphSection: Identifiable, Equatable {
 }
 
 /// The choice itself: the sections on the left, the chosen one's glyphs on the right. A click puts
-/// the glyph in the profile's circle — and, for a sign that has one, its colour — and the window
-/// stays, so several can be tried; the circle above the form shows the result at once.
+/// the glyph in the profile’s avatar — and, for a sign that has one, its colour — and the window
+/// stays, so several can be tried; the avatar above the form shows the result at once.
 struct AvatarGlyphPicker: View {
     @Binding var draft: ProfileDraft
     let avatarID: UUID
@@ -196,14 +196,14 @@ struct AvatarGlyphPicker: View {
         }
     }
 
-    /// Emoji and signs: a grid of circles, each with its name under the pointer.
+    /// Emoji and signs: a grid of avatars, each with its name under the pointer.
     private var grid: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.fixed(42), spacing: 8), count: 8), alignment: .leading, spacing: 8) {
             ForEach(section.glyphs) { item in
                 Button {
                     choose(item)
                 } label: {
-                    circle(item, size: 38)
+                    avatar(item, size: 38)
                         .frame(width: 42, height: 42)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(isChosen(item) ? Theme.rowSelected : Color.clear))
@@ -219,8 +219,8 @@ struct AvatarGlyphPicker: View {
         }
     }
 
-    /// The glyph as a profile's circle shows it: in its own colour, or the one the profile has.
-    private func circle(_ item: AvatarGlyph, size: CGFloat) -> some View {
+    /// The glyph as a profile’s avatar shows it: in its own colour, or the one the profile has.
+    private func avatar(_ item: AvatarGlyph, size: CGFloat) -> some View {
         ProfileAvatar(name: item.name, id: avatarID, size: size,
                       style: ProfileAvatarStyle(color: item.color ?? draft.avatarColor, letters: item.glyph))
     }
