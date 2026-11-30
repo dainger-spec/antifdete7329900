@@ -593,7 +593,8 @@ final class VMGuestScriptTests: XCTestCase {
             : > '\(request.path)'
             [ "$#" = 9 ] && [ "$1 $2 $3 $4 $5 $6 $7" = '-S -o root -g wheel -m 755' ] || exit 2
             [ "$8" = '\(supplied.path)' ] && [ "$9" = '\(installed.path)' ] || exit 3
-            exec /usr/bin/install -S -m 755 "$8" "$9"
+            # The guest's BSD flags have been checked above. Copy the fixture on either CI host.
+            exec /usr/bin/install -m 755 "$8" "$9"
             """)
         func run(from directory: URL, authorized: Bool = false, mode: String = "0:drwxr-xr-x") throws -> Int32 {
             let file = directory.appendingPathComponent(name)
