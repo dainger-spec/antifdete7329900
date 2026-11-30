@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=18
+TOOLS_VERSION=19
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -475,32 +475,50 @@ set_keyboard() {
 # Finder shortcuts are created as the signed-in user, never by root in a user's home.
 setup_file_transfer() {
   transfer_volume="$share"
-  marker=/usr/local/lumen/.file-transfer-enabled
-  [ "$file_transfer" = 1 ] || [ -f "$marker" ] || return 0
   if [ "$file_transfer" = 1 ]; then
     for folder in "From Mac" "To Mac"; do
       [ -d "$transfer_volume/$folder" ] && [ ! -L "$transfer_volume/$folder" ] || return 1
     done
-    : > "$marker"
   fi
   as_user /usr/bin/perl -e '
     use strict;
-    my ($volume, $enabled, $language) = @ARGV;
-    my $desktop = (getpwuid($<))[7] . "/Desktop";
+    use Errno qw(EEXIST EACCES EPERM);
+    my ($volume, $enabled, $language, @mounts) = @ARGV;
+    my $home = (getpwuid($<))[7];
+    my $desktop = "$home/Desktop";
+    my $support = "$home/Library/Application Support";
+    my $bridge = "$support/Lumen File Exchange";
+    my $on = $enabled eq "1";
+    exit 0 if !$on && !-d $bridge;
+    if ($on && !mkdir($bridge, 0700)) { exit 1 unless $! == EEXIST; }
+    exit 1 unless -d $bridge && !-l $bridge && -o $bridge;
     my @names = ("From Mac", "To Mac");
     my @ru = ("Файлы с Mac", "На Mac");
     for my $i (0, 1) {
-      my $target = "$volume/$names[$i]";
+      # macOS can protect Desktop shortcuts from deletion by a background tool.
+      # Turn their destination into a read-only, guest-local folder when disconnected.
+      my $target = "$bridge/$names[$i]";
+      my $next = $on ? "$volume/$names[$i]" : "/var/empty";
+      my %legacy = map { ("$_/$names[$i]", 1) } @mounts;
+      my $prior = readlink($target);
+      if (!defined($prior)) {
+        symlink($next, $target) or exit 1;
+      } elsif ($prior ne $next) {
+        exit 1 unless $prior eq "/var/empty" || exists $legacy{$prior};
+        unlink($target) && symlink($next, $target) or exit 1;
+      }
       my $chosen = $language =~ /^ru(?:-|$)/i ? $ru[$i] : $names[$i];
       for my $base ($names[$i], $ru[$i]) {
-        my $wanted = $enabled eq "1" && $base eq $chosen;
+        my $wanted = $on && $base eq $chosen;
         my $free;
         my $found = 0;
         for my $n (1..99) {
           my $link = "$desktop/$base" . ($n == 1 ? "" : " ($n)");
-          if ((readlink($link) // "") eq $target) {
-            if ($wanted) { $found = 1; last; }
-            unlink $link;
+          my $previous = readlink($link);
+          if (defined($previous) && ($previous eq $target || exists $legacy{$previous})) {
+            if ($wanted && $previous eq $target && !$found) { $found = 1; next; }
+            if (unlink($link)) { $free //= $link if $wanted; }
+            elsif ($! != EACCES && $! != EPERM) { exit 1; }
           } elsif ($wanted && !defined($free) && !-e $link && !-l $link) {
             $free = $link;
           }
@@ -510,8 +528,8 @@ setup_file_transfer() {
         }
       }
     }
-  ' "$transfer_volume" "$file_transfer" "${language:-${language_now:-}}" || return 1
-  if [ "$file_transfer" = 1 ]; then transfer_mounted=1; else /bin/rm -f "$marker"; fi
+  ' "$transfer_volume" "$file_transfer" "${language:-${language_now:-}}" "$SHARE" "$SHARE 1" "$OWN_MOUNT" || return 1
+  if [ "$file_transfer" = 1 ]; then transfer_mounted=1; fi
 }
 user_done=0
 apply_for_user() {

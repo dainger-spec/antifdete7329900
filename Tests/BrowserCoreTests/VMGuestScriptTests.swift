@@ -162,7 +162,7 @@ final class VMGuestScriptTests: XCTestCase {
                               ("/var/run/lumen-share", root.appendingPathComponent("run").path), ("/var/run/lumen-tools", tools.path)] {
             text = text.replacingOccurrences(of: place, with: mine)
         }
-        text = text.replacingOccurrences(of: #"(getpwuid($<))[7] . "/Desktop""#, with: "\"" + root.appendingPathComponent("Desktop").path + "\"")
+        text = text.replacingOccurrences(of: "(getpwuid($<))[7]", with: "\"" + root.path + "\"")
         let pattern = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_./$-])/(?:usr/bin|usr/sbin|bin|sbin)/([A-Za-z_]+)"#)
         let range = NSRange(text.startIndex..., in: text)
         var called: Set<String> = []
@@ -233,7 +233,9 @@ final class VMGuestScriptTests: XCTestCase {
     func testFileExchangeMountAndDesktopLinksFollowOptInAndLanguage() throws {
         let mount = share
         let desktop = root.appendingPathComponent("Desktop")
-        for directory in [desktop, mount.appendingPathComponent("From Mac"), mount.appendingPathComponent("To Mac")] {
+        let support = root.appendingPathComponent("Library/Application Support")
+        let bridge = support.appendingPathComponent("Lumen File Exchange")
+        for directory in [desktop, support, mount.appendingPathComponent("From Mac"), mount.appendingPathComponent("To Mac")] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         var profile = VMProfile(name: "Files", language: "ru-RU", localeFollowsProxy: false)
@@ -242,20 +244,41 @@ final class VMGuestScriptTests: XCTestCase {
         XCTAssertTrue(status().filesReady)
         let incoming = desktop.appendingPathComponent("Файлы с Mac")
         let outgoing = desktop.appendingPathComponent("На Mac")
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: incoming.path), mount.appendingPathComponent("From Mac").path)
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: outgoing.path), mount.appendingPathComponent("To Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: incoming.path), bridge.appendingPathComponent("From Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: bridge.appendingPathComponent("From Mac").path), mount.appendingPathComponent("From Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: outgoing.path), bridge.appendingPathComponent("To Mac").path)
         try FileManager.default.removeItem(at: incoming)
         try Data("keep".utf8).write(to: incoming)
         _ = try boot(settings: VMGuestSettings(profile: profile).text)
         let alternate = desktop.appendingPathComponent("Файлы с Mac (2)")
         XCTAssertTrue(status().filesReady)
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alternate.path), mount.appendingPathComponent("From Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alternate.path), bridge.appendingPathComponent("From Mac").path)
+        // The same macOS share may get a different mount point at the next login.
+        try FileManager.default.removeItem(at: outgoing)
+        let previousMount = root.appendingPathComponent("run/To Mac")
+        try FileManager.default.createSymbolicLink(at: outgoing, withDestinationURL: previousMount)
+        let personalLink = desktop.appendingPathComponent("На Mac (2)")
+        try FileManager.default.createSymbolicLink(at: personalLink, withDestinationURL: incoming)
+        for folder in ["From Mac", "To Mac"] {
+            try FileManager.default.removeItem(at: mount.appendingPathComponent(folder))
+        }
         profile.transfersFiles = false
         _ = try boot(settings: VMGuestSettings(profile: profile).text)
         XCTAssertFalse(status().filesReady)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: alternate.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: outgoing.path))
+        // fileExists follows the link and would pass even for a broken shortcut.
+        XCTAssertThrowsError(try FileManager.default.destinationOfSymbolicLink(atPath: alternate.path))
+        XCTAssertThrowsError(try FileManager.default.destinationOfSymbolicLink(atPath: outgoing.path))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: personalLink.path), incoming.path)
+        for name in ["From Mac", "To Mac"] {
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: bridge.appendingPathComponent(name).path), "/var/empty")
+            try FileManager.default.createDirectory(at: mount.appendingPathComponent(name), withIntermediateDirectories: false)
+        }
         XCTAssertEqual(try String(contentsOf: incoming, encoding: .utf8), "keep")
+        profile.transfersFiles = true
+        _ = try boot(settings: VMGuestSettings(profile: profile).text)
+        XCTAssertTrue(status().filesReady)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alternate.path), bridge.appendingPathComponent("From Mac").path)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: bridge.appendingPathComponent("To Mac").path), mount.appendingPathComponent("To Mac").path)
     }
 
     func testEverySettingBecomesTheCommandThatSetsIt() throws {
