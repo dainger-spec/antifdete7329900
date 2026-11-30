@@ -87,7 +87,7 @@ enum LicenseText {
     /// `<тариф>`: the plan's name; an unknown plan as it came (§13).
     static func plan(_ plan: String) -> String {
         switch plan {
-        case "trial", "personal", "pro", "team": return L("license.plan.\(plan)")
+        case "trial", "personal", "pro", "team", "custom": return L("license.plan.\(plan)")
         default: return plan
         }
     }

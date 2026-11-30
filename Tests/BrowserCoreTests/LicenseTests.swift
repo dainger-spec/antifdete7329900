@@ -127,6 +127,18 @@ final class LicenseTests: XCTestCase {
         XCTAssertNotNil(check(try document(payload(["somethingNew": ["a": 1]]))).entitlement)
     }
 
+    func testSignedCustomPlanUsesItsPurchasedLimitsAndFeatures() throws {
+        let limits = ["profiles": 80, "devices": 1, "seats": 3, "syncBytes": 4 << 30]
+        let entitlement = try XCTUnwrap(check(try document(payload([
+            "plan": "custom", "limits": limits, "features": ["browse", "camera"]
+        ]))).entitlement)
+        XCTAssertEqual(entitlement.plan, "custom")
+        XCTAssertEqual(entitlement.limits, .init(profiles: 80, devices: 1, seats: 3, syncBytes: 4 << 30))
+        XCTAssertTrue(entitlement.allowsCamera)
+        XCTAssertFalse(entitlement.allowsVirtualMachines)
+        XCTAssertFalse(entitlement.allowsAutomation)
+    }
+
     func testAutomationOpensOnlyWithItsFeatureOnAnActiveLicense() throws {
         // Absent: off.
         XCTAssertFalse(try XCTUnwrap(check(try document(payload())).entitlement).allowsAutomation)

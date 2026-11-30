@@ -51,8 +51,10 @@ public struct Entitlement: Equatable, Sendable {
         public var devices: Int
         /// Places in the team, the owner's included (1 outside a team).
         public var seats: Int
+        public var syncBytes: Int64?
 
-        public init(profiles: Int, devices: Int, seats: Int) {
+        public init(profiles: Int, devices: Int, seats: Int, syncBytes: Int64? = nil) {
+            self.syncBytes = syncBytes
             self.profiles = profiles
             self.devices = devices
             self.seats = seats
@@ -307,11 +309,13 @@ public enum EntitlementVerifier {
             var profiles: Int?
             var devices: Int?
             var seats: Int?
+            var syncBytes: Int64?
 
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: Key.self)
                 profiles = try? container.decode(Int.self, forKey: Key("profiles"))
                 devices = try? container.decode(Int.self, forKey: Key("devices"))
+                syncBytes = try? container.decode(Int64.self, forKey: Key("syncBytes"))
                 seats = try? container.decode(Int.self, forKey: Key("seats"))
             }
         }
@@ -361,7 +365,7 @@ public enum EntitlementVerifier {
             return Entitlement(documentID: documentID ?? "", accountID: accountID ?? "", licenseID: licenseID ?? "",
                                deviceID: deviceID, machineID: machineID, role: role, plan: plan, status: status,
                                exportReason: status == .exportOnly ? (exportReason ?? "period_ended") : nil,
-                               limits: Entitlement.Limits(profiles: profiles, devices: devices, seats: seats),
+                               limits: Entitlement.Limits(profiles: profiles, devices: devices, seats: seats, syncBytes: limits?.syncBytes),
                                profilesOnOtherDevices: profilesOnOtherDevices, periodEndsAt: periodEndsAt, issuedAt: issuedAt,
                                refreshAfter: refreshAfter, expiresAt: expiresAt, graceEndsAt: graceEndsAt,
                                features: Set(features ?? []))

@@ -2795,6 +2795,10 @@
 "license.plan.trial" = "7 days free";
 "license.plan.personal" = "Personal";
 "license.plan.pro" = "Professional";
+"license.custom.sync" = "Sync · %@";
+"license.custom.sync.off" = "Sync is off";
+"license.plan.custom" = "Custom plan";
+"license.custom.limits" = "Profiles: %ld · Macs: %ld · Seats: %ld";
 "license.plan.team" = "Team";
 "license.periodEnding.noEmail" = "No email will come — the account has none.";
 "license.refusal.notSignedIn" = "Sign in to Lumen to open the profile. Its data is safe: Export is in the ⋯ menu.";

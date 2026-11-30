@@ -767,6 +767,11 @@ final class LicenseModel: ObservableObject {
     /// No email is linked to this Mac's purchase: no letter will remind of the period's end (§11.1).
     var hasNoEmail: Bool { record.signedInWith == .key && record.emailLinked != true }
 
+    var renewalPath: String {
+        if hasNoEmail { return "/key" }
+        return state?.entitlement?.plan == "custom" ? "/account" : "/pricing"
+    }
+
     /// The key is kept in the vault, and the vault is open: no field for it is needed.
     var keyAtHand: Bool { key != nil && record.keepsKey }
 

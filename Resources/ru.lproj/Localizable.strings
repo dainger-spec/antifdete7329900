@@ -2795,6 +2795,10 @@
 "license.plan.trial" = "7 дней бесплатно";
 "license.plan.personal" = "Личный";
 "license.plan.pro" = "Профессиональный";
+"license.custom.sync" = "Синхронизация · %@";
+"license.custom.sync.off" = "Синхронизация выключена";
+"license.plan.custom" = "Свой тариф";
+"license.custom.limits" = "Профили: %ld · Mac: %ld · Места: %ld";
 "license.plan.team" = "Команда";
 "license.periodEnding.noEmail" = "Письма не будет — у аккаунта нет почты.";
 "license.refusal.notSignedIn" = "Войдите в аккаунт Lumen, чтобы открыть профиль. Данные на месте: экспорт — в меню ⋯.";

@@ -731,10 +731,6 @@ struct LicenseBannerView: View {
         return banner.stopsWork
     }
 
-    /// Where the period is paid for: the key's page for a key's license without an email (§11.1),
-    /// the plans otherwise (§17.4).
-    private var renewalPath: String { license.hasNoEmail ? "/key" : "/pricing" }
-
     /// Check Now: "Checking…" while the account is asked, not pressable again.
     private var checkNow: some View {
         Button(L(license.refreshing ? "license.account.refreshing" : "license.banner.checkNow")) { Task { await license.refresh() } }
@@ -755,7 +751,7 @@ struct LicenseBannerView: View {
         case .accountDisabled:
             Button(L("license.banner.support")) { open("/") }.buttonStyle(.lumenSecondary)
         case let .periodEnded(owner, _):
-            if owner { Button(L("license.banner.renew")) { open(renewalPath) }.buttonStyle(.lumenSecondary) }
+            if owner { Button(L("license.banner.renew")) { open(license.renewalPath) }.buttonStyle(.lumenSecondary) }
         case .noLicense:
             Button(L("license.banner.choosePlan")) { open("/pricing") }.buttonStyle(.lumenSecondary)
         case let .grace(outdated, _, _), let .expired(outdated, _):
@@ -773,7 +769,7 @@ struct LicenseBannerView: View {
         case let .periodEnding(owner, endsAt, final):
             // It can be closed (§8.5 item 10): during the week it comes back for the last day.
             HStack(spacing: 8) {
-                if owner { Button(L("license.banner.renew")) { open(renewalPath) }.buttonStyle(.lumenSecondary) }
+                if owner { Button(L("license.banner.renew")) { open(license.renewalPath) }.buttonStyle(.lumenSecondary) }
                 Button(L("license.banner.hide")) { license.closePeriodEnding(endsAt: endsAt, final: final) }.buttonStyle(.lumenGhost)
             }
         case .trialStarted:
@@ -991,7 +987,7 @@ struct AccountSettingsPage: View {
                     if p.isOwner {
                         Button(L(p.plan == "trial" || p.status == .exportOnly ? "license.account.choosePlan" : "license.account.renew")) {
                             // A key's license without an email is paid for on the key's page (§11.1).
-                            open(license.hasNoEmail ? "/key" : "/pricing")
+                            open(license.renewalPath)
                         }
                         .buttonStyle(.lumenSecondary)
                     }
@@ -1028,8 +1024,20 @@ struct AccountSettingsPage: View {
         if LicenseBanners.exportReason(p, at: state.now) != nil { return [L("contract.account.period_ended")] }
         if p.plan == "trial" { return [L("contract.account.trial")] }
         let checked = license.record.lastSuccessAt.map { LicenseText.when($0) } ?? "—"
-        if p.isOwner { return [String(format: L("contract.account.checked"), checked)] }
-        return [String(format: L("contract.account.checked.member.noEmail"), checked)]
+        var lines = [String(format: L(p.isOwner ? "contract.account.checked" : "contract.account.checked.member.noEmail"), checked)]
+        if p.plan == "custom" {
+            lines.append(String(format: L("license.custom.limits"), p.limits.profiles, p.limits.devices, p.limits.seats))
+            if let bytes = p.limits.syncBytes {
+                let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
+                lines.append(bytes == 0 ? L("license.custom.sync.off") : String(format: L("license.custom.sync"), size))
+            }
+            var options: [String] = []
+            if p.allowsAutomation { options.append(L("automation.title")) }
+            if p.allowsCamera { options.append(L("firstRun.camera.title")) }
+            if p.allowsVirtualMachines { options.append(L("vm.title")) }
+            if !options.isEmpty { lines.append(options.joined(separator: " · ")) }
+        }
+        return lines
     }
 
     /// How long this Mac works without the server, and how much of it is left (the owner: "сколько
