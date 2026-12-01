@@ -1308,7 +1308,7 @@
 "sync.mode.server" = "Own Server";
 "sync.now" = "Sync Now";
 "sync.off.note" = "Sync is off. Nothing leaves this Mac.";
-"sync.server.note" = "Your own sync server: its address (HTTPS only) and an access token.";
+"sync.server.note" = "Enter the HTTPS address and access token. If you change the server, enter its token again.";
 "sync.server.save" = "Save Server";
 "sync.server.token" = "Access token";
 "sync.server.url" = "Server URL";
@@ -2314,6 +2314,7 @@
 "sync.off.message" = "The folder or server is forgotten on this Mac. What's synced stays.";
 "sync.off.confirm" = "Turn Off";
 "sync.server.saved" = "Saved";
+"sync.server.error.token" = "The access token must fit on one line and contain no control characters.";
 "sync.server.error.extra" = "Remove the login, password and anything after ? or # from the address.";
 "sync.server.error.https" = "Only an https:// address can be used: the server must have a certificate.";
 "sync.server.error.address" = "This is not a server's address: write it like https://sync.example.com.";

@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
 /// The account server's API as the app uses it (the server's `docs/CONTRACT.md` §2–§6, §9): the
 /// requests, the answers, and what each answer means for this Mac. The network itself is the app's
@@ -39,19 +36,6 @@ public struct AccountRequest: Sendable {
         self.path = path
         self.body = body
         self.bearer = bearer
-    }
-}
-
-/// Credentialed account and vault traffic stays on the original scheme, host and port.
-public final class SameOriginRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let base = task.originalRequest?.url, let target = request.url,
-              AccountRequest.isOnServer(target, base: base) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
     }
 }
 

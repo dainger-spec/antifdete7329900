@@ -1482,6 +1482,7 @@ final class AppModel: ObservableObject {
                 throw CoreError.invalidConfiguration("not a URL")
             }
             try HTTPSyncTransport.validate(url)
+            try HTTPSyncTransport.validateToken(token)
             try updateDeviceSettings { $0.syncTarget = .server(baseURL: url, token: token) }
             // With sync a renewal carries the synced profiles' tokens, without it none: the license is told.
             refresh()

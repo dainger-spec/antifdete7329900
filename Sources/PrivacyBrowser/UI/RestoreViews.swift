@@ -13,8 +13,7 @@ struct RestoreFlow: View {
     /// Back to creating a vault.
     var onBack: () -> Void
     @State private var password = ""
-    @State private var address = ""
-    @State private var token = ""
+    @State private var server = SyncServerDraft()
     @State private var vaultID = ""
     /// The unfinished restore whose Discard is being confirmed.
     @State private var discarding: VaultRestore.Unfinished? = nil
@@ -196,9 +195,9 @@ struct RestoreFlow: View {
 
     private var serverStep: some View {
         VStack(alignment: .leading, spacing: 0) {
-            AccountTextField(label: L("restore.server.address"), text: $address, prompt: "https://sync.example.com") // l10n: not text
+            AccountTextField(label: L("restore.server.address"), text: $server.address, prompt: "https://sync.example.com") // l10n: not text
                 .padding(.top, 30)
-            LockPasswordField(label: L("restore.server.token"), password: $token, takesFocus: false)
+            LockPasswordField(label: L("restore.server.token"), password: $server.token, takesFocus: false)
                 .padding(.top, 18)
             AccountTextField(label: L("restore.server.vaultID"), text: $vaultID, monospaced: true, onSubmit: findOnServer)
                 .padding(.top, 18)
@@ -215,7 +214,7 @@ struct RestoreFlow: View {
             }
             VStack(spacing: 14) {
                 LockActionButton(title: L("restore.server.find"), working: restore.isWorking, workingTitle: L("restore.server.finding"),
-                                 enabled: !address.isEmpty && !vaultID.isEmpty, action: findOnServer)
+                                 enabled: !server.address.isEmpty && !vaultID.isEmpty, action: findOnServer)
                     .keyboardShortcut(.defaultAction)
                 LockLink(title: L("restore.back")) { restore.backToSource(app: model) }
                     .disabled(restore.isWorking)
@@ -225,8 +224,8 @@ struct RestoreFlow: View {
     }
 
     private func findOnServer() {
-        guard !address.isEmpty, !vaultID.isEmpty, !restore.isWorking else { return }
-        Task { await restore.chooseServer(address: address, token: token, vaultID: vaultID, app: model) }
+        guard !server.address.isEmpty, !vaultID.isEmpty, !restore.isWorking else { return }
+        Task { await restore.chooseServer(address: server.address, token: server.token, vaultID: vaultID, app: model) }
     }
 
     // MARK: The master password

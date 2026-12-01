@@ -72,6 +72,7 @@ final class AccountHTTP: AccountTransport, @unchecked Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 30
+        configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
@@ -100,8 +101,7 @@ final class AccountHTTP: AccountTransport, @unchecked Sendable {
         if let bearer = request.bearer {
             http.setValue("Bearer " + bearer.unredacted(), forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: http, delegate: SameOriginRedirects())
-        guard let answer = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let (data, answer) = try await BoundedHTTPResponse.read(http, in: session, limit: 8 * 1024 * 1024)
         return AccountResponse(status: answer.statusCode, body: data, retryAfter: answer.value(forHTTPHeaderField: "Retry-After"))
     }
 }

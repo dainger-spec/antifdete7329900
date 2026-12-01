@@ -239,16 +239,19 @@ final class ProxyListModel: ObservableObject {
             return .refused(status: 0, message: L("proxies.ipChange.localLink"))
         }
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = ProxyIPChange.timeout
         configuration.timeoutIntervalForResource = ProxyIPChange.timeout
-        let session = URLSession(configuration: configuration, delegate: IPChangeRedirects(link: link), delegateQueue: nil)
+        let session = URLSession(configuration: configuration)
         defer { session.finishTasksAndInvalidate() }
         do {
-            let (data, response) = try await session.data(for: ProxyIPChange.request(for: link))
-            return ProxyIPChange.answer(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+            let (data, response) = try await BoundedHTTPResponse.read(ProxyIPChange.request(for: link), in: session, limit: 64 * 1024) { _, target in
+                ProxyIPChange.mayFollowRedirect(from: link, to: target)
+            }
+            return ProxyIPChange.answer(status: response.statusCode, body: data)
         } catch {
             return .unreachable(error.localizedDescription)
         }
@@ -341,24 +344,5 @@ final class ProxyListModel: ObservableObject {
             onError(String(format: L("proxies.error.save"), error.localizedDescription))
             return false
         }
-    }
-}
-
-/// The IP-change request's redirects (`ProxyListModel.open`): followed on the link's own host
-/// only. Refused, the redirect's own answer (a 3xx) is what the provider is taken to have said.
-private final class IPChangeRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let link: URL
-
-    init(link: URL) {
-        self.link = link
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let target = request.url, ProxyIPChange.mayFollowRedirect(from: link, to: target) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
     }
 }

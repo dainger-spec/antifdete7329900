@@ -26,7 +26,7 @@ public enum AccountSync {
     /// one its header names and an iPhone checks. `allowInsecureLocalhost` only for a development
     /// build's own server on this Mac.
     public static func transport(server: URL, deviceToken: ServerToken, vaultID: UUID, allowInsecureLocalhost: Bool = false,
-                                 session: URLSession = .shared) throws -> HTTPSyncTransport {
+                                 session: URLSession? = nil) throws -> HTTPSyncTransport {
         try HTTPSyncTransport(configuration: .init(baseURL: server, vaultID: vaultID, bearerToken: deviceToken.unredacted(),
                                                    allowInsecureLocalhost: allowInsecureLocalhost),
                               session: session)

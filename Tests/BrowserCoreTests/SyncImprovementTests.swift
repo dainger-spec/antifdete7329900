@@ -151,6 +151,36 @@ final class HTTPSyncTransportTests: XCTestCase {
     var base: URL!
     var session: URLSession!
 
+    func testChangingTheCustomSyncEndpointClearsItsToken() {
+        var draft = SyncServerDraft()
+        draft.address = "sync.example/team"
+        draft.token = "team-token"
+        draft.address = "https://SYNC.example:443/team/"
+        XCTAssertEqual(draft.token, "team-token")
+        draft.address = "https://sync.example/other-team"
+        XCTAssertTrue(draft.token.isEmpty)
+        draft.token = "other-token"
+        draft.address = "https://sync.example:444/other-team"
+        XCTAssertTrue(draft.token.isEmpty)
+        draft.token = "new-token"
+        draft.address = "https://other.example:444/other-team"
+        XCTAssertTrue(draft.token.isEmpty)
+    }
+
+    func testBoundedResponseChecksBytesWithoutAContentLength() async throws {
+        let request = URLRequest(url: URL(string: "https://sync.test/api")!)
+        let expected = Data("unauthorized".utf8)
+        let (body, response) = try await BoundedHTTPResponse.read(request, in: session, limit: expected.count)
+        XCTAssertEqual(response.statusCode, 401)
+        XCTAssertEqual(body, expected)
+        do {
+            _ = try await BoundedHTTPResponse.read(request, in: session, limit: expected.count - 1)
+            XCTFail("the response exceeded the allowed size")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .dataLengthExceedsMaximum)
+        }
+    }
+
     override func setUpWithError() throws {
         base = FileManager.default.temporaryDirectory.appendingPathComponent("pb-httpsync-\(UUID().uuidString)")
         StubSyncServer.reset()

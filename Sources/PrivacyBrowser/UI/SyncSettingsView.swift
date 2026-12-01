@@ -26,8 +26,7 @@ struct SyncSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var mode: Mode = .off
-    @State private var serverURL = ""
-    @State private var token = ""
+    @State private var server = SyncServerDraft()
     @State private var loaded = false
     @State private var confirmingOff = false
     /// What is wrong with the server's address, and the address it was found in: said under the
@@ -53,7 +52,7 @@ struct SyncSettingsView: View {
                     Button(L("common.done")) {
                         // A server typed and not saved is saved: Return closed the sheet without it.
                         // One that cannot be saved keeps the sheet open, with why under it.
-                        if mode == .server, serverChanged, !serverURL.isEmpty {
+                        if mode == .server, serverChanged, !server.address.isEmpty {
                             guard saveServer() else { return }
                         }
                         dismiss()
@@ -140,18 +139,18 @@ struct SyncSettingsView: View {
             case .server:
                 SettingsCaption(L("sync.mode.server"))
                 SettingRow(L("sync.server.url"), detail: nil, effect: nil) {
-                    TextField(L("sync.server.url"), text: $serverURL, prompt: Text(verbatim: ""))
-                        .lumenField("https://sync.example.com", isEmpty: serverURL.isEmpty) // l10n: not text
+                    TextField(L("sync.server.url"), text: $server.address, prompt: Text(verbatim: ""))
+                        .lumenField("https://sync.example.com", isEmpty: server.address.isEmpty) // l10n: not text
                         .frame(width: 280)
                         .onSubmit { saveServer() }
                 }
                 SettingRow(L("sync.server.token"), detail: nil, effect: nil) {
-                    SecureField(L("sync.server.token"), text: $token, prompt: Text(verbatim: ""))
+                    SecureField(L("sync.server.token"), text: $server.token, prompt: Text(verbatim: ""))
                         .lumenField()
                         .frame(width: 280)
                         .onSubmit { saveServer() }
                 }
-                if let serverProblem, serverProblem.address == serverURL {
+                if let serverProblem, serverProblem.address == server.address {
                     Label(serverProblem.text, systemImage: "exclamationmark.triangle.fill")
                         .font(.lumenSecondary)
                         .foregroundStyle(Theme.danger)
@@ -164,14 +163,14 @@ struct SyncSettingsView: View {
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !serverChanged, !serverURL.isEmpty {
+                    if !serverChanged, !server.address.isEmpty {
                         Label(L("sync.server.saved"), systemImage: "checkmark")
                             .font(.lumenSecondary)
                             .foregroundStyle(Theme.running)
                     }
                     Button(L("sync.server.save")) { saveServer() }
                         .buttonStyle(.lumenSecondary)
-                        .disabled(serverURL.isEmpty || !serverChanged)
+                        .disabled(server.address.isEmpty || !serverChanged)
                 }
                 .padding(.bottom, 6)
                 // A server of one's own lists no vaults: a Mac that brings this vault back from it is
@@ -309,33 +308,37 @@ struct SyncSettingsView: View {
         case .folder: mode = .folder
         case let .server(url, savedToken):
             mode = .server
-            serverURL = url.absoluteString
-            token = savedToken
+            server.address = url.absoluteString
+            server.token = savedToken
         }
     }
 
     /// What is typed is not what is saved.
     private var serverChanged: Bool {
         guard case let .server(url, savedToken)? = model.syncTarget else { return true }
-        return url.absoluteString != serverURL.trimmingCharacters(in: .whitespaces) || savedToken != token
+        return url.absoluteString != server.address.trimmingCharacters(in: .whitespaces) || savedToken != server.token
     }
 
     /// Saves the server as typed; false when its address cannot be one, said under the field. A
     /// bare host ("sync.example.com") is taken as https, the only scheme allowed.
     @discardableResult
     private func saveServer() -> Bool {
-        var address = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var address = server.address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty else { return false }
         if !address.contains("://") {
             address = "https://" + address
-            serverURL = address
+            server.address = address
         }
         if let problem = Self.addressProblem(address) {
             serverProblem = (address, problem)
             return false
         }
+        guard (try? HTTPSyncTransport.validateToken(server.token)) != nil else {
+            serverProblem = (address, L("sync.server.error.token"))
+            return false
+        }
         serverProblem = nil
-        model.setSyncServer(baseURL: address, token: token)
+        model.setSyncServer(baseURL: address, token: server.token)
         return true
     }
 
@@ -347,7 +350,7 @@ struct SyncSettingsView: View {
             return L("sync.server.error.address")
         }
         guard scheme == "https" else { return L("sync.server.error.https") }
-        guard url.query == nil, url.fragment == nil, url.user == nil else { return L("sync.server.error.extra") }
+        guard url.query == nil, url.fragment == nil, url.user == nil, url.password == nil else { return L("sync.server.error.extra") }
         return nil
     }
 

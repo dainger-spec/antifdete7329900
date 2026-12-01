@@ -54,10 +54,21 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     /// As the last list said it, or a write the server accepted since; nil when it said none.
     public var serverGeneration: String? { lock.withLock { generation } }
 
-    public init(configuration: Configuration, session: URLSession = .shared) throws {
+    private static let privateSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForResource = 10 * 60
+        return URLSession(configuration: configuration)
+    }()
+
+    public init(configuration: Configuration, session: URLSession? = nil) throws {
         try Self.validate(configuration.baseURL, allowInsecureLocalhost: configuration.allowInsecureLocalhost)
+        try Self.validateToken(configuration.bearerToken)
         self.configuration = configuration
-        self.session = session
+        self.session = session ?? Self.privateSession
     }
 
     public static func validate(_ url: URL, allowInsecureLocalhost: Bool = false) throws {
@@ -68,8 +79,14 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
         guard scheme == "https" || (scheme == "http" && allowInsecureLocalhost && localhost) else {
             throw CoreError.invalidConfiguration("sync server URL must use https")
         }
-        guard url.query == nil, url.fragment == nil, url.user == nil else {
+        guard url.query == nil, url.fragment == nil, url.user == nil, url.password == nil else {
             throw CoreError.invalidConfiguration("sync server URL must not contain query, fragment or credentials")
+        }
+    }
+
+    public static func validateToken(_ token: String?) throws {
+        if let token, token.rangeOfCharacter(from: .controlCharacters) != nil {
+            throw CoreError.invalidConfiguration("sync token contains a control character")
         }
     }
 
@@ -84,13 +101,19 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     }
 
     public func listObjects() async throws -> [RemoteObjectInfo] {
-        let (data, response) = try await send(request(path: "objects", method: "GET"))
+        let (data, response) = try await send(request(path: "objects", method: "GET"), limit: 8 * 1024 * 1024)
         try Self.expect(response, data, [200])
         let objects: [RemoteObjectInfo]
         do {
-            objects = try JSONDecoder().decode(ListResponse.self, from: data).objects
-                .filter { SyncObjectID.isValid($0.id) }
-                .map { RemoteObjectInfo(objectID: $0.id, revision: $0.revision) }
+            let entries = try JSONDecoder().decode(ListResponse.self, from: data).objects
+            var seen = Set<String>()
+            objects = try entries.compactMap { entry in
+                guard SyncObjectID.isValid(entry.id) else { return nil }
+                guard entry.revision > 0, entry.revision < Int.max, seen.insert(entry.id).inserted else {
+                    throw CoreError.corruptData("invalid sync revision or repeated object")
+                }
+                return RemoteObjectInfo(objectID: entry.id, revision: entry.revision)
+            }
         } catch {
             throw CoreError.corruptData("sync server list response")
         }
@@ -102,7 +125,8 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     }
 
     public func fetch(objectID: String) async throws -> Data? {
-        let (data, response) = try await send(request(path: "objects/\(try Self.checked(objectID))", method: "GET"))
+        let (data, response) = try await send(request(path: "objects/\(try Self.checked(objectID))", method: "GET"),
+                                              limit: objectID == SyncEngine.vaultHeaderObjectID ? 64 * 1024 : 64 * 1024 * 1024)
         if response.statusCode == 404 { return nil }
         try Self.expect(response, data, [200])
         return data
@@ -143,6 +167,7 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
             .appendingPathComponent("v1/vaults/\(configuration.vaultID.uuidString.lowercased())/\(path)")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
         request.httpMethod = method
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = configuration.bearerToken, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -150,19 +175,13 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
         return request
     }
 
-    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let data: Data
-        let response: URLResponse
+    private func send(_ request: URLRequest, limit: Int = 64 * 1024) async throws -> (Data, HTTPURLResponse) {
         do {
-            (data, response) = try await session.data(for: request, delegate: SameOriginRedirects())
+            return try await BoundedHTTPResponse.read(request, in: session, limit: limit)
         } catch {
             try Task.checkCancellation()
             throw CoreError.io("sync request failed: \(error.localizedDescription)")
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw CoreError.io("sync request returned no HTTP response")
-        }
-        return (data, http)
     }
 
     private static func expect(_ response: HTTPURLResponse, _ body: Data, _ accepted: Set<Int>) throws {
