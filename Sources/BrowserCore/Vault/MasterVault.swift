@@ -41,6 +41,9 @@ public struct VaultHeader: Codable, Equatable, Sendable {
         try DocumentFormat.check(json, supported: currentFormat, what: "vault.json")
         let header = try JSONCoding.decoder.decode(VaultHeader.self, from: json)
         guard readableFormats.contains(header.format) else { throw CoreError.unsupportedFormat("vault format \(header.format)") }
+        if let revision = header.passwordRevision, !(0..<Int.max).contains(revision) {
+            throw CoreError.corruptData("invalid password revision")
+        }
         return header
     }
 }
@@ -280,8 +283,10 @@ public final class UnlockedVault: @unchecked Sendable {
         // enough to change it (e.g. an unattended unlocked machine).
         _ = try MasterVault.unlock(header: header, root: root, password: current)
         guard !newPassword.isEmpty else { throw CoreError.invalidConfiguration("empty master password") }
+        let revision = max(header.passwordRevision ?? 0, known ?? 0)
+        guard (0..<(Int.max - 1)).contains(revision) else { throw CoreError.corruptData("password revision exhausted") }
         try rewrap(password: newPassword, kdf: iterations.map { KDFParameters.generate(iterations: $0) } ?? .recommended(),
-                   passwordRevision: max(header.passwordRevision ?? 0, known ?? 0) + 1)
+                   passwordRevision: revision + 1)
     }
 
     /// A vault from before Argon2id (PBKDF2): re-wraps the VMK under `kdf` (Argon2id) with the

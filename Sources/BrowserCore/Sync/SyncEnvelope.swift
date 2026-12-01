@@ -66,6 +66,7 @@ public struct SyncCodec: @unchecked Sendable {
     }
 
     public func encode(_ payload: SyncPayload, revision: Int) throws -> Data {
+        guard (1..<Int.max).contains(revision) else { throw CoreError.corruptData("invalid sync revision") }
         let objectID = objectID(for: payload.logicalName)
         let ciphertext = try AEAD.seal(JSONCoding.encoder.encode(payload), key: envelopeKey,
                                        aad: Self.aad(format: SyncEnvelope.currentFormat, vaultID: vaultID, objectID: objectID, revision: revision))
@@ -79,6 +80,7 @@ public struct SyncCodec: @unchecked Sendable {
     public func decode(_ blob: Data) throws -> (payload: SyncPayload, revision: Int, objectID: String) {
         let envelope = try JSONCoding.decoder.decode(SyncEnvelope.self, from: blob)
         guard SyncEnvelope.readableFormats.contains(envelope.format) else { throw CoreError.unsupportedFormat(envelope.format) }
+        guard (1..<Int.max).contains(envelope.revision) else { throw CoreError.corruptData("invalid sync revision") }
         guard envelope.vaultID == vaultID else { throw CoreError.corruptData("envelope belongs to another vault") }
         let plaintext = try AEAD.open(envelope.ciphertext, key: envelopeKey,
                                       aad: Self.aad(format: envelope.format, vaultID: vaultID, objectID: envelope.objectID, revision: envelope.revision))

@@ -167,6 +167,13 @@ final class HTTPSyncTransportTests: XCTestCase {
         XCTAssertTrue(draft.token.isEmpty)
     }
 
+    func testHostedSyncRedirectStaysUnderTheConfiguredDirectory() throws {
+        let base = try XCTUnwrap(URL(string: "https://sync.example/teams/alpha/"))
+        XCTAssertTrue(HTTPSyncTransport.allowsRedirect(to: base.appendingPathComponent("files"), base: base))
+        let other = try XCTUnwrap(URL(string: "https://sync.example/teams/alpha-backup/files"))
+        XCTAssertFalse(HTTPSyncTransport.allowsRedirect(to: other, base: base))
+    }
+
     func testBoundedResponseChecksBytesWithoutAContentLength() async throws {
         let request = URLRequest(url: URL(string: "https://sync.test/api")!)
         let expected = Data("unauthorized".utf8)

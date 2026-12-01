@@ -133,6 +133,7 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     }
 
     public func store(objectID: String, revision: Int, data: Data, expectedRevision: Int?) async throws {
+        guard (1..<Int.max).contains(revision) else { throw CoreError.corruptData("invalid sync revision") }
         var request = try request(path: "objects/\(try Self.checked(objectID))", method: "PUT")
         request.httpBody = data
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -177,11 +178,25 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
 
     private func send(_ request: URLRequest, limit: Int = 64 * 1024) async throws -> (Data, HTTPURLResponse) {
         do {
-            return try await BoundedHTTPResponse.read(request, in: session, limit: limit)
+            let base = configuration.baseURL
+            return try await BoundedHTTPResponse.read(request, in: session, limit: limit) { _, target in
+                Self.allowsRedirect(to: target, base: base)
+            }
         } catch {
             try Task.checkCancellation()
             throw CoreError.io("sync request failed: \(error.localizedDescription)")
         }
+    }
+
+    static func allowsRedirect(to target: URL, base: URL) -> Bool {
+        guard AccountRequest.isOnServer(target, base: base) else { return false }
+        guard !base.path.isEmpty, base.path != "/" else { return true }
+        // A shared sync host can serve different tenants by path. Keep a path-scoped token
+        // below its configured directory and decline paths a reverse proxy could decode differently.
+        let encoded = target.path(percentEncoded: true).lowercased()
+        guard !["%2f", "%5c", "%25", "%2e"].contains(where: encoded.contains),
+              !target.path.contains("\\"), !target.pathComponents.contains(".."), !target.pathComponents.contains(".") else { return false }
+        return target.pathComponents.starts(with: base.pathComponents)
     }
 
     private static func expect(_ response: HTTPURLResponse, _ body: Data, _ accepted: Set<Int>) throws {

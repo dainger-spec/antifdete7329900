@@ -41,6 +41,7 @@ public actor LocalDirectorySyncTransport: SyncTransport {
     }
 
     public func store(objectID: String, revision: Int, data: Data, expectedRevision: Int?) async throws {
+        guard (1..<Int.max).contains(revision) else { throw CoreError.corruptData("invalid sync revision") }
         let current = try load(objectID)
         guard current?.revision == expectedRevision else {
             throw CoreError.syncConflict(objectID: objectID, remoteRevision: current?.revision ?? 0)
@@ -51,7 +52,9 @@ public actor LocalDirectorySyncTransport: SyncTransport {
     private func load(_ objectID: String) throws -> StoredObject? {
         let url = try url(objectID)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try JSONCoding.decoder.decode(StoredObject.self, from: SecureFile.read(url))
+        let object = try JSONCoding.decoder.decode(StoredObject.self, from: SecureFile.read(url))
+        guard (1..<Int.max).contains(object.revision) else { throw CoreError.corruptData("invalid sync revision") }
+        return object
     }
 
     private func url(_ objectID: String) throws -> URL {

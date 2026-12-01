@@ -118,6 +118,16 @@ final class PasswordHeaderSyncTests: XCTestCase {
         XCTAssertFalse(joinedWithB)
     }
 
+    func testPasswordChangeRejectsAnExhaustedRevisionAndKeepsTheHeader() throws {
+        let repo = try device("A")
+        let original = repo.vault.header
+        XCTAssertThrowsError(try repo.vault.changePassword(current: "old", new: "new", iterations: 1_000, atLeast: .max))
+        XCTAssertEqual(repo.vault.header.wrappedMasterKey, original.wrappedMasterKey)
+        var invalid = original
+        invalid.passwordRevision = .max
+        XCTAssertThrowsError(try VaultHeader.decodeChecked(JSONCoding.encoder.encode(invalid)))
+    }
+
     /// A device behind the sync location changes its own password knowing the count there
     /// (`atLeast`): its change is then the newest, and goes there.
     func testAChangeMadeKnowingTheSyncLocationsCountGoesThere() async throws {
