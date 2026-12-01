@@ -94,7 +94,14 @@ final class VMFileTransferTests: XCTestCase {
         let on = make(profile)
         XCTAssertEqual(on.transfersFiles, true)
         XCTAssertNotEqual(on.stateStamp, off.stateStamp)
-        XCTAssertFalse(profile.duplicate(named: "Another Mac").transfersFiles)
+        let copy = profile.duplicate(named: "Another Mac")
+        XCTAssertEqual(make(copy).transfersFiles, true)
+        XCTAssertFalse(copy.sharesClipboard)
+        XCTAssertNotEqual(library.machine(for: copy.id).filesToGuest, library.machine(for: profile.id).filesToGuest)
+        XCTAssertNotEqual(library.machine(for: copy.id).filesFromGuest, library.machine(for: profile.id).filesFromGuest)
+        profile.sharesClipboard = true
+        let both = profile.duplicate(named: "Both")
+        XCTAssertTrue(both.sharesClipboard && both.transfersFiles)
     }
 }
 #endif

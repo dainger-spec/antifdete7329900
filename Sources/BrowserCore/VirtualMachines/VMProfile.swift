@@ -285,8 +285,6 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
     public func duplicate<G: RandomNumberGenerator>(named name: String, using generator: inout G) -> VMProfile {
         var copy = self
         copy.id = UUID()
-        copy.sharesClipboard = false
-        copy.transfersFiles = false
         copy.name = name
         copy.createdAt = Date()
         copy.lastLaunchedAt = nil

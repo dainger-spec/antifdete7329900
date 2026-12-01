@@ -21,7 +21,7 @@ final class VMClipboardTransferTests: XCTestCase {
         }) { XCTAssertEqual($0 as? VMClipboardTransfer.Failure, .changed) }
     }
 
-    func testCreationMigrationDuplicationAndLaunchRequireOptIn() throws {
+    func testClipboardChoiceSurvivesDuplicationAndLaunch() throws {
         var profile = VMProfile(name: "Test")
         XCTAssertFalse(profile.sharesClipboard)
         profile.sharesClipboard = true
@@ -32,10 +32,13 @@ final class VMClipboardTransferTests: XCTestCase {
         legacy["allowsClipboardImport"] = true // An earlier per-click grant is not an automatic grant.
         let old = try JSONCoding.decoder.decode(VMProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
         XCTAssertFalse(old.sharesClipboard)
-        XCTAssertFalse(profile.duplicate(named: "Copy").sharesClipboard)
+        let copy = profile.duplicate(named: "Copy")
+        XCTAssertTrue(copy.sharesClipboard)
+        XCTAssertFalse(copy.transfersFiles)
+        XCTAssertFalse(old.duplicate(named: "Old Copy").sharesClipboard)
 
         let library = VMLibrary(root: FileManager.default.temporaryDirectory)
-        let enabled = VMHelperRequest.run(profile: profile, library: library, hostCores: 8, texts: [:])
+        let enabled = VMHelperRequest.run(profile: copy, library: library, hostCores: 8, texts: [:])
         let disabled = VMHelperRequest.run(profile: old, library: library, hostCores: 8, texts: [:])
         XCTAssertEqual(try VMHelperRequest.parse(enabled.line()).sharesClipboard, true)
         XCTAssertNil(disabled.sharesClipboard)
