@@ -4407,7 +4407,12 @@
 "vm.editor.files.update" = "The desktop folders require Lumen Tools 18 or later. If they are missing after startup, update the tools inside the VM.";
 "vm.files.drop" = "Drop to copy";
 "vm.files.dropDetail" = "To the incoming folder on the VM desktop";
-"vm.files.files" = "Files from VM";
+"vm.files.files" = "File transfer";
+"vm.files.fromVM" = "From VM";
+"vm.files.toVM" = "From Mac";
+"vm.files.choose" = "Choose files…";
+"vm.files.incoming" = "Drop a file into the VM window or choose it here. In the VM, open From Mac on the desktop.";
+"vm.files.unavailable" = "Couldn’t read the transfer folder.";
 "vm.files.receive" = "Drag files into Finder or save them to your Mac desktop.";
 "vm.files.empty" = "Place a file in the To Mac folder on the VM desktop. It will appear here.";
 "vm.files.save" = "Save to Mac Desktop";

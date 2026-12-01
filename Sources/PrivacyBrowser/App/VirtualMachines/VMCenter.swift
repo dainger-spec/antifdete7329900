@@ -1442,7 +1442,7 @@ final class VMCenter: ObservableObject {
         let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
         let bundle = code.flatMap { Localization.supported.contains($0) ? Bundle.main.path(forResource: $0, ofType: "lproj") : nil }
             .flatMap(Bundle.init(path:)) ?? Localization.bundle
-        let keys = ["drop", "dropDetail", "files", "receive", "empty", "save", "failed", "sent", "saved", "ready", "waiting", "old", "unmounted", "pending", "image"]
+        let keys = ["drop", "dropDetail", "files", "fromVM", "toVM", "choose", "incoming", "unavailable", "receive", "empty", "save", "failed", "sent", "saved", "ready", "waiting", "old", "unmounted", "pending", "image"]
         return Dictionary(uniqueKeysWithValues: keys.map { key in
             ("files." + key, bundle.localizedString(forKey: "vm.files." + key, value: nil, table: nil))
         })

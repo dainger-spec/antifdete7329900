@@ -444,19 +444,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     // MARK: The window
 
     private func showWindow(for machine: VZVirtualMachine) {
-        let view = MachineFileDropView()
-        if request.transfersFiles == true {
-            view.words = request.texts
-            view.isAvailable = { [weak self] in
-                guard let self else { return false }
-                return self.hasFileFolders && !self.sendingFiles && !self.stopping && !self.finished
-            }
-            view.receive = { [weak self] urls in self?.sendFiles(urls) }
-            view.receiveImage = { [weak self] data, type in self?.sendFiles([], image: data, imageType: type) }
-        }
+        let view = VZVirtualMachineView()
         machineView = view
         view.virtualMachine = machine
-        if request.transfersFiles == true { view.registerForDraggedTypes([.fileURL, .png, .tiff]) }
         view.capturesSystemKeys = true
         // The guest's screen stays the Mac's it is, whatever size this window has: scaled, not changed.
         view.automaticallyReconfiguresDisplay = false
@@ -471,7 +461,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             size = NSSize(width: (size.width * fit).rounded(), height: (size.height * fit).rounded())
         }
         size.width += beside
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let window = MachineFileDropWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = request.windowTitle
         window.contentMinSize = NSSize(width: 480 + beside, height: 480 * CGFloat(display.pixelsHigh) / CGFloat(display.pixelsWide))
@@ -563,6 +553,14 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             ])
             window.contentView = screen
             self.screen = screen
+        }
+        if request.transfersFiles == true {
+            window.displayView = view
+            window.words = request.texts
+            window.isAvailable = { [weak self] in self?.canAcceptFiles == true }
+            window.receive = { [weak self] in self?.sendFiles($0) }
+            window.receiveImage = { [weak self] data, type in self?.sendFiles([], image: data, imageType: type) }
+            window.registerForDraggedTypes([.fileURL, .png, .tiff])
         }
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -900,7 +898,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             if let language = status.languageNow.flatMap({ Locale(identifier: $0).language.languageCode?.identifier }),
                let words = self.request.fileTransferLocalizations?[language], self.fileWords != words {
                 self.fileWords = words
-                (self.machineView as? MachineFileDropView)?.words = words
+                (self.window as? MachineFileDropWindow)?.words = words
                 self.titleBar?.texts.merge(words) { _, new in new }
                 self.receiver?.updateWords(words, machineName: self.request.windowTitle)
             }
@@ -917,20 +915,31 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     @objc private func showFileReceiver() {
         guard request.transfersFiles == true, !finished, let files else { return }
         if receiver == nil {
-            receiver = MachineFileReceiver(directory: files.filesFromGuest, words: fileWords ?? request.texts, machineName: request.windowTitle)
+            receiver = MachineFileReceiver(folders: files, words: fileWords ?? request.texts, machineName: request.windowTitle) { [weak self] in
+                self?.sendFiles($0)
+            }
         }
         receiver?.show()
     }
 
+    // configure() has already prepared these private folders before the window opens.
+    // Files can wait there while the guest signs in or creates its Desktop shortcuts.
+    private var canAcceptFiles: Bool {
+        request.transfersFiles == true && !sendingFiles && !stopping && !finished
+    }
+
     private func sendFiles(_ urls: [URL], image: Data? = nil, imageType: NSPasteboard.PasteboardType = .png) {
-        guard hasFileFolders, !sendingFiles, !stopping, !finished, let files else { return }
+        guard canAcceptFiles, let files else { return }
         sendingFiles = true
         titleBar?.fileTransferStatus = text("files.pending", "Copying…")
         titleBar?.fileTransferFeedback = titleBar?.fileTransferStatus
         let imageName = text("files.image", "Image") + (imageType == .png ? ".png" : ".tiff")
         let count = urls.count + (image == nil ? 0 : 1)
+        // Claim Finder's temporary access while AppKit is still delivering the drop.
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         Task { @MainActor [weak self] in
             let failures = await Task.detached(priority: .userInitiated) {
+                defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
                 var failed: [String] = []
                 if let image {
                     let temporary = files.directory.appendingPathComponent(".image-" + UUID().uuidString)
@@ -938,13 +947,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                     do {
                         try image.write(to: temporary, options: .withoutOverwriting)
                         try VMFileTransfer.copy(temporary, to: files.filesToGuest, name: imageName, fromGuest: false)
-                    } catch { failed.append(imageName) }
+                    } catch { failed.append(imageName + " — " + error.localizedDescription) }
                 }
                 for url in urls {
-                    let accessing = url.startAccessingSecurityScopedResource()
-                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
                     do { try VMFileTransfer.copy(url, to: files.filesToGuest, name: url.lastPathComponent, fromGuest: false) }
-                    catch { failed.append(url.lastPathComponent) }
+                    catch { failed.append(url.lastPathComponent + " — " + error.localizedDescription) }
                 }
                 return failed
             }.value
@@ -1180,7 +1187,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             menu.addItem(sleep)
         }
         if request.transfersFiles == true {
-            let files = NSMenuItem(title: text("files.files", "Files from VM"), action: #selector(showFileReceiver), keyEquivalent: "")
+            let files = NSMenuItem(title: text("files.files", "File transfer"), action: #selector(showFileReceiver), keyEquivalent: "")
             files.target = self
             menu.addItem(files)
         }

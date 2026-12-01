@@ -84,7 +84,9 @@ public enum VMFileTransfer {
     }
 
     public static func safeName(_ name: String) -> Bool {
-        !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains(":")
+        // Finder displays a POSIX colon as a slash. Screenshots and other real Mac files
+        // can contain one; only a POSIX separator can escape the selected directory here.
+        !name.isEmpty && !name.hasPrefix(".") && !name.contains("/")
             && name.rangeOfCharacter(from: .controlCharacters) == nil
     }
 

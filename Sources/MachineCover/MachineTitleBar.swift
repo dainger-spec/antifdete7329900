@@ -82,12 +82,12 @@ public struct MachineTitleBar: View {
             if let receive = model.showReceivedFiles {
                 Menu {
                     if let status = model.fileTransferStatus { Text(verbatim: status) }
-                    Button(model.text("files.files", "Files from VM"), action: receive)
+                    Button(model.text("files.files", "File transfer"), action: receive)
                 } label: {
                     Image(systemName: "arrow.up.arrow.down.circle").frame(width: 22, height: 20)
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel(model.text("files.files", "Files from VM"))
+                .accessibilityLabel(model.text("files.files", "File transfer"))
                 .help(model.fileTransferStatus ?? model.text("files.ready", "Drag a file into the VM window"))
             }
             if let status = model.clipboardStatus {

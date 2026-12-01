@@ -3,9 +3,13 @@ import AppKit
 import BrowserCore
 import UniformTypeIdentifiers
 
-/// Files the guest has explicitly placed in its outbox. Finder receives regular-file data on demand.
+/// Both transfer folders for this VM. Only the guest outbox can supply a Finder file promise.
 final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSFilePromiseProviderDelegate {
-    private let directory: URL
+    private let folders: VMLibrary.MachineFiles
+    private let send: ([URL]) -> Void
+    private let directions = NSSegmentedControl()
+    private var fromGuest: Bool { directions.selectedSegment == 0 }
+    private var directory: URL { fromGuest ? folders.filesFromGuest : folders.filesToGuest }
     private var words: [String: String]
     private let panel: NSPanel
     private let table = NSTableView()
@@ -17,8 +21,9 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
     private var saving = false
     private var timer: Timer?
 
-    init(directory: URL, words: [String: String], machineName: String) {
-        self.directory = directory
+    init(folders: VMLibrary.MachineFiles, words: [String: String], machineName: String, send: @escaping ([URL]) -> Void) {
+        self.folders = folders
+        self.send = send
         self.words = words
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 285),
                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -42,11 +47,16 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
         scroll.hasVerticalScroller = true
         message.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         message.textColor = .secondaryLabelColor
-        save.title = label("save")
+        directions.segmentCount = 2
+        directions.trackingMode = .selectOne
+        directions.selectedSegment = 0
+        directions.target = self
+        directions.action = #selector(changeDirection)
+        updateLabels()
         save.bezelStyle = .rounded
         save.target = self
         save.action = #selector(saveSelected)
-        let stack = NSStackView(views: [message, scroll, save])
+        let stack = NSStackView(views: [directions, message, scroll, save])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -60,6 +70,7 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
             scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 72),
             message.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         copies.maxConcurrentOperationCount = 1
@@ -68,10 +79,23 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
 
     private func label(_ key: String) -> String { words["files." + key] ?? key }
 
+    private func updateLabels() {
+        directions.setLabel(label("fromVM"), forSegment: 0)
+        directions.setLabel(label("toVM"), forSegment: 1)
+        save.title = label(fromGuest ? "save" : "choose")
+    }
+
+    @objc private func changeDirection() {
+        updateLabels()
+        table.deselectAll(nil)
+        apply([])
+        refresh()
+    }
+
     func updateWords(_ words: [String: String], machineName: String) {
         self.words = words
         panel.title = machineName + " · " + label("files")
-        save.title = label("save")
+        updateLabels()
         apply(files)
     }
 
@@ -91,22 +115,25 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
         let directory = directory
         Task { @MainActor [weak self] in
             let visible = await Task.detached(priority: .utility) {
-                (try? VMFileTransfer.outgoingFiles(in: directory)) ?? []
+                try? VMFileTransfer.outgoingFiles(in: directory)
             }.value
-            self?.apply(visible)
+            guard let self else { return }
+            self.refreshing = false
+            guard self.directory == directory else { self.refresh(); return }
+            self.apply(visible ?? [])
+            if visible == nil { self.message.stringValue = self.label("unavailable") }
         }
     }
 
     private func apply(_ visible: [URL]) {
-        refreshing = false
-        message.stringValue = label(visible.isEmpty ? "empty" : "receive")
+        message.stringValue = label(fromGuest ? (visible.isEmpty ? "empty" : "receive") : "incoming")
         if visible != files {
             let selection = Set(table.selectedRowIndexes.compactMap { files.indices.contains($0) ? files[$0] : nil })
             files = visible
             table.reloadData()
             table.selectRowIndexes(IndexSet(files.indices.filter { selection.contains(files[$0]) }), byExtendingSelection: false)
         }
-        save.isEnabled = !saving && table.numberOfSelectedRows > 0
+        save.isEnabled = !saving && (!fromGuest || table.numberOfSelectedRows > 0)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { files.count }
@@ -132,9 +159,10 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
         ])
         return cell
     }
-    func tableViewSelectionDidChange(_ notification: Notification) { save.isEnabled = !saving && table.numberOfSelectedRows > 0 }
+    func tableViewSelectionDidChange(_ notification: Notification) { save.isEnabled = !saving && (!fromGuest || table.numberOfSelectedRows > 0) }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard fromGuest else { return nil }
         let source = files[row]
         let type = UTType(filenameExtension: source.pathExtension) ?? .data
         let promise = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
@@ -157,6 +185,15 @@ final class MachineFileReceiver: NSObject, NSTableViewDataSource, NSTableViewDel
     }
 
     @objc private func saveSelected() {
+        if !fromGuest {
+            let picker = NSOpenPanel()
+            picker.canChooseDirectories = false
+            picker.allowsMultipleSelection = true
+            picker.beginSheetModal(for: panel) { [weak self] response in
+                if response == .OK { self?.send(picker.urls) }
+            }
+            return
+        }
         let selected = table.selectedRowIndexes.compactMap { files.indices.contains($0) ? files[$0] : nil }
         guard !saving, !selected.isEmpty, let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first else { return }
         saving = true

@@ -1,15 +1,14 @@
 #if arch(arm64)
 import AppKit
-import BrowserCore
 import SwiftUI
-import Virtualization
 
 /// AppKit delivers Finder drags to the VM display; ordinary clicks and keyboard input stay with VZ.
 private final class DropHintHost: NSHostingView<MachineFileDropHint> {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-final class MachineFileDropView: VZVirtualMachineView {
+final class MachineFileDropWindow: NSWindow, NSDraggingDestination {
+    weak var displayView: NSView?
     var isAvailable: () -> Bool = { false }
     var receive: (([URL]) -> Void)?
     var receiveImage: ((Data, NSPasteboard.PasteboardType) -> Void)?
@@ -20,21 +19,20 @@ final class MachineFileDropView: VZVirtualMachineView {
         (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = files(sender)
-        guard isAvailable(), sender.draggingSourceOperationMask.contains(.copy) else { return [] }
-        if urls.isEmpty {
-            guard receiveImage != nil, sender.draggingPasteboard.availableType(from: [.png, .tiff]) != nil else { return [] }
-        } else if !urls.allSatisfy({ VMFileTransfer.safeName($0.lastPathComponent) && VMShareFile.isRegularFile($0) }) {
-            return []
-        }
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let board = sender.draggingPasteboard
+        guard isAvailable(), sender.draggingSourceOperationMask.contains(.copy), let displayView,
+              board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+                || board.availableType(from: [.png, .tiff]) != nil else { return [] }
+        // Finder may grant access only when the drop completes. Open and validate the
+        // selected files in the copy operation, after AppKit delivers the URLs.
         if feedback == nil {
             let view = DropHintHost(rootView: MachineFileDropHint(title: words["files.drop"] ?? "Drop to send",
                                                                     detail: words["files.dropDetail"] ?? "Desktop · From Mac"))
             view.safeAreaRegions = []
-            view.frame = bounds
+            view.frame = displayView.bounds
             view.autoresizingMask = [.width, .height]
-            addSubview(view)
+            displayView.addSubview(view)
             feedback = view
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 view.alphaValue = 0
@@ -47,11 +45,11 @@ final class MachineFileDropView: VZVirtualMachineView {
         return .copy
     }
 
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { feedback != nil && isAvailable() ? .copy : [] }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { feedback != nil && isAvailable() }
-    override func draggingExited(_ sender: NSDraggingInfo?) { clearFeedback() }
-    override func draggingEnded(_ sender: NSDraggingInfo) { clearFeedback() }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { feedback != nil && isAvailable() ? .copy : [] }
+    func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { feedback != nil && isAvailable() }
+    func draggingExited(_ sender: NSDraggingInfo?) { clearFeedback() }
+    func draggingEnded(_ sender: NSDraggingInfo) { clearFeedback() }
+    func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         defer { clearFeedback() }
         guard feedback != nil, isAvailable(), let receive else { return false }
         let urls = files(sender)

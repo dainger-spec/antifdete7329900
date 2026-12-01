@@ -12,15 +12,16 @@ final class VMFileTransferTests: XCTestCase {
         for folder in [desktop, files.filesToGuest, files.filesFromGuest] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
-        let name = "Зима 🌙.png"
+        let name = "Зима 🌙 09:10:11.png"
         let data = Data((0...255).map(UInt8.init))
         let source = desktop.appendingPathComponent(name)
         try data.write(to: source)
         let delivered = try VMFileTransfer.copy(source, to: files.filesToGuest, name: name, fromGuest: false)
         XCTAssertEqual(try Data(contentsOf: delivered), data)
         try FileManager.default.copyItem(at: delivered, to: files.filesFromGuest.appendingPathComponent(name))
+        XCTAssertEqual(try VMFileTransfer.outgoingFiles(in: files.filesFromGuest).map(\.lastPathComponent), [name])
         let received = try VMFileTransfer.copy(files.filesFromGuest.appendingPathComponent(name), to: desktop, name: name, fromGuest: true)
-        XCTAssertEqual(received.lastPathComponent, "Зима 🌙 (2).png")
+        XCTAssertEqual(received.lastPathComponent, "Зима 🌙 09:10:11 (2).png")
         XCTAssertEqual(try Data(contentsOf: received), data)
         XCTAssertEqual(try Data(contentsOf: source), data)
         XCTAssertGreaterThan(getxattr(received.path, "com.apple.quarantine", nil, 0, 0, 0), 0)
