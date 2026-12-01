@@ -88,9 +88,8 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
     /// The machine's window opens full screen.
     public var startsFullScreen: Bool
     /// A machine without a proxy: its time zone and language follow where this Mac's own
-    /// connection comes out (its VPN, when one is on), found at every start. The person's own
-    /// choice, off unless made: finding it is a request from this Mac to a service that says where
-    /// an address is. Off: the Mac's time zone and the base system's language (or set by hand,
+    /// connection comes out (its VPN, when one is on), found at every start. New machines default
+    /// to this lookup. Off: the Mac's time zone and the base system's language (or set by hand,
     /// `localeFollowsProxy` off). With a proxy it means nothing: `localeFollowsProxy` does.
     public var localeFollowsConnection: Bool
     /// The keyboard's layouts in the machine: nil — the base system's, as they are; "auto"
@@ -125,7 +124,7 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
                 computerName: String? = nil, opensSafari: Bool = true, colorIndex: Int? = nil, lumenWallpaper: Bool = true,
                 regionCode: String? = nil, hourCycle: String? = nil, firstWeekday: Int? = nil, dockPosition: String? = nil,
                 dockAutohide: Bool? = nil, dockSize: String? = nil, scrollBars: String? = nil, moreStartURLs: [String] = [],
-                blockedHosts: [String] = [], startsFullScreen: Bool = false, localeFollowsConnection: Bool = false,
+                blockedHosts: [String] = [], startsFullScreen: Bool = false, localeFollowsConnection: Bool = true,
                 keyboard: String? = nil, instantWake: Bool = false, browserMode: Bool = false,
                 sleepsScreenWhenHidden: Bool = false) {
         self.id = id

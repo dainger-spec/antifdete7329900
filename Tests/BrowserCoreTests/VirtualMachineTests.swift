@@ -158,18 +158,13 @@ final class VMProfileTests: XCTestCase {
         XCTAssertNil(VMProfile(name: "A").followingProxy(check: check).timeZoneIdentifier)
     }
 
-    /// A machine without a proxy takes the time zone and language of the place this Mac's own
-    /// connection comes out at only when the person chose that for it: finding the place is a
-    /// request from this Mac to a service.
-    func testWithoutAProxyTheConnectionIsFollowedOnlyWhereThePersonChoseIt() throws {
+    func testNewMachinesFollowTheConnectionAndExistingMachinesKeepTheirLocaleChoice() throws {
         let exit = ProxyCheckResult(checkedAt: Date(), exitIP: "203.0.113.9", countryCode: "de", timeZoneIdentifier: "Europe/Berlin")
-        // Not chosen: nothing is asked, and nothing taken.
-        let plain = VMProfile(name: "A")
+        let plain = VMProfile(name: "A", localeFollowsConnection: false)
         XCTAssertFalse(plain.localeFollowsConnection)
         XCTAssertFalse(plain.asksWhereTheConnectionComesOut)
         XCTAssertEqual(plain.followingConnection(exit: exit), plain)
-        // Chosen.
-        let chosen = VMProfile(name: "A", localeFollowsConnection: true)
+        let chosen = VMProfile(name: "A")
         XCTAssertTrue(chosen.asksWhereTheConnectionComesOut)
         let followed = chosen.followingConnection(exit: exit)
         XCTAssertEqual(followed.timeZoneIdentifier, "Europe/Berlin")
@@ -191,6 +186,8 @@ final class VMProfileTests: XCTestCase {
         XCTAssertEqual(own.followingConnection(exit: exit), own)
         // Kept through a save, and absent in a list from before the choice.
         XCTAssertTrue(try JSONCoding.decoder.decode(VMProfile.self, from: JSONCoding.encoder.encode(chosen)).localeFollowsConnection)
+        XCTAssertFalse(try JSONCoding.decoder.decode(VMProfile.self, from: JSONCoding.encoder.encode(plain)).localeFollowsConnection)
+        XCTAssertFalse(plain.duplicate(named: "B").localeFollowsConnection)
         let old = #"{"id":"6F1C2E8A-0B0D-4C36-9C2A-7E7C0A1B2C3D","name":"Old","displayID":"macbook-air-13","memoryGB":4,"macAddress":"02:11:22:33:44:55"}"#
         XCTAssertFalse(try JSONCoding.decoder.decode(VMProfile.self, from: Data(old.utf8)).localeFollowsConnection)
         // A region of the person's own goes with a language set by hand only.
