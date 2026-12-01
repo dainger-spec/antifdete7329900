@@ -100,21 +100,9 @@ final class AccountHTTP: AccountTransport, @unchecked Sendable {
         if let bearer = request.bearer {
             http.setValue("Bearer " + bearer.unredacted(), forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: http, delegate: AccountRedirects())
+        let (data, response) = try await session.data(for: http, delegate: SameOriginRedirects())
         guard let answer = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return AccountResponse(status: answer.statusCode, body: data, retryAfter: answer.value(forHTTPHeaderField: "Retry-After"))
-    }
-}
-
-private final class AccountRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let base = task.originalRequest?.url, let target = request.url,
-              AccountRequest.isOnServer(target, base: base) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
     }
 }
 

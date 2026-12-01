@@ -151,17 +151,17 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            session.dataTask(with: request) { data, response, error in
-                if let error {
-                    continuation.resume(throwing: CoreError.io("sync request failed: \(error.localizedDescription)"))
-                } else if let http = response as? HTTPURLResponse {
-                    continuation.resume(returning: (data ?? Data(), http))
-                } else {
-                    continuation.resume(throwing: CoreError.io("sync request returned no HTTP response"))
-                }
-            }.resume()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request, delegate: SameOriginRedirects())
+        } catch {
+            throw CoreError.io("sync request failed: \(error.localizedDescription)")
         }
+        guard let http = response as? HTTPURLResponse else {
+            throw CoreError.io("sync request returned no HTTP response")
+        }
+        return (data, http)
     }
 
     private static func expect(_ response: HTTPURLResponse, _ body: Data, _ accepted: Set<Int>) throws {
