@@ -40,14 +40,15 @@ enum LicenseSelfTest {
         let file = AccountFile(directory: folder, credentials: keychain)
         var record = AccountRecord()
         record.deviceID = UUID().uuidString
-        let token = ServerToken(UUID().uuidString)
+        let fixtureText = UUID().uuidString
+        let token = ServerToken(fixtureText)
         record.deviceToken = token
         try legacy.save(record)
         try file.save(record)
         guard var restored = try file.load(), let reference = restored.deviceTokenReference else { return false }
         defer { try? keychain.remove(reference) }
         let metadata = try Data(contentsOf: file.url)
-        guard metadata.range(of: Data(token.unredacted().utf8)) == nil else { return false }
+        guard metadata.range(of: Data(fixtureText.utf8)) == nil else { return false }
         try file.restoreDeviceToken(in: &restored)
         guard restored.deviceToken == token else { return false }
         restored.signOut(because: nil)

@@ -21,6 +21,9 @@ import sys
 import tempfile
 
 CALL = re.compile(r"\.unredacted\s*\(")
+DEVICE_KEYCHAIN = os.path.join("PrivacyBrowser", "App", "Account", "DeviceKeychain.swift")
+# The device credential may enter the Keychain value field. Other uses in this file are checked.
+KEYCHAIN_VALUE = "query[kSecValueData as String] = Data(token.unredacted().utf8)"
 
 ALLOWED = {
     os.path.join("BrowserCore", "License", "AccountKey.swift"):
@@ -57,7 +60,7 @@ def scan(root):
             with open(path, encoding="utf-8") as handle:
                 for number, line in enumerate(handle, 1):
                     code = line.split("//", 1)[0]
-                    if CALL.search(code):
+                    if CALL.search(code) and not (relative == DEVICE_KEYCHAIN and code.strip() == KEYCHAIN_VALUE):
                         found.append((relative, number, line.strip()))
     return found
 
@@ -68,6 +71,7 @@ def self_check():
         "b.swift": 'UserDefaults.standard.set(key.unredacted(), forKey: "licenseKey")',
         "c.swift": 'let text = token .unredacted ()',
         "d.swift": '    Text(account.key.unredacted())',
+        DEVICE_KEYCHAIN: KEYCHAIN_VALUE + '\nprint(token.unredacted())',
     }
     allowed = {
         "e.swift": '// key.unredacted() said in a comment only',
@@ -76,6 +80,7 @@ def self_check():
     }
     with tempfile.TemporaryDirectory() as root:
         for name, line in {**forbidden, **allowed}.items():
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
             with open(os.path.join(root, name), "w", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         # An allowed file, where the call is expected.
@@ -83,7 +88,11 @@ def self_check():
         os.makedirs(os.path.dirname(allowed_path), exist_ok=True)
         with open(allowed_path, "w", encoding="utf-8") as handle:
             handle.write('body["key"] = key.unredacted()\n')
-        flagged = {path for path, *_ in scan(root)}
+        hits = scan(root)
+        if [(number, line) for path, number, line in hits if path == DEVICE_KEYCHAIN] != [(2, 'print(token.unredacted())')]:
+            print("account key self-check FAILED: only a direct Keychain value assignment may unwrap a device token")
+            return 1
+        flagged = {path for path, *_ in hits}
     missed = sorted(set(forbidden) - flagged)
     wrong = sorted(flagged - set(forbidden))
     if missed or wrong:
