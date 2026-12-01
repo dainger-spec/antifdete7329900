@@ -11,6 +11,8 @@
 #
 # Exit 0 when it passed, 1 when not; its lines are in <out>/check.txt, the proxy's in <out>/proxy.txt.
 # TITLE names the notice on the run's page. QUICK=1 types "google" once, in one launch, per engine.
+# The Google check also renders fixture pages in direct and proxied profiles while the selected
+# tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
 # PB_ADDRESS_BAR_LANGUAGE sets the profile's language (e.g. en-GB). In that case Google first
 # searches from a blank tab. PB_ADDRESS_BAR_RESTORED_PROFILE=1 gives the temporary Google
 # profile archived search preferences for Bing and a damaged history file before launch.

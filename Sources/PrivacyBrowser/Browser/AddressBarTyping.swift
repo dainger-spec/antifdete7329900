@@ -67,6 +67,75 @@ enum AddressBarTyping {
     /// then the composed text inserted), in the field editor, rather than typed key by key.
     static let composedPrefix = "ime:"
 
+    /// A selected Safari tab whose page is not exposed by the visible view hierarchy (0.1.31).
+    /// Hold that state until WebKit has actually rendered each response from the local fixture.
+    static func checkColdTab(in window: NSWindow, field: NSTextField, base: URL) async -> (Bool, String) {
+        guard base.scheme == "http", base.host == "127.0.0.1" || base.host == "address.selftest.invalid",
+              base.user == nil, base.password == nil else { return (false, "unexpected fixture address") }
+        guard let page = SafariChromeHost.frontPage(in: window), let store = ProfileNetworkGuard.session?.dataStore,
+              page.configuration.websiteDataStore === store else { return (false, "no visible profile page at startup") }
+        func rendered(_ url: URL) async -> Bool {
+            for _ in 0..<100 {
+                if page.url == url, page.title == "PB proxied " + url.path + (url.query.map { "?" + $0 } ?? ""),
+                   let body = try? await page.evaluateJavaScript("document.body.innerText") as? String,
+                   body.contains("PB-PROXY-OK") { return true }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return false
+        }
+        guard await rendered(base.appendingPathComponent("lumen-cold-start")) else { return (false, "startup document missing") }
+        // Reproduce both conditions from the report. Hiding the page alone is insufficient:
+        // a healthy native loadURL: can still start the request and mask a broken fallback.
+        let selector = NSSelectorFromString("loadURL:")
+        guard let tab = SafariTabs.tabs().first(where: { $0.window === window && $0.isSelected })?.item,
+              let method = class_getInstanceMethod(Swift.type(of: tab), selector),
+              method_getNumberOfArguments(method) == 3, let encoding = method_getTypeEncoding(method),
+              String(cString: encoding).hasPrefix("v"),
+              let addressType = method_copyArgumentType(method, 2) else { return (false, "no native tab loader for the fixture") }
+        defer { free(addressType) }
+        guard String(cString: addressType).hasPrefix("@") else { return (false, "incompatible native tab loader") }
+        typealias Load = @convention(c) (NSObject, Selector, NSURL) -> Void
+        let original = method_getImplementation(method)
+        let native = unsafeBitCast(original, to: Load.self)
+        let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
+            if item === tab, url.host == base.host { return }
+            native(item, selector, url)
+        }
+        let replacement = imp_implementationWithBlock(ignoreFixture)
+        method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+        let notices = SafariChrome.noticesPresented
+        for search in [true, false] {
+            let url = search ? base.appendingPathComponent("search").appending(queryItems: [.init(name: "q", value: "cold")])
+                             : base.appendingPathComponent("lumen-cold-address")
+            let text = search ? "cold" : url.absoluteString
+            guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window) else {
+                return (false, "no address field editor")
+            }
+            editor.string = text
+            page.isHidden = true
+            defer { page.isHidden = false }
+            guard SafariChromeHost.frontPage(in: window) == nil else { return (false, "fixture still exposes a visible page") }
+            AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: nil) {
+                if search {
+                    AddressBarCommit.confirmSearch(url, text: text, in: window)
+                    NSException(name: .invalidArgumentException, reason: "Controlled unavailable navigation", userInfo: nil).raise()
+                }
+            }
+            guard await rendered(url), AddressBarCommit.current?.rescued == url else {
+                return (false, "no recovered \(search ? "search" : "address") document")
+            }
+            page.isHidden = false
+            guard SafariChromeHost.frontPage(in: window) === page, SafariChrome.noticesPresented == notices else {
+                return (false, "navigation left the active tab or displayed a notice")
+            }
+        }
+        return (true, "startup, search and typed URL rendered in the same profile tab without a notice")
+    }
+
     /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.
     static func checkRecovery(in window: NSWindow, field: NSTextField) async -> (Bool, String) {
         guard let page = SafariChromeHost.frontPage(in: window) else { return (false, "no page") }

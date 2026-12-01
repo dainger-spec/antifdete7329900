@@ -49,6 +49,7 @@ enum WindowProbeAction: Codable, Equatable {
     /// what was thrown and done on the way, as JSON in `detail` (`AddressBarTyping.Entered`).
     case enterInAddressBar(String, firstCompletion: Bool)
     case addressBarRecovery
+    case coldTabNavigation(String)
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
     /// where Safari's path getters pointed, as JSON in `detail` (`SafariStores.Report`).
     case safariStores
@@ -327,6 +328,10 @@ enum WindowProbe {
             look.action = "address bar recovery"
             if let window, let field = addressField(in: window) {
                 (look.found, look.detail) = await AddressBarTyping.checkRecovery(in: window, field: field)
+            }
+        case .coldTabNavigation(let fixture):
+            if let window, let field = addressField(in: window), let base = URL(string: fixture) {
+                (look.found, look.detail) = await AddressBarTyping.checkColdTab(in: window, field: field, base: base)
             }
         case .safariStores:
             look.action = "Safari's stores"

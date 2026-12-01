@@ -83,6 +83,7 @@ enum SafariTabs {
 
     /// What `item`'s method `name` returns (checked by `returnsObject` first); nil when it throws.
     private static func object(_ item: NSObject, _ name: String) -> AnyObject? {
+        guard returnsObject(item, name) else { return nil }
         var value: AnyObject?
         if let exception = PBCatchException({ value = item.perform(NSSelectorFromString(name))?.takeUnretainedValue() }) {
             log.error("A tab of Safari's threw \(exception.name.rawValue, privacy: .public) when asked for its page")
@@ -97,7 +98,7 @@ enum SafariTabs {
         let found: Reading
         if let name = addressGetters.first(where: { !distrusted.contains($0) && returnsObject(item, $0) }) {
             found = .address(name)
-        } else if returnsObject(item, "webView") {
+        } else if returnsObject(item, "currentWebView") || returnsObject(item, "webView") {
             found = .webView
         } else {
             found = .none
@@ -135,7 +136,36 @@ enum SafariTabs {
     }
 
     static func webView(of item: NSObject) -> WKWebView? {
-        returnsObject(item, "webView") ? object(item, "webView") as? WKWebView : nil
+        for name in ["currentWebView", "webView"] {
+            if let page = object(item, name) as? WKWebView { return page }
+        }
+        return nil
+    }
+
+    /// The window can name its active tab even while AppKit is attaching the tab view.
+    static func selectedItem(in window: NSWindow) -> NSObject? {
+        guard SafariChromeHost.isBrowserWindow(window) else { return nil }
+        if let controller = window.windowController,
+           let item = object(controller, "selectedTab") as? NSTabViewItem,
+           item.responds(to: NSSelectorFromString("loadURL:")) { return item }
+        return tabs().first { $0.window === window && $0.isSelected }?.item
+    }
+
+    /// On a newly opened tab Safari can already have a content controller while no WKWebView
+    /// is in the window hierarchy yet. Let that controller construct its normal profile page.
+    static func preparePage(in window: NSWindow) -> WKWebView? {
+        guard let store = ProfileNetworkGuard.session?.dataStore,
+              SafariChromeHost.isBrowserWindow(window), let owner = window.windowController else { return nil }
+        let tab = selectedItem(in: window)
+        if let tab, let page = webView(of: tab),
+           page.configuration.websiteDataStore === store { return page }
+        let controller = object(owner, "currentBrowserViewControllerForNavigationPurposes") as? NSViewController
+            ?? tab.flatMap { object($0, "currentBrowserViewController") as? NSViewController }
+        guard let controller, returnsObject(controller, "webView"),
+              PBCatchException({ controller.loadViewIfNeeded() }) == nil,
+              let page = object(controller, "webView") as? WKWebView,
+              page.configuration.websiteDataStore === store else { return nil }
+        return page
     }
 
     /// The tab's page; nil for a tab without one, and for a tab left on an address that became a

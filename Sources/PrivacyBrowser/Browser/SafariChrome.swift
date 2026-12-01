@@ -1798,11 +1798,14 @@ enum SafariChrome {
         }
         // Nothing of this window is worth restoring: what opens is the profile's business.
         controller.window?.isRestorable = false
-        if let address, let tab = firstTab(of: windowClass) {
-            let selector = NSSelectorFromString("loadURL:")
-            if tab.responds(to: selector),
-               let exception = PBCatchException({ _ = tab.perform(selector, with: address as NSURL) }) {
-                log.error("Safari's tab threw \(exception.name.rawValue, privacy: .public) loading the start page: \(exception.reason ?? "", privacy: .private)")
+        if let address, let window = controller.window {
+            let visible = SafariChromeHost.frontPage(in: window)
+            let coldPage = visible == nil ? SafariTabs.preparePage(in: window) : nil
+            if coldPage?.load(URLRequest(url: address)) == nil {
+                let tab = SafariChromeHost.isHosting ? SafariTabs.selectedItem(in: window) : firstTab(of: windowClass)
+                if tab.map({ load(address, in: $0) }) != true {
+                    _ = visible?.load(URLRequest(url: address))
+                }
             }
         }
         log.notice("Safari's chrome is up\(address.map { ", at " + $0.absoluteString } ?? "")")

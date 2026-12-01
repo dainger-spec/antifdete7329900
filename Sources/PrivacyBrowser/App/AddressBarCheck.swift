@@ -54,11 +54,11 @@ enum AddressBarCheck {
         }
         let chosen = engines
         let quick = arguments.contains("--quick")
-        Task { @MainActor in exit(await run(chosen, quick: quick)) }
+        Task { @MainActor in exit(await run(chosen, quick: quick, coldTab: arguments.contains("--cold-tab"))) }
         application.run()
     }
 
-    private static func run(_ engines: [SearchEngine], quick: Bool) async -> Int32 {
+    private static func run(_ engines: [SearchEngine], quick: Bool, coldTab: Bool) async -> Int32 {
         guard !AppEnvironment.isSandboxed else {
             print("\(tag) FAIL the sandboxed build runs no process per profile")
             return 1
@@ -84,6 +84,17 @@ enum AddressBarCheck {
         print("\(tag) INFO macOS \(ProcessInfo.processInfo.operatingSystemVersionString), Safari \(HostSafari.version), "
               + "locale \(Locale.current.identifier), the vault in ~/Library/Application Support")
         var failed = 0
+        if coldTab || engines.contains(.google) {
+            for direct in [true, false] {
+                let fixture = direct ? "http://127.0.0.1:\(port)" : "http://address.selftest.invalid"
+                let problems = await check(.google, texts: [], launches: 1, full: false, repository: repository,
+                                           port: port, coldFixture: fixture, direct: direct)
+                let label = "cold tab, " + (direct ? "direct" : "proxied")
+                print(problems.isEmpty ? "\(tag) PASS \(label)" : "\(tag) FAIL \(label): \(problems.joined(separator: "; "))")
+                if !problems.isEmpty { failed += 1 }
+            }
+            if coldTab { return failed == 0 ? 0 : 1 }
+        }
         for engine in engines {
             // Google, the default and the customers' engine, more ways: Cyrillic, an input method's
             // composing, and the same profile launched a second time (its home no longer new).
@@ -104,13 +115,16 @@ enum AddressBarCheck {
     }
 
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
-                              repository: ProfileRepository, port: Int) async -> [String] {
+                              repository: ProfileRepository, port: Int, coldFixture: String? = nil,
+                              direct: Bool = false) async -> [String] {
         let language = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_LANGUAGE"]
         let firstSearch = engine == .google && language != nil
         let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
         let historyURL = "http://www.google.selftest.invalid/search?q=google"
         let startURL: URL?
-        if firstSearch {
+        if let coldFixture {
+            startURL = URL(string: coldFixture + "/lumen-cold-start")
+        } else if firstSearch {
             startURL = URL(string: "about:blank")
         } else if engine == .google || engine == .duckDuckGo {
             startURL = nil
@@ -121,8 +135,9 @@ enum AddressBarCheck {
         do {
             profile = try repository.create(name: "Address bar \(engine.name)", configuration: ProfileConfiguration(
                 startURL: startURL,
-                proxy: ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), ephemeral: false,
-                matchProxyLocation: false, searchEngine: engine == .google ? nil : engine, languageOverride: language))
+                proxy: direct ? nil : ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), ephemeral: false,
+                matchProxyLocation: false, searchEngine: engine == .google ? nil : engine,
+                localRequests: direct ? .allowed : .protected, languageOverride: language))
             if restored {
                 // An old engine choice and an interrupted history write, in this check's vault only.
                 let vault = SafariHomeVault(repository: repository)
@@ -170,6 +185,12 @@ enum AddressBarCheck {
             // The window settles (its first page, its toolbar) before a person would type; a second tab
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if let coldFixture {
+                let check = await ask(.coldTabNavigation(coldFixture), 60)
+                print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
+                if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
+                return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]
+            }
             let storesBefore = await ask(.safariStores)
             if restored, launch == 1 {
                 let report = storesBefore.flatMap { try? JSONDecoder().decode(SafariStores.Report.self, from: Data($0.detail.utf8)) }

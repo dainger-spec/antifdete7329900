@@ -141,6 +141,7 @@ enum AddressBarCommit {
            !intent.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let website = AddressBarIntent.website(typed: intent.typed) {
                 intent.submittedWebsite = website
+                if intent.page == nil { _ = SafariTabs.preparePage(in: window) }
             } else if !recognizesNativeSearch || !SafariChrome.searchObserverReady {
                 intent.unavailableSearchComponent = "unavailable Safari search handler"
             } else if let providers {
@@ -226,13 +227,15 @@ enum AddressBarCommit {
     static func openSearch(_ text: String, in window: NSWindow, eventTimestamp: TimeInterval? = nil) -> Bool {
         guard let url = SafariChrome.addressBarSearchURL(for: text) else { return false }
         confirmSearch(url, text: text, in: window, eventTimestamp: eventTimestamp)
-        let tab = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
+        // A cold tab may still have only its start-page view in the window. Asking Safari to
+        // navigate before its content controller has a web view can yield a nil navigation.
+        let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window)
+        let tab = SafariTabs.selectedItem(in: window)
         if let tab, SafariChrome.load(url, in: tab) {
             searchesDone += 1
             return true
         }
-        guard let page = SafariChromeHost.frontPage(in: window) else { return false }
-        page.load(URLRequest(url: url))
+        guard let page, page.load(URLRequest(url: url)) != nil else { return false }
         searchesDone += 1
         return true
     }
@@ -306,7 +309,7 @@ enum AddressBarCommit {
             }
         }
         if intent.page == nil {
-            intent.tabWithoutPage = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
+            intent.tabWithoutPage = SafariTabs.selectedItem(in: window)
         }
         current?.observations.removeAll()
         current = intent
@@ -377,8 +380,8 @@ enum AddressBarCommit {
         if intent.navigationStarted { return true }
         guard let window = intent.window else { return false }
         if let original = intent.tabWithoutPage,
-           let selected = SafariTabs.tabs().first(where: { $0.window === window && $0.isSelected }),
-           selected.item !== original { return true }
+           let selected = SafariTabs.selectedItem(in: window),
+           selected !== original { return true }
         let front = SafariChromeHost.frontPage(in: window)
         if let front, front !== intent.page {
             // A start tab getting its first, still-empty web view has not navigated yet.
@@ -436,7 +439,9 @@ enum AddressBarCommit {
         let shown = url.host ?? url.scheme ?? "?"
         log.error("Recovering an address-bar navigation (\(place, privacy: .public)) to \(shown, privacy: .private)")
         rescues.append("\(place) → \(url.absoluteString)")
-        let tab = SafariTabs.tabs().first { $0.window === window && $0.isSelected }?.item
+        let tab = SafariTabs.selectedItem(in: window)
+        if SafariChromeHost.frontPage(in: window) == nil, let page = SafariTabs.preparePage(in: window),
+           page.load(URLRequest(url: url)) != nil { return }
         if let tab, SafariChrome.load(url, in: tab) {
             // Safari's own tab took it: if it does not start loading, its web view is told directly.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -455,17 +460,13 @@ enum AddressBarCommit {
             for attempt in 0...8 {
                 guard current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
-                if let page = SafariChromeHost.frontPage(in: window) {
-                    page.load(URLRequest(url: url))
+                if let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window),
+                   page.load(URLRequest(url: url)) != nil {
                     return
                 }
                 // The start tab may still be attaching its web view.
                 if attempt < 8 {
                     try? await Task.sleep(nanoseconds: 150_000_000)
-                } else if let selected = SafariTabs.tabs().first(where: { $0.window === window && $0.isSelected }),
-                          let page = SafariTabs.webView(of: selected.item) {
-                    page.load(URLRequest(url: url))
-                    return
                 }
             }
             failedToLoad(place)
@@ -474,7 +475,7 @@ enum AddressBarCommit {
 
     /// Nothing could load what was asked: the window says so, never silence.
     private static func failedToLoad(_ place: String) {
-        log.error("What the address bar asked for could not be loaded after Safari's code threw (\(place, privacy: .public))")
+        log.error("Address-bar recovery could not start a load in the selected tab (\(place, privacy: .public))")
         SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
     }
 }
