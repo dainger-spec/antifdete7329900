@@ -8,6 +8,88 @@ private final class DropHintHost: NSHostingView<MachineFileDropHint> {
 }
 
 final class MachineFileDropWindow: NSWindow, NSDraggingDestination {
+    enum PasteDelivery {
+        case ready, unavailable
+        /// nil until the guest has installed the text, false if a newer copy supersedes it.
+        case waiting(() -> Bool?)
+    }
+
+    var preparePaste: (() -> PasteDelivery)?
+    private var pasteTask: Task<Void, Never>?
+    private var heldKeys: [NSEvent] = []
+    private weak var pasteResponder: NSResponder?
+
+    override func sendEvent(_ event: NSEvent) {
+        if pasteTask != nil {
+            switch event.type {
+            case .keyDown, .keyUp, .flagsChanged:
+                // In particular, retain Command-up after V-up, even on a very quick tap.
+                if heldKeys.count < 128 { heldKeys.append(event); return }
+                finishPaste(deliver: false)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                finishPaste(deliver: false)
+            default: break
+            }
+        }
+        if event.type == .keyDown, isPaste(event), isKeyWindow, attachedSheet == nil,
+           let view = firstResponder as? NSView, let displayView,
+           view === displayView || view.isDescendant(of: displayView), let preparePaste {
+            switch preparePaste() {
+            case .ready: break
+            case .unavailable: NSSound.beep(); return
+            case .waiting(let received):
+                heldKeys = [event]
+                pasteResponder = firstResponder
+                pasteTask = Task { @MainActor [weak self] in
+                    let clock = ContinuousClock()
+                    let deadline = clock.now + .seconds(3)
+                    while !Task.isCancelled {
+                        guard let self else { return }
+                        if let result = received() {
+                            self.finishPaste(deliver: result)
+                            return
+                        }
+                        if clock.now >= deadline {
+                            self.finishPaste(deliver: false)
+                            NSSound.beep()
+                            return
+                        }
+                        do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                    }
+                }
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    private func isPaste(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let nonLatinV = event.keyCode == 9 && key.unicodeScalars.contains { !$0.isASCII }
+        return modifiers == .command && (key == "v" || event.characters?.lowercased() == "v" || nonLatinV)
+    }
+
+    func finishPaste(deliver: Bool) {
+        guard pasteTask != nil else { return }
+        pasteTask?.cancel()
+        pasteTask = nil
+        let events = heldKeys
+        heldKeys.removeAll()
+        let sameTarget = isKeyWindow && attachedSheet == nil && firstResponder === pasteResponder
+        pasteResponder = nil
+        // No delayed paste into a different field or window. Keep the source keyboard's
+        // modifier state in sync, and preserve subsequent typing for the original field.
+        var skipped: Set<UInt16> = []
+        for event in events {
+            if event.type == .flagsChanged { super.sendEvent(event); continue }
+            guard sameTarget else { continue }
+            if !deliver && event.type == .keyDown && isPaste(event) { skipped.insert(event.keyCode); continue }
+            if event.type == .keyUp && skipped.remove(event.keyCode) != nil { continue }
+            super.sendEvent(event)
+        }
+    }
+
     weak var displayView: NSView?
     var isAvailable: () -> Bool = { false }
     var receive: (([URL]) -> Void)?

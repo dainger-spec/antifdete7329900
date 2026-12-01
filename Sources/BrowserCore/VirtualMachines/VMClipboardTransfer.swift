@@ -108,16 +108,26 @@ public struct VMClipboardSync {
     private let transfer: VMClipboardTransfer
     private var lastChange: Int?
     private var pending: (id: UUID, deadline: TimeInterval)?
+    private var expiredChange: Int?
+
+    public var pendingID: UUID? { pending?.id }
 
     public init(transfer: VMClipboardTransfer) { self.transfer = transfer }
 
     public func needsText(at change: Int) -> Bool { change != lastChange }
 
     public mutating func retireOffer(for change: Int, now: TimeInterval) throws {
-        guard let pending,
-              change != lastChange || now >= pending.deadline || transfer.acknowledged(pending.id) else { return }
+        guard let pending else { return }
+        let delivered = transfer.acknowledged(pending.id)
+        guard change != lastChange || now >= pending.deadline || delivered else { return }
         try transfer.discardHostOffer()
         self.pending = nil
+        expiredChange = change == lastChange && !delivered ? change : nil
+    }
+
+    /// Only an explicit paste retries expired text. Polling must not keep publishing it.
+    public mutating func retryExpiredOffer(at change: Int) {
+        if expiredChange == change { lastChange = nil; expiredChange = nil }
     }
 
     public mutating func copy(at change: Int, now: TimeInterval, changeCount: () -> Int,
@@ -133,6 +143,7 @@ public struct VMClipboardSync {
         } catch VMClipboardTransfer.Failure.tooLarge {
             // Do not keep fetching the same oversize item on every poll.
         }
+        expiredChange = nil
         lastChange = change
     }
 }

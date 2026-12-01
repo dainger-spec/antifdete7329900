@@ -554,8 +554,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             window.contentView = screen
             self.screen = screen
         }
+        window.displayView = view
         if request.transfersFiles == true {
-            window.displayView = view
             window.words = request.texts
             window.isAvailable = { [weak self] in self?.canAcceptFiles == true }
             window.receive = { [weak self] in self?.sendFiles($0) }
@@ -635,6 +635,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        (window as? MachineFileDropWindow)?.finishPaste(deliver: false)
         clipboardWindowResignedAt = ProcessInfo.processInfo.systemUptime
     }
 
@@ -974,12 +975,23 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     private func endClipboardTransfer() {
+        if let window = window as? MachineFileDropWindow {
+            window.preparePaste = nil
+            window.finishPaste(deliver: false)
+        }
         clipboardTask?.cancel()
         clipboardTask = nil
         if let files { try? VMClipboardTransfer(files: files).discard() }
     }
 
     private static let clipboardOrigin = NSPasteboard.PasteboardType("io.lumenbrowser.vm-clipboard-origin")
+
+    private static func shareableText(on board: NSPasteboard) -> String? {
+        let excluded: [NSPasteboard.PasteboardType] = [.fileURL, clipboardOrigin,
+            .init("org.nspasteboard.ConcealedType"), .init("org.nspasteboard.TransientType")]
+        guard board.availableType(from: excluded) == nil else { return nil }
+        return board.string(forType: .string)
+    }
 
     private func startClipboardSync() {
         guard request.sharesClipboard == true, let revision = request.settingsRevision,
@@ -992,6 +1004,24 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             var sync = VMClipboardSync(transfer: transfer)
             var toolsVersion: Int?
             var guestMaySend = false
+            (self?.window as? MachineFileDropWindow)?.preparePaste = { [weak self] in
+                guard let self, self.machine?.state == .running, !self.stopping, !self.finished,
+                      let version = toolsVersion, version >= VMGuestTools.clipboardImportFrom else { return .ready }
+                if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return .ready }
+                let change = board.changeCount
+                let now = ProcessInfo.processInfo.systemUptime
+                do {
+                    try sync.retireOffer(for: change, now: now)
+                    sync.retryExpiredOffer(at: change)
+                    try sync.copy(at: change, now: now, changeCount: { board.changeCount }) { Self.shareableText(on: board) }
+                } catch { return .unavailable }
+                guard board.changeCount == change else { return .unavailable }
+                guard let id = sync.pendingID else { return .ready }
+                return .waiting {
+                    guard board.changeCount == change else { return false }
+                    return transfer.acknowledged(id) ? true : nil
+                }
+            }
             while !Task.isCancelled {
                 guard let self, !self.stopping, !self.finished else { return }
                 var delay = 200
@@ -1022,10 +1052,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                             } else {
                                 if macChanged {
                                     try sync.copy(at: change, now: now, changeCount: { board.changeCount }) {
-                                        let excluded: [NSPasteboard.PasteboardType] = [.fileURL, Self.clipboardOrigin,
-                                            .init("org.nspasteboard.ConcealedType"), .init("org.nspasteboard.TransientType")]
-                                        guard board.availableType(from: excluded) == nil else { return nil }
-                                        return board.string(forType: .string)
+                                        Self.shareableText(on: board)
                                     }
                                 } else if let guestText, board.changeCount == change,
                                           self.window?.isKeyWindow == true || ProcessInfo.processInfo.systemUptime - self.clipboardWindowResignedAt < 1.5 {
