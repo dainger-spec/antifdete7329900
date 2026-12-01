@@ -134,6 +134,10 @@ enum AccountSwitchScenario {
         defer { server.stop() }
         setenv("PB_ACCOUNT_SERVER_URL", "http://127.0.0.1:\(server.port)", 1)
         setenv("PB_ENTITLEMENT_PUBLIC_KEYS", "\(server.keyID)=\(server.publicKey.base64EncodedString())", 1)
+        guard let configuration = AccountConfiguration.main, configuration.source == .environment,
+              configuration.serverURL.absoluteString == "http://127.0.0.1:\(server.port)" else {
+            throw Failure("this scenario requires its own local account server")
+        }
 
         // The site, on the same port in every run: localStorage and IndexedDB are kept per origin.
         let site = SwitchSite()
@@ -219,7 +223,11 @@ enum AccountSwitchScenario {
 
     /// The app as it starts: its model made, the vault opened with the master password.
     private static func opened() async throws -> AppModel {
-        let model = AppModel()
+        // The ad-hoc CI app cannot use the data-protection Keychain. Its isolated
+        // vault may retain the local server's disposable account between phases.
+        let accountModel = LicenseModel(root: AppEnvironment.vaultDirectory,
+                                        deviceCredentials: TouchIDUnlock.buildCanKeepKey ? DeviceKeychain() : nil)
+        let model = AppModel(accountModel: accountModel)
         await model.unlock(password: password)
         guard model.phase == .unlocked else { throw Failure("the vault did not open: \(model.phase)") }
         return model

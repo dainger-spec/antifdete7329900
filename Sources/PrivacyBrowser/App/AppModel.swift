@@ -243,7 +243,7 @@ final class AppModel: ObservableObject {
     @Published var welcomeFinished = false
     private var licenseObservation: AnyCancellable?
 
-    init() {
+    init(accountModel: LicenseModel? = nil) {
         _engineWarning = Published(initialValue: EngineWarning.unseen(EngineWarning.current))
         // Before the vault is looked for: a vault a sandboxed build of this app left in its
         // container is this build's to use (an unsandboxed build hosts Safari's chrome).
@@ -263,7 +263,7 @@ final class AppModel: ObservableObject {
         let firstPhase: Phase = MasterVault.exists(in: root) ? .locked : .setup
         phase = firstPhase
         welcome = WelcomeLaunch.decide(firstLaunch: firstPhase == .setup)
-        license = LicenseModel(root: root)
+        license = accountModel ?? LicenseModel(root: root)
         let accountDone = !license.isConfigured || license.record.isSignedIn
         accountStepDone = accountDone
         // The master password's screen is this run's first: no sign-in comes before it.
