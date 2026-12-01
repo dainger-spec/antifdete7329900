@@ -156,6 +156,7 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
         do {
             (data, response) = try await session.data(for: request, delegate: SameOriginRedirects())
         } catch {
+            try Task.checkCancellation()
             throw CoreError.io("sync request failed: \(error.localizedDescription)")
         }
         guard let http = response as? HTTPURLResponse else {
