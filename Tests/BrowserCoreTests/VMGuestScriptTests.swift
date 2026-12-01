@@ -94,6 +94,9 @@ final class VMGuestScriptTests: XCTestCase {
         try stub("osascript", record + """
 
             case "$4" in
+              *TISCopyCurrentKeyboardInputSource*)
+                echo "${LIVE_KEYBOARD:-}"
+                exit 0 ;;
               *NSPasteboard.generalPasteboard*)
                 IFS= read -r offer || exit 1
                 [ "$offer" != "$5" ] || exit 0
@@ -798,9 +801,8 @@ final class VMGuestScriptTests: XCTestCase {
             + "<key>KeyboardLayout Name</key><string>\(name)</string></dict>"
     }
 
-    /// The layouts that go with the machine's language are written once, the first the one in
-    /// use; macOS takes them at the next sign-in, and the status says so.
-    func testTheKeyboardsLayoutsAreWrittenOnceAndAreInUseFromTheNextStart() throws {
+    /// A login session that cannot activate its layouts falls back to the saved choice.
+    func testTheKeyboardsLayoutsAreWrittenOnceAndFallBackToTheNextStart() throws {
         let american = VMGuestSettings(profile: VMProfile(name: "A", language: "en-US", localeFollowsProxy: false, lumenWallpaper: false,
                                                           keyboard: VMKeyboardLayout.automatic))
         XCTAssertTrue(american.text.contains("LUMEN_KEYBOARD=us\n"), american.text)
@@ -840,6 +842,14 @@ final class VMGuestScriptTests: XCTestCase {
             let run = try boot(settings: "LUMEN_REVISION=1\nLUMEN_HOSTNAME=Mac\nLUMEN_KEYBOARD=\(hostile)\n")
             XCTAssertFalse(run.calls.contains { $0.contains("HIToolbox") }, "\(hostile): \(run.calls)")
         }
+    }
+
+    func testFirstBootReportsTheKeyboardAsReadyWhenTheSessionVerifiedIt() throws {
+        let settings = VMGuestSettings(profile: VMProfile(name: "A", lumenWallpaper: false, keyboard: "russian"))
+        let run = try boot(settings: settings.text, environment: ["LIVE_KEYBOARD": "active"])
+        XCTAssertTrue(run.calls.contains { $0.contains("TISSelectInputSource") })
+        XCTAssertEqual(status().keyboardState, "set")
+        XCTAssertFalse(status().keyboardFromNextStart)
     }
 
     /// A machine given another region than it had loses what macOS wrote down for the old one —

@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=19
+TOOLS_VERSION=20
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -430,11 +430,8 @@ set_wallpaper() {
   esac
 }
 
-# The keyboard's layouts, the first the one in use: macOS keeps them per person and takes them at
-# sign-in, so what is written here — after it — is in use from the machine's next start, which
-# the status says (a machine with instant wake is woken, not started: Lumen shuts it down once for
-# it). Written once per choice (the choice is noted beside the person's settings): layouts the
-# person adds in the machine afterwards stay until the profile's choice changes.
+# Apply the layout in the guest's signed-in session and save it for future logins.
+# Only do this when the profile's choice changes so later guest edits survive.
 keyboard_state=""
 menu_bar_state=""
 # What came of Lumen's word to put the display to sleep (tools 14): asleep, awake, or locks (left
@@ -451,22 +448,53 @@ set_keyboard() {
   fi
   set --
   first_source=""
+  sources=""
   old_ifs="$IFS"
   IFS=,
   for name in $keyboard; do
     IFS="$old_ifs"
     layout "$name" || return 0
     [ -n "$first_source" ] || first_source="$layout_source"
+    sources="${sources:+$sources,}$layout_source"
     set -- "$@" "<dict><key>InputSourceKind</key><string>Keyboard Layout</string><key>KeyboardLayout ID</key><integer>$layout_id</integer><key>KeyboardLayout Name</key><string>$layout_name</string></dict>"
   done
   IFS="$old_ifs"
   [ "$#" -gt 0 ] || return 0
   as_user /usr/bin/defaults write com.apple.HIToolbox AppleEnabledInputSources -array "$@" 2>/dev/null || return 0
-  as_user /usr/bin/defaults write com.apple.HIToolbox AppleSelectedInputSources -array "$1" 2>/dev/null
+  as_user /usr/bin/defaults write com.apple.HIToolbox AppleSelectedInputSources -array "$1" 2>/dev/null || return 0
   as_user /usr/bin/defaults write com.apple.HIToolbox AppleInputSourceHistory -array "$1" 2>/dev/null
-  as_user /usr/bin/defaults write com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID -string "$first_source" 2>/dev/null
+  as_user /usr/bin/defaults write com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID -string "$first_source" 2>/dev/null || return 0
+  # TIS operates in the console user's login session. Read the active source back before
+  # reporting success. If the session is not ready, the saved settings take effect on login.
+  live_keyboard="$(as_user /usr/bin/osascript -l JavaScript -e 'function run(argv) {
+    ObjC.import("Carbon");
+    ObjC.bindFunction("TISCreateInputSourceList", ["id", ["id", "bool"]]);
+    ObjC.bindFunction("TISCopyCurrentKeyboardInputSource", ["id", []]);
+    ObjC.bindFunction("TISGetInputSourceProperty", ["id", ["id", "id"]]);
+    ObjC.bindFunction("TISEnableInputSource", ["int", ["id"]]);
+    ObjC.bindFunction("TISSelectInputSource", ["int", ["id"]]);
+    var idKey = ObjC.castRefToObject($.kTISPropertyInputSourceID);
+    var enabledKey = ObjC.castRefToObject($.kTISPropertyInputSourceIsEnabled);
+    function currentID() {
+      var current = $.TISCopyCurrentKeyboardInputSource();
+      return current && !current.isNil() ? ObjC.unwrap($.TISGetInputSourceProperty(current, idKey)) : "";
+    }
+    var ids = argv[0].split(","), sources = [];
+    for (var i = 0; i < ids.length; i++) {
+      var filter = $.NSMutableDictionary.alloc.init;
+      filter.setObjectForKey($(ids[i]), idKey);
+      var matches = $.TISCreateInputSourceList(filter, true);
+      if (Number(matches.count) !== 1) return "";
+      var input = matches.objectAtIndex(0);
+      if (!ObjC.unwrap($.TISGetInputSourceProperty(input, enabledKey)) && Number($.TISEnableInputSource(input)) !== 0) return "";
+      sources.push(input);
+    }
+    if (currentID() !== ids[0] && Number($.TISSelectInputSource(sources[0])) !== 0) return "";
+    var enabled = sources.every(function(s) { return ObjC.unwrap($.TISGetInputSourceProperty(s, enabledKey)); });
+    return enabled && currentID() === ids[0] ? "active" : "";
+  }' "$sources" 2>/dev/null)"
   as_user /usr/bin/defaults write io.lumenbrowser.guest keyboard -string "$keyboard" 2>/dev/null
-  keyboard_state=next
+  if [ "$live_keyboard" = active ]; then keyboard_state=set; else keyboard_state=next; fi
 }
 
 # The person's side — the language Safari tells sites, and Safari itself — once someone is signed

@@ -3548,7 +3548,7 @@
 "vm.editor.keyboard.spanish" = "Spanish";
 "vm.editor.keyboard.russian" = "Russian (with a Latin one)";
 "vm.editor.keyboard.abc" = "ABC (plain Latin)";
-"vm.editor.keyboard.note" = "The base system's layouts are the ones chosen when it was set up, the same in every machine. “By the machine's language” gives a machine its country's: U.S. for English in the United States, and so on; a language Lumen has no layout for gets the plain Latin one, or keeps the base's. macOS takes a new layout at sign-in, so it is in use from the machine's next start. A machine with instant wake is woken rather than started: its next Close shuts it down once, for the layout to take.";
+"vm.editor.keyboard.note" = "“By the machine’s language” picks a keyboard layout for its language and country. Lumen activates it when you sign in to the virtual Mac. If macOS needs another sign-in, a message appears. You can also choose a layout or keep the base system’s layouts.";
 "vm.row.differs" = "Not what was set in the machine's macOS: %@";
 "vm.row.differs.detail" = "Restart the machine. If that does not help, install Lumen Tools in the base system again.";
 "vm.row.differs.timeZone" = "the time zone is %1$@ (set: %2$@)";

@@ -482,10 +482,9 @@ on a machine: none could be run here):
   base set up in Russian gave every machine a Russian layout, whatever its language. The setting
   above writes them (`AppleEnabledInputSources`, `AppleSelectedInputSources`,
   `AppleInputSourceHistory`, `AppleCurrentKeyboardLayoutInputSourceID`) — once per choice, noted in
-  the person's `io.lumenbrowser.guest` — and macOS takes them at sign-in: in use from the
-  machine's **next** start, which the status says (`LUMEN_KEYBOARD_STATE=next`) and the row repeats.
-  A machine with instant wake is woken, not started, so its next Close is a shutdown, once ("Instant
-  wake" below).
+  the person's `io.lumenbrowser.guest`. The guest helper enables the requested sources in the signed-in
+  session and verifies the active keyboard layout. If macOS cannot activate it yet, the saved choice
+  takes effect at the next login and the row reports `LUMEN_KEYBOARD_STATE=next`.
 - **What macOS wrote down for the old region**: its units and temperature scale
   (`AppleMeasurementUnits`, `AppleMetricUnits`, `AppleTemperatureUnit`), its own formats of dates
   and numbers (`AppleICU…`), its clock and week. With only `AppleLocale` changed they stood: a
@@ -548,8 +547,8 @@ What holds it together, in `MachineRunner` and `VMSavedState`:
   framework does not take leaves nothing to keep: the machine, which never ran, is then not
   started. A wake that has not ended in 45 seconds is not waited for (the app gives a machine 75 on
   Lock and Quit): the helper ends, and a state not yet taken stays for the next start.
-- **What macOS takes only at a start.** A keyboard layout and browser mode's menu bar are written
-  after sign-in and taken at the next one (the status says `LUMEN_KEYBOARD_STATE=next`,
+- **What macOS takes only at a start.** A keyboard layout whose live activation is pending or a change to browser mode's menu bar takes effect
+  on the next login (the status says `LUMEN_KEYBOARD_STATE=next`,
   `LUMEN_MENU_BAR_STATE=next`), and a machine put to sleep is woken, never started. So while one of
   them waits, the row's Close is "Shut Down" and says why, and the window's close asks — shut down
   this once, or keep it as it is; Lock, Quit, this Mac's shutdown and the window's "Close and Keep"

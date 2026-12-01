@@ -281,7 +281,7 @@ public enum VMSetupState: Equatable, Sendable {
 /// sight a while, `VMScreenSleep`), and woken when the word is gone — only where the person's
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
-    public static let version = 19
+    public static let version = 20
     public static let fileTransferFrom = 18
     /// The first guest tools that accept a text transfer from the host.
     public static let clipboardImportFrom = 15
