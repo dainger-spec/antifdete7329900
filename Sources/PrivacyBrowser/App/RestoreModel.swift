@@ -13,7 +13,7 @@ import os
 /// down into a folder of its own, and is moved into place once all of it is here → it opens.
 ///
 /// What is kept where while there is no vault yet: nothing new. The server is asked with this Mac's
-/// device token (`account.json`, as before — the rights are decided with it before a vault opens);
+/// device token in the Mac's Keychain before the vault opens;
 /// the account's session stays in memory until the vault opens and is sealed into it then
 /// (`LicenseModel.vaultOpened`); the master password is held only while it opens the vault; a
 /// server's token typed here goes into the restored vault's `settings.bin`, encrypted, and nowhere

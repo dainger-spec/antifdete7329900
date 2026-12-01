@@ -1,7 +1,7 @@
 import Foundation
 
-/// A token the server gave — the device's (`lmd_…`) or a session's (`lms_…`). Written to its file as
-/// it is; never says itself anywhere else: interpolated, printed, dumped or mirrored it shows its
+/// A token the server gave — the device's (`lmd_…`) or a session's (`lms_…`). Interpolated,
+/// printed, dumped or mirrored it shows its
 /// prefix and "…" (as `AccountKey` does), so that no log line, error or report can carry it.
 public struct ServerToken: Codable, Equatable, Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     private let value: String
@@ -62,6 +62,10 @@ public struct AccountRecord: Codable, Equatable, Sendable {
     /// The device's four characters (`B119`), the same the account's page on the site shows.
     public var code: String?
     public var deviceToken: ServerToken?
+    /// Identifies an immutable device credential in this Mac's app-private Keychain.
+    public private(set) var deviceTokenReference: String?
+    fileprivate var retiredDeviceCredentials: [String]?
+    public var hasRetiredDeviceCredentials: Bool { retiredDeviceCredentials?.isEmpty == false }
     /// The last document accepted, as it came (§7.1).
     public var entitlement: EntitlementEnvelope?
     /// The effective time's floor (§8.3).
@@ -156,7 +160,7 @@ public struct AccountRecord: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case format, deviceID, code, deviceToken, entitlement, floorTime, floorUptime, lastSuccessAt, appOutdated, session, emailLinked
+        case format, deviceID, code, deviceToken, deviceTokenReference, retiredDeviceCredentials, entitlement, floorTime, floorUptime, lastSuccessAt, appOutdated, session, emailLinked
         case signedInWith, signedOutReason, clockSkewSeconds, trialNoticeClosedFor, rememberKey, unlinkCooldownSeconds, periodEndingClosed
         case label, profileCount, profileTokens, renewalFailure
     }
@@ -167,6 +171,8 @@ public struct AccountRecord: Codable, Equatable, Sendable {
         deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID)
         code = try container.decodeIfPresent(String.self, forKey: .code)
         deviceToken = try container.decodeIfPresent(ServerToken.self, forKey: .deviceToken)
+        deviceTokenReference = try container.decodeIfPresent(String.self, forKey: .deviceTokenReference)
+        retiredDeviceCredentials = try container.decodeIfPresent([String].self, forKey: .retiredDeviceCredentials)
         entitlement = try container.decodeIfPresent(EntitlementEnvelope.self, forKey: .entitlement)
         floorTime = try container.decodeIfPresent(Date.self, forKey: .floorTime)
         floorUptime = try container.decodeIfPresent(TimeInterval.self, forKey: .floorUptime)
@@ -189,7 +195,19 @@ public struct AccountRecord: Codable, Equatable, Sendable {
     }
 
     /// A device token is stored: this Mac is signed in (§8.2).
-    public var isSignedIn: Bool { deviceToken.map { !$0.isEmpty } ?? false }
+    public var isSignedIn: Bool { deviceToken.map { !$0.isEmpty } == true || deviceTokenReference != nil }
+
+    fileprivate mutating func protectDeviceToken(using credentials: any DeviceCredentialStore, scope: String) throws {
+        if let token = deviceToken, !token.isEmpty {
+            guard let deviceID else { throw CoreError.corruptData("missing device ID") }
+            let reference = token.deviceReference(for: deviceID, scope: scope)
+            try credentials.store(token, reference: reference)
+            deviceTokenReference = reference
+        }
+        deviceToken = nil
+        session?.sessionToken = nil
+        format = 2
+    }
 
     /// The effective time's floor, when one is stored.
     public var clock: EffectiveClock? {
@@ -211,6 +229,7 @@ public struct AccountRecord: Codable, Equatable, Sendable {
         deviceID = nil
         code = nil
         deviceToken = nil
+        deviceTokenReference = nil
         entitlement = nil
         session = nil
         appOutdated = false
@@ -229,29 +248,70 @@ public struct AccountRecord: Codable, Equatable, Sendable {
 /// (`account.json.unreadable`) — never deleted, never written over (docs/DESTRUCTIVE_PATHS.md).
 public struct AccountFile: Sendable {
     public let url: URL
+    private let credentials: (any DeviceCredentialStore)?
+    private var supportedFormat: Int { credentials == nil ? AccountRecord.currentFormat : 2 }
 
-    public init(url: URL) { self.url = url }
-
-    /// `account.json` in `directory` (the vault's folder).
-    public init(directory: URL) {
-        url = directory.appendingPathComponent("account.json")
+    public init(url: URL, credentials: (any DeviceCredentialStore)? = nil) {
+        self.url = url
+        self.credentials = credentials
     }
 
-    /// The record, or nil when there is no file.
+    /// `account.json` in `directory` (the vault's folder).
+    public init(directory: URL, credentials: (any DeviceCredentialStore)? = nil) {
+        self.init(url: directory.appendingPathComponent("account.json"), credentials: credentials)
+    }
+
+    /// Reads the file, including its offline entitlement. Format 2 stores a reference whose
+    /// device token the caller can fetch separately with `restoreDeviceToken(in:)`.
     public func load() throws -> AccountRecord? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data = try SecureFile.read(url)
-        try DocumentFormat.check(data, supported: AccountRecord.currentFormat, what: "account.json")
+        try DocumentFormat.check(data, supported: supportedFormat, what: "account.json")
         do {
-            return try JSONCoding.decoder.decode(AccountRecord.self, from: data)
+            let record = try JSONCoding.decoder.decode(AccountRecord.self, from: data)
+            guard record.deviceTokenReference == nil || record.format == 2 else { throw CoreError.corruptData("account.json") }
+            return record
         } catch {
             throw CoreError.corruptData("account.json")
         }
     }
 
+    /// Read separately so the signed offline entitlement remains usable if the Keychain is locked.
+    public func restoreDeviceToken(in record: inout AccountRecord) throws {
+        guard record.deviceToken == nil, let reference = record.deviceTokenReference else { return }
+        let scope = credentialScope(previousReference: reference)
+        guard let credentials, let id = record.deviceID, let token = try credentials.read(reference),
+              token.deviceReference(for: id, scope: scope) == reference else {
+            throw CoreError.io("device credential unavailable")
+        }
+        record.deviceToken = token
+    }
+
     public func save(_ record: AccountRecord) throws {
-        try makeWay()
-        try SecureFile.write(JSONCoding.encoder.encode(record), to: url)
+        guard record.format <= supportedFormat, credentials != nil || record.deviceTokenReference == nil else {
+            throw CoreError.newerFormat(what: "account.json", found: record.format, supported: supportedFormat)
+        }
+        try SecureFile.ensureDirectory(url.deletingLastPathComponent())
+        try FileLock.withExclusiveLock(on: url) {
+            try makeWay()
+            guard let credentials else {
+                try SecureFile.write(JSONCoding.encoder.encode(record), to: url)
+                return
+            }
+            let previous = try load()
+            var stored = record
+            try stored.protectDeviceToken(using: credentials, scope: credentialScope(previousReference: previous?.deviceTokenReference))
+            var retired = Set(previous?.retiredDeviceCredentials ?? [])
+            if let old = previous?.deviceTokenReference { retired.insert(old) }
+            if let current = stored.deviceTokenReference { retired.remove(current) }
+            stored.retiredDeviceCredentials = retired.isEmpty ? nil : retired.sorted()
+            try SecureFile.write(JSONCoding.encoder.encode(stored), to: url)
+            if !retired.isEmpty {
+                for reference in retired { try credentials.remove(reference) }
+                stored.retiredDeviceCredentials = nil
+                try SecureFile.write(JSONCoding.encoder.encode(stored), to: url)
+            }
+        }
     }
 
     /// Before a write: a newer version's file refuses it; one that does not read is moved aside.
@@ -260,7 +320,7 @@ public struct AccountFile: Sendable {
     public func makeWay() throws -> URL? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         guard let data = try? SecureFile.read(url) else { return try SecureFile.moveAside(url, suffix: "unreadable") }
-        try DocumentFormat.check(data, supported: AccountRecord.currentFormat, what: "account.json")
+        try DocumentFormat.check(data, supported: supportedFormat, what: "account.json")
         if (try? JSONCoding.decoder.decode(AccountRecord.self, from: data)) == nil {
             return try SecureFile.moveAside(url, suffix: "unreadable")
         }

@@ -9,7 +9,7 @@ import Foundation
 /// Why keep it at all: a key opens no session. The account screen asks the server with it for the
 /// license's Macs and to unlink one (the server's `POST /v1/anonymous/…`), so without it the person
 /// would type the key each time. What signs this Mac in is not the key but the device's token
-/// (`account.json`), which the rights need before the vault is unlocked.
+/// in the Mac's Keychain, available before the vault is unlocked.
 public enum AccountKeyVault {
     struct Stored: Codable {
         var format = 1

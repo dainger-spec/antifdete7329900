@@ -879,7 +879,7 @@ enum ProfileNetworkGuard {
     ///     profile's process kept an item in the login keychain and every other profile's was shown
     ///     it, and an item the app made under its own signature (KeychainIsolation: CI run 659).
     ///     Every profile's process has it, with or without a proxy, or does not run (`engage`).
-    ///   * The account's files beside the vault — `account.json` with the device's token, the
+    ///   * The account's files beside the vault — `account.json` with its signed entitlement, the
     ///     session's and the key's sealed files — and the other profiles: their homes, in plaintext
     ///     while they run, neither read nor written, and nothing written in their folders. Only the
     ///     app's own process uses the account, and a profile's process opens its own profile alone

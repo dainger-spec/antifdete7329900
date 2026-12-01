@@ -27,6 +27,34 @@ import OSLog
 ///   searches first shown to find what they look for.
 @MainActor
 enum LicenseSelfTest {
+    private static func fixtureModel(root: URL, configuration: AccountConfiguration) -> LicenseModel {
+        LicenseModel(root: root, configuration: configuration, deviceCredentials: nil)
+    }
+
+    /// Signed builds exercise the same Keychain group as the shipped app with a disposable device.
+    private static func deviceKeychainCheck(in scratch: URL) throws -> Bool {
+        let folder = scratch.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let keychain = DeviceKeychain()
+        let legacy = AccountFile(directory: folder)
+        let file = AccountFile(directory: folder, credentials: keychain)
+        var record = AccountRecord()
+        record.deviceID = UUID().uuidString
+        let token = ServerToken(UUID().uuidString)
+        record.deviceToken = token
+        try legacy.save(record)
+        try file.save(record)
+        guard var restored = try file.load(), let reference = restored.deviceTokenReference else { return false }
+        defer { try? keychain.remove(reference) }
+        let metadata = try Data(contentsOf: file.url)
+        guard metadata.range(of: Data(token.unredacted().utf8)) == nil else { return false }
+        try file.restoreDeviceToken(in: &restored)
+        guard restored.deviceToken == token else { return false }
+        restored.signOut(because: nil)
+        try file.save(restored)
+        return try keychain.read(reference) == nil
+    }
+
     struct Result {
         let name: String
         let passed: Bool
@@ -48,6 +76,10 @@ enum LicenseSelfTest {
         func check(_ name: String, _ passed: Bool, _ detail: @autoclosure () -> String = "") {
             results.append(Result(name: "licensing: " + name, passed: passed, detail: passed ? "" : detail()))
         }
+        if TouchIDUnlock.buildCanKeepKey {
+            check("the signed app migrates, reopens and clears its device Keychain item",
+                  (try? deviceKeychainCheck(in: scratch)) == true)
+        }
         let server = FakeAccountServer()
         guard await server.start() else {
             check("the account server played here listens on this Mac's loopback", false, "it did not start")
@@ -60,7 +92,7 @@ enum LicenseSelfTest {
         let configuration = AccountConfiguration(serverURL: URL(string: "http://127.0.0.1:\(server.port)")!,
                                                  siteURL: URL(string: "http://127.0.0.1:\(server.port)")!,
                                                  keys: [server.keyID: server.publicKey], source: .environment)
-        let license = LicenseModel(root: root, configuration: configuration)
+        let license = fixtureModel(root: root, configuration: configuration)
         guard MachineIdentity.machineID != nil else {
             check("this Mac's hardware UUID can be read (IOPlatformUUID)", false, "IOKit gave none")
             return results
@@ -162,7 +194,7 @@ enum LicenseSelfTest {
             check("the account server played here starts again", false, "it did not")
             return results
         }
-        let revokedLicense = LicenseModel(root: root, configuration: AccountConfiguration(
+        let revokedLicense = fixtureModel(root: root, configuration: AccountConfiguration(
             serverURL: URL(string: "http://127.0.0.1:\(server.port)")!, siteURL: configuration.siteURL, keys: configuration.keys, source: .environment))
         await revokedLicense.refresh()
         check("the server's device_revoked signs this Mac out, and the banner says why",
@@ -178,7 +210,7 @@ enum LicenseSelfTest {
         func freshLicense(_ name: String) -> (model: LicenseModel, folder: URL) {
             let folder = root.appendingPathComponent(name, isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let model = LicenseModel(root: folder, configuration: AccountConfiguration(
+            let model = fixtureModel(root: folder, configuration: AccountConfiguration(
                 serverURL: serverURL, siteURL: configuration.siteURL, keys: configuration.keys, source: .environment))
             model.profilesHere = { [profile] in [profile] }
             model.useKey(key)
@@ -260,7 +292,7 @@ enum LicenseSelfTest {
                 changed = (try? file.save(record)) != nil
             }
         }
-        let reread = LicenseModel(root: folder, configuration: AccountConfiguration(
+        let reread = fixtureModel(root: folder, configuration: AccountConfiguration(
             serverURL: serverURL, siteURL: configuration.siteURL, keys: configuration.keys, source: .environment))
         reread.profilesHere = { [profile] in [profile] }
         let rereadGate = await gateRefuses(reread)
@@ -275,7 +307,7 @@ enum LicenseSelfTest {
         //    step 3's remembered key was kept: the control. Its echo still knows it, in every form.
         let unkeptFolder = root.appendingPathComponent("not-remembered", isDirectory: true)
         try? FileManager.default.createDirectory(at: unkeptFolder, withIntermediateDirectories: true)
-        let unkept = LicenseModel(root: unkeptFolder, configuration: AccountConfiguration(
+        let unkept = fixtureModel(root: unkeptFolder, configuration: AccountConfiguration(
             serverURL: serverURL, siteURL: configuration.siteURL, keys: configuration.keys, source: .environment))
         unkept.profilesHere = { [profile] in [profile] }
         unkept.useKey(key, remember: false)
@@ -417,7 +449,7 @@ enum LicenseSelfTest {
         func person(_ name: String) -> (model: LicenseModel, folder: URL) {
             let folder = root.appendingPathComponent(name, isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let model = LicenseModel(root: folder, configuration: current)
+            let model = fixtureModel(root: folder, configuration: current)
             model.profilesHere = { [profile] in [profile] }
             return (model, folder)
         }
@@ -631,7 +663,7 @@ enum LicenseSelfTest {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-key-crash-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let base = URL(string: "http://127.0.0.1:\(server.port)")!
-        let license = LicenseModel(root: root, configuration: AccountConfiguration(
+        let license = fixtureModel(root: root, configuration: AccountConfiguration(
             serverURL: base, siteURL: base, keys: [server.keyID: server.publicKey], source: .environment))
         guard case .key(let key) = AccountKeyInput.classify(keyText) else {
             print("KEY-CRASH FAIL the key did not read")

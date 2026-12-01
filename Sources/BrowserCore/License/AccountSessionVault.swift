@@ -11,8 +11,7 @@ import Foundation
 /// (for `account.no_session`), the token is here, and it is read back when the vault opens. A profile's
 /// own process, opened with a grant, cannot derive the key.
 ///
-/// The device's token stays in `account.json`: the rights are decided with it before the vault is
-/// unlocked (the server's `docs/CONTRACT.md` §4.2).
+/// The device's token lives in the Mac's Keychain so a renewal can run before the vault opens.
 public enum AccountSessionVault {
     struct Stored: Codable {
         var format = 1

@@ -862,6 +862,7 @@ struct AccountSettingsPage: View {
 
     var body: some View {
         SettingsPage(title: L("settings.section.account"), subtitle: L("license.account.subtitle")) {
+            if license.deviceStorageNeedsAttention { note(L("license.account.deviceStorage")) }
             if !license.isConfigured {
                 note(L("license.account.notConfigured"))
             } else if let state = license.state, state.mode != .notSignedIn {

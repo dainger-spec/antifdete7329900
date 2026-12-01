@@ -2886,6 +2886,7 @@
 "license.activate.unlink" = "Unlink";
 "license.activate.support" = "Contact Support";
 "settings.section.account" = "Account";
+"license.account.deviceStorage" = "Lumen could not access the device credential. Unlock your Mac and reopen this page to retry. If you restored a backup on another Mac, sign in again.";
 "license.account.subtitle" = "Your plan and devices. Billing and the team are on the website.";
 "license.account.notConfigured" = "This build of Lumen has no account server: the license isn’t checked, and profiles open without signing in.";
 "license.account.caption.plan" = "Plan";

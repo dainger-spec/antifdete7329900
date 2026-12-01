@@ -34,6 +34,7 @@ final class LicenseModel: ObservableObject {
     /// `account.json` could not be read (a newer version's, or damaged): this Mac is treated as not
     /// signed in, and the file is never written over (`AccountFile`).
     @Published private(set) var fileProblem: String?
+    @Published private(set) var deviceStorageNeedsAttention = false
 
     /// After an email and a password: the session, until this Mac is activated with it.
     private(set) var pendingSession: AccountSession?
@@ -99,9 +100,9 @@ final class LicenseModel: ObservableObject {
     /// A key has just connected this Mac.
     var onActivatedWithKey: (() -> Void)?
 
-    init(root: URL, configuration: AccountConfiguration? = .main) {
+    init(root: URL, configuration: AccountConfiguration? = .main, deviceCredentials: (any DeviceCredentialStore)? = DeviceKeychain()) {
         self.configuration = configuration
-        file = AccountFile(directory: root)
+        file = AccountFile(directory: root, credentials: deviceCredentials)
         do {
             record = try file.load() ?? AccountRecord()
         } catch {
@@ -114,7 +115,9 @@ final class LicenseModel: ObservableObject {
         // An account.json of before the security audit (APP-11) holds the session's token in the clear:
         // it is written again at once without it. The token stays in memory, and goes into the vault
         // when it opens (`restoreSession`).
-        if record.session?.sessionToken != nil { save() }
+        restoreDeviceCredential()
+        if record.session?.sessionToken != nil || record.hasRetiredDeviceCredentials ||
+            (deviceCredentials != nil && record.format == 1 && record.deviceToken != nil) { save() }
         recompute()
     }
 
@@ -303,6 +306,7 @@ final class LicenseModel: ObservableObject {
     }
 
     private func tick() {
+        retryDeviceStorage()
         recompute()
         if let retry = nextRetry {
             // After a failure, the retries' own times (1, 5, 15, 30, 60 minutes, then every hour).
@@ -324,6 +328,7 @@ final class LicenseModel: ObservableObject {
     }
 
     private func becameActive() {
+        retryDeviceStorage()
         recompute()
         guard let state, Date().timeIntervalSince(lastActiveRefresh) >= 60,
               RefreshSchedule.refreshWhenActive(mode: state.mode, entitlement: state.entitlement, at: effectiveNow()) else { return }
@@ -382,6 +387,7 @@ final class LicenseModel: ObservableObject {
     /// when it ends, a failure as an error with why.
     func refresh(because reason: RenewalReason) async {
         guard !isPreview, let client, record.isSignedIn else { return }
+        guard restoreDeviceCredential() else { return }
         guard !refreshing else {
             if reason == .profiles || reason == .unlocked || reason == .manual { renewAgain = reason }
             return
@@ -399,8 +405,17 @@ final class LicenseModel: ObservableObject {
         if let tokens {
             log.notice("License renewal: with the tokens of \(Int(tokens.count), privacy: .public) synced profile(s)")
         }
+        let requestedDevice = record.deviceToken
+        let requestedID = record.deviceID
         let report = await client.refreshReport(record, profileCount: count, label: renewalLabel, profileTokens: tokens, wall: Date(),
                                                 uptime: ProcessInfo.processInfo.systemUptime)
+        // The user may have disconnected or activated another device while the request was in flight.
+        guard record.deviceID == requestedID, record.deviceToken == requestedDevice else {
+            refreshing = false
+            renewAgain = nil
+            if record.isSignedIn { await refresh(because: .launch) }
+            return
+        }
         if report.tokensRefused, !tokensRefusedByServer {
             tokensRefusedByServer = true
             log.error("License renewal: the server refused the synced profiles' tokens (HTTP 400, profileTokens) and took the renewal without them; every profile of this Mac is counted, no tokens until the app starts again")
@@ -602,7 +617,7 @@ final class LicenseModel: ObservableObject {
     }
 
     /// `POST /v1/devices/activate` (§6.1) with the session or the key just given. On success the
-    /// device, its token and the document are in `account.json`; the key goes to the vault as soon
+    /// device and document are in `account.json`, its token in the Keychain; the key goes to the vault as soon
     /// as there is one (`vaultOpened`).
     func activate(label: String, vault: UnlockedVault?) async -> Result<ActivationOutcome, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
@@ -674,6 +689,7 @@ final class LicenseModel: ObservableObject {
     /// could not be read: nothing is known then of how this Mac is signed in.
     func vaultOpened(_ vault: UnlockedVault) {
         openVault = vault
+        if fileProblem != nil && !record.isSignedIn { return }
         restoreSession(from: vault)
         guard record.isSignedIn, record.signedInWith == .key else {
             if fileProblem == nil { removeKeptKey(from: vault) }
@@ -819,7 +835,9 @@ final class LicenseModel: ObservableObject {
         guard let client else { return nil }
         isWorking = true
         defer { isWorking = false }
-        let (updated, outcome) = await client.signOut(record)
+        let leaving = record
+        let (updated, outcome) = await client.signOut(leaving)
+        guard record.deviceID == leaving.deviceID, record.deviceToken == leaving.deviceToken else { return nil }
         if case .cooldown = outcome {
             log.notice("Signing out of the account on this Mac waits for the license's unlink cooldown")
             return outcome
@@ -1047,6 +1065,24 @@ final class LicenseModel: ObservableObject {
 
     // MARK: Saving
 
+    @discardableResult
+    private func restoreDeviceCredential() -> Bool {
+        guard record.deviceToken == nil, record.deviceTokenReference != nil else { return true }
+        do {
+            try file.restoreDeviceToken(in: &record)
+            deviceStorageNeedsAttention = false
+            return true
+        } catch {
+            deviceStorageNeedsAttention = true
+            return false
+        }
+    }
+
+    private func retryDeviceStorage() {
+        guard deviceStorageNeedsAttention, restoreDeviceCredential() else { return }
+        save()
+    }
+
     private func save() {
         guard !isPreview else { return }
         var written = record
@@ -1058,9 +1094,12 @@ final class LicenseModel: ObservableObject {
             try file.save(written)
             savedFloor = written.floorTime
             fileProblem = nil
+            deviceStorageNeedsAttention = record.deviceTokenReference != nil && record.deviceToken == nil
         } catch {
             fileProblem = String(describing: error)
+            deviceStorageNeedsAttention = true
             log.error("account.json could not be written: \(error.logKind, privacy: .public)")
+            return
         }
         guard let openVault else { return }
         do {

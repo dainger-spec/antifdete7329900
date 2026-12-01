@@ -316,9 +316,12 @@ system's notifications do, a week and a day before the end (`ExpiryReminders`, `
 - Set again whenever the period's end moves; removed when this Mac is signed out or the account
   is not a key's. An account with an email is never asked.
 
-`account.json` (§4.2): the device's token, the document, the clock's floor — owner-only, beside the
-vault, read before it is unlocked; a newer format is refused and never written over, an unreadable
-one moved aside.
+The app stores the device token in the Mac's data-protection Keychain, accessible only to Lumen
+after the first macOS unlock. The owner-only `account.json` file beside the vault holds the
+signed entitlement, the clock floor and the Keychain reference. During an upgrade, Lumen keeps
+the existing file until it has stored the token and replaced the file atomically. Earlier builds
+refuse to overwrite the new format. The signed entitlement remains available if the Keychain
+is temporarily locked. Rotation and sign-out retire the old credential after the file is saved.
 
 ## Screens
 

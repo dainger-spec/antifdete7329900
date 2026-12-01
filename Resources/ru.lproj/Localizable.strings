@@ -2886,6 +2886,7 @@
 "license.activate.unlink" = "Отвязать";
 "license.activate.support" = "Написать в поддержку";
 "settings.section.account" = "Аккаунт";
+"license.account.deviceStorage" = "Не удалось открыть ключ устройства. Разблокируйте Mac и снова откройте Lumen. Если вы перенесли данные на другой Mac, войдите в аккаунт заново.";
 "license.account.subtitle" = "Тариф и устройства. Оплата и команда — в кабинете на сайте.";
 "license.account.notConfigured" = "В этой сборке Lumen нет сервера аккаунтов: лицензия не проверяется, профили открываются без входа.";
 "license.account.caption.plan" = "Тариф";
