@@ -75,32 +75,69 @@ public struct ProxyProbe: Sendable {
 
     /// The diagnosis, off the caller's thread.
     public func run(_ proxy: ProxySettings) async -> ProxyDiagnosis {
+        await Self.onWorker { runNow(proxy) }
+    }
+
+    private static func onWorker<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
-            Thread {
-                continuation.resume(returning: self.runNow(proxy))
-            }.start()
+            Thread { continuation.resume(returning: work()) }.start()
         }
     }
 
-    /// The diagnosis, on this thread (it waits on the network: never call it on the main thread).
+    /// Resolve once. A profile can keep its usual asynchronous diagnostic for a single
+    /// endpoint and wait for a tunnel decision only when DNS offers a choice.
+    public struct Resolved: Sendable {
+        fileprivate enum Destination: Sendable {
+            case error(ProxyDiagnosis)
+            case addresses(ProxySettings, [ProbeSocket.Address])
+        }
+        fileprivate let probe: ProxyProbe
+        fileprivate let destination: Destination
+
+        public var hasGatewayPool: Bool {
+            guard case let .addresses(proxy, addresses) = destination else { return false }
+            return addresses.count > 1 && ProxyGateway.canSelect(for: proxy)
+        }
+
+        public func run() async -> ProxyDiagnosis {
+            await ProxyProbe.onWorker { runNow() }
+        }
+
+        fileprivate func runNow() -> ProxyDiagnosis {
+            switch destination {
+            case .error(let diagnosis): return diagnosis
+            case let .addresses(proxy, addresses):
+                let diagnosis = probe.diagnose(proxy, at: addresses)
+                return ProbeSocket.isNumeric(proxy.host) ? diagnosis
+                    : ProxyProbe.substituted(diagnosis, addresses: addresses.map(\.text))
+            }
+        }
+    }
+
+    public func resolve(_ proxy: ProxySettings) async -> Resolved {
+        await Self.onWorker { resolveNow(proxy) }
+    }
+
     public func runNow(_ proxy: ProxySettings) -> ProxyDiagnosis {
+        resolveNow(proxy).runNow()
+    }
+
+    private func resolveNow(_ proxy: ProxySettings) -> Resolved {
         guard (1...65535).contains(targetPort) else {
-            return ProxyDiagnosis(verdict: .noUpstream, answer: "Invalid tunnel destination port")
+            return Resolved(probe: self, destination: .error(ProxyDiagnosis(verdict: .noUpstream, answer: "Invalid tunnel destination port")))
         }
-        // A share link's proxy is asked through its relay, and only through it: with none running,
-        // nothing is (`ProxyRoutes`). What answers is the relay; the link's server shows in whether
-        // anything comes back through it (the checker's next step).
-        guard let proxy = ProxyRoutes.shared.connectable(proxy) else { return ProxyDiagnosis(verdict: .relayNotStarted) }
-        // 1. The name.
-        let addresses: [ProbeSocket.Address]
+        guard let proxy = ProxyRoutes.shared.connectable(proxy) else {
+            return Resolved(probe: self, destination: .error(ProxyDiagnosis(verdict: .relayNotStarted)))
+        }
+        let destination: Resolved.Destination
         switch ProbeSocket.resolve(proxy.host, port: proxy.port, timeout: timeouts.resolve) {
-        case .notFound: return ProxyDiagnosis(verdict: .hostNotFound)
-        case .failed(let reason): return ProxyDiagnosis(verdict: .resolverFailed, answer: reason)
-        case .addresses(let found): addresses = found
+        case .notFound: destination = .error(ProxyDiagnosis(verdict: .hostNotFound))
+        case .failed(let reason): destination = .error(ProxyDiagnosis(verdict: .resolverFailed, answer: reason))
+        case .addresses(let found):
+            var seen = Set<String>()
+            destination = .addresses(proxy, found.filter { seen.insert($0.text).inserted })
         }
-        let diagnosis = diagnose(proxy, at: addresses)
-        // An address written in the settings was not a resolver's answer.
-        return ProbeSocket.isNumeric(proxy.host) ? diagnosis : Self.substituted(diagnosis, addresses: addresses.map(\.text))
+        return Resolved(probe: self, destination: destination)
     }
 
     /// A verdict that no proxy answered, about a name all of whose addresses are a VPN's substitutes
@@ -119,28 +156,45 @@ public struct ProxyProbe: Sendable {
     }
 
     /// Steps 2 to 6, at the addresses the name resolved to.
-    private func diagnose(_ proxy: ProxySettings, at addresses: [ProbeSocket.Address]) -> ProxyDiagnosis {
-        // 2. A connection: the first address that takes one.
-        var failures: [ProbeSocket.ConnectFailure] = []
-        var reached: (ProbeSocket.Address, FirstConnection)?
-        for address in addresses.prefix(4) {
+    func diagnose(_ proxy: ProxySettings, at addresses: [ProbeSocket.Address]) -> ProxyDiagnosis {
+        var best: ProxyDiagnosis?
+        // Bound the time spent looking for another gateway across a long DNS answer.
+        // The first gateway keeps the same timeouts as an explicitly configured IP.
+        let deadline = ProbeClock.now + 4 * timeouts.connect + 2 * timeouts.answer
+        for (index, address) in addresses.enumerated() {
             let started = ProbeClock.now
-            switch ProbeSocket.connect(to: address, timeout: timeouts.connect) {
-            case .success(let connection):
-                reached = (address, FirstConnection(socket: connection, started: started))
-            case .failure(let failure):
-                failures.append(failure)
+            let remaining = deadline - started
+            if index > 0 && remaining <= 0 { break }
+            let outcome: ProxyDiagnosis
+            switch ProbeSocket.connect(to: address, timeout: min(timeouts.connect, max(0, remaining))) {
+            case .success(let socket):
+                var attempt = self
+                if index > 0 {
+                    let left = max(0, deadline - ProbeClock.now)
+                    attempt.timeouts.connect = min(timeouts.connect, left)
+                    attempt.timeouts.answer = min(timeouts.answer, left)
+                }
+                outcome = attempt.diagnose(proxy, at: address, first: FirstConnection(socket: socket, started: started))
+            case .failure(.refused): outcome = ProxyDiagnosis(verdict: .refused)
+            case .failure(.unreachable): outcome = ProxyDiagnosis(verdict: .unreachable)
+            case .failure(.other(let number)): outcome = ProxyDiagnosis(verdict: .unreachable, answer: String(cString: strerror(number)))
+            case .failure(.timedOut): outcome = ProxyDiagnosis(verdict: .connectTimeout)
             }
-            if reached != nil { break }
-        }
-        guard let (address, first) = reached else {
-            if failures.contains(.refused) { return ProxyDiagnosis(verdict: .refused) }
-            if failures.contains(.unreachable) { return ProxyDiagnosis(verdict: .unreachable) }
-            if case .other(let number)? = failures.first(where: { if case .other = $0 { return true } else { return false } }) {
-                return ProxyDiagnosis(verdict: .unreachable, answer: String(cString: strerror(number)))
+            switch outcome.verdict {
+            case .works:
+                var working = outcome
+                if addresses.count > 1 { working.gateway = ProxyGateway(proxy: proxy, address: address.text) }
+                return working
+            case .reachable, .credentialsNeeded, .credentialsRejected, .refusedByProxy:
+                return outcome
+            default:
+                if outcome.failurePriority > (best?.failurePriority ?? 0) { best = outcome }
             }
-            return ProxyDiagnosis(verdict: .connectTimeout)
         }
+        return best ?? ProxyDiagnosis(verdict: .connectTimeout)
+    }
+
+    private func diagnose(_ proxy: ProxySettings, at address: ProbeSocket.Address, first: FirstConnection) -> ProxyDiagnosis {
         if proxy.kind == .httpConnect && proxy.tlsToProxy {
             first.socket.close()
             return ProxyDiagnosis(verdict: .reachable, kinds: [.httpConnect], connectedAddress: address.text)

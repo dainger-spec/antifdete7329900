@@ -88,10 +88,10 @@ enum ProxyGeoLookup {
 
     /// `proxy` nil: a profile with no proxy — asked over this Mac's own connection, which is that
     /// profile's way out (the lead, 7 November), with the same User-Agent and no cookies or cache.
-    static func lookUp(proxy: ProxySettings?, userAgent: String, timeout: TimeInterval = 12) async -> Result {
+    static func lookUp(proxy: ProxySettings?, gateway: ProxyGateway? = nil, userAgent: String, timeout: TimeInterval = 12) async -> Result {
         let configuration = URLSessionConfiguration.ephemeral
         if let proxy {
-            guard let proxies = try? ProxyConfigurationFactory.makeWithoutBypass(proxy), !proxies.isEmpty else { return Result() }
+            guard let proxies = try? ProxyConfigurationFactory.makeWithoutBypass(gateway?.transport(for: proxy) ?? proxy), !proxies.isEmpty else { return Result() }
             configuration.proxyConfigurations = proxies
         }
         // No proxy: the system's own settings, as the profile's pages use them.

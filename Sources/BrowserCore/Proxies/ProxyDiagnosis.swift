@@ -95,6 +95,21 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
         self.latencyAttempts = latencyAttempts
     }
 
+    /// A selection made from this DNS answer, for this run only. Excluded from CodingKeys:
+    /// opening a saved or imported check result must never redirect a later connection.
+    public internal(set) var gateway: ProxyGateway?
+
+    var failurePriority: Int {
+        switch verdict {
+        case .noUpstream: return 6
+        case .notAProxy: return 5
+        case .silent, .closedWithoutAnswer: return 4
+        case .refused: return 3
+        case .unreachable: return 2
+        default: return 1
+        }
+    }
+
     /// It carries traffic, as far as the probe can tell (end to end is the checker's next step).
     public var isWorking: Bool { verdict == .works || verdict == .reachable }
 
@@ -103,7 +118,7 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
     public func transport(for configured: ProxySettings) -> ProxySettings {
         guard isWorking, let kind = kinds.first, kind != .xray,
               configured.localRelay == nil, !configured.tlsToProxy else { return configured }
-        var transport = configured
+        var transport = gateway?.transport(for: configured) ?? configured
         transport.kind = kind
         return transport
     }
@@ -143,5 +158,30 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
         connectedAddress = try c.decodeIfPresent(String.self, forKey: .connectedAddress)
         latencies = try c.decodeIfPresent([Int].self, forKey: .latencies) ?? []
         latencyAttempts = try c.decodeIfPresent(Int.self, forKey: .latencyAttempts) ?? 0
+    }
+}
+
+/// A working IP from the configured proxy's current system DNS answer. The launch pipe
+/// carries this to the profile process. It is never part of the saved proxy settings.
+public struct ProxyGateway: Codable, Equatable, Sendable {
+    private let endpoint: String
+    private let address: String
+
+    public static func canSelect(for proxy: ProxySettings) -> Bool {
+        proxy.localRelay == nil && !proxy.tlsToProxy && !ProbeSocket.isNumeric(proxy.host)
+    }
+
+    init?(proxy: ProxySettings, address: String) {
+        guard Self.canSelect(for: proxy), ProbeSocket.isNumeric(address), !SubstituteDNS.isSubstitute(address) else { return nil }
+        endpoint = ProxyLocation.endpoint(of: proxy)
+        self.address = address
+    }
+
+    public func transport(for proxy: ProxySettings) -> ProxySettings {
+        guard Self.canSelect(for: proxy), endpoint == ProxyLocation.endpoint(of: proxy),
+              ProbeSocket.isNumeric(address), !SubstituteDNS.isSubstitute(address) else { return proxy }
+        var result = proxy
+        result.host = address
+        return result
     }
 }

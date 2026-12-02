@@ -112,13 +112,23 @@ public final class ProxyRoutes: @unchecked Sendable {
         var route: Route
     }
 
+    public struct LaunchRoutes: Codable {
+        public let routes: [String: Route]
+        public let gateway: ProxyGateway?
+    }
+
     /// `PBR1`, the length (4 bytes, big-endian), then JSON of the routes — written right after the
     /// grant on the profile's standard input, always, an empty list included, so that the process
     /// reads exactly what was written. It holds the relays' logins (and a link's text, its key): wipe
     /// it once written.
-    public static func encodeRecord(_ routes: [String: Route]) throws -> Data {
+    public static func encodeRecord(_ routes: [String: Route], gateway: ProxyGateway? = nil) throws -> Data {
         let entries = routes.sorted { $0.key < $1.key }.map { Entry(link: $0.key, route: $0.value) }
-        let json = try JSONEncoder().encode(entries)
+        let json: Data
+        if let gateway {
+            json = try JSONEncoder().encode(LaunchRoutes(routes: routes, gateway: gateway))
+        } else {
+            json = try JSONEncoder().encode(entries)
+        }
         var record = magic
         withUnsafeBytes(of: UInt32(json.count).bigEndian) { record.append(contentsOf: $0) }
         record.append(json)
@@ -128,6 +138,10 @@ public final class ProxyRoutes: @unchecked Sendable {
     /// Reads one record (`encodeRecord`) from a stream: `next(n)` returns up to `n` bytes, or nothing
     /// at its end. Exactly the record is read, nothing after it.
     public static func readRecord(_ next: (Int) -> Data?) throws -> [String: Route] {
+        try readLaunchRecord(next).routes
+    }
+
+    public static func readLaunchRecord(_ next: (Int) -> Data?) throws -> LaunchRoutes {
         func exactly(_ count: Int) throws -> Data {
             var data = Data()
             while data.count < count {
@@ -141,10 +155,12 @@ public final class ProxyRoutes: @unchecked Sendable {
         guard try exactly(magic.count) == magic else { throw CoreError.unsupportedFormat("not the proxy routes") }
         let length = Int(try exactly(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
         guard length > 0, length <= maximumLength else { throw CoreError.corruptData("proxy routes length \(length)") }
-        let entries = try JSONDecoder().decode([Entry].self, from: exactly(length))
+        let data = try exactly(length)
+        if let launch = try? JSONDecoder().decode(LaunchRoutes.self, from: data) { return launch }
+        let entries = try JSONDecoder().decode([Entry].self, from: data)
         var routes: [String: Route] = [:]
         for entry in entries { routes[entry.link] = entry.route }
-        return routes
+        return LaunchRoutes(routes: routes, gateway: nil)
     }
 
     /// Overwrites a record once it has been written where it was going.

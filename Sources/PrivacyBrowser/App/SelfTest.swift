@@ -3570,6 +3570,15 @@ final class SelfTest {
         info("egress-window begin \(Date().timeIntervalSince1970)")
         defer { info("egress-window end \(Date().timeIntervalSince1970)") }
 
+        // The HTTP fixture listens on IPv4. macOS normally offers both loopbacks for
+        // localhost. The endpoint used for the geo request must be the one that opened CONNECT.
+        let poolProxy = ProxySettings(kind: .httpConnect, host: "localhost", port: httpPort)
+        let pool = await ProxyChecker.probe(latencySamples: 1).resolve(poolProxy)
+        let poolCheck = await ProxyChecker.check(poolProxy, latencySamples: 1, triesUDP: false, protocolSelection: .configured)
+        check("proxy checker: a hostname with IPv4 and IPv6 reaches the service through its working gateway",
+              poolCheck.isAlive && poolCheck.exitIP == "203.0.113.21"
+                && (!pool.hasGatewayPool || poolCheck.diagnosis?.transport(for: poolProxy).host == loopback))
+
         // Every listener, told apart. Each working one is listed as the other type: the type is
         // found, not taken from the settings.
         struct ProbeCase {
@@ -3939,8 +3948,13 @@ final class SelfTest {
             let silentProfile = try repository.create(name: "Silent proxy", configuration: ProfileConfiguration(
                 proxy: ProxySettings(kind: .socks5, host: loopback, port: silentPort), ephemeral: true, matchProxyLocation: false))
             let workingProfile = try repository.create(name: "Working proxy", configuration: ProfileConfiguration(
-                proxy: working, ephemeral: true, matchProxyLocation: false))
+                proxy: poolProxy, ephemeral: true, matchProxyLocation: false))
             try await manager.launch(workingProfile.id)
+            let saved = try repository.loadConfiguration(workingProfile.id)
+            let inProcessTransport = manager.session(for: workingProfile.id)?.configuration.proxy
+            check("launch: the session uses the working gateway and the profile keeps its configured hostname",
+                  manager.isRunning(workingProfile.id) && saved.proxy == poolProxy
+                    && (ProfileProcess.isEnabled || !pool.hasGatewayPool || inProcessTransport?.host == loopback))
             try await manager.launch(silentProfile.id)
             let said = await waitUntil(timeout: 25) { !reported.isEmpty }
             check("launch: a profile whose proxy takes the connection and never answers says why (silent), and one whose proxy works says nothing",

@@ -22,6 +22,75 @@ final class ProxyProbeTests: XCTestCase {
         ProxySettings(kind: kind, host: "127.0.0.1", port: server.port, username: user, password: password)
     }
 
+    private func loopback(_ server: FakeProxyServer) throws -> ProbeSocket.Address {
+        guard case let .addresses(addresses) = ProbeSocket.resolve("127.0.0.1", port: server.port, timeout: 2) else {
+            throw POSIXError(.EADDRNOTAVAIL)
+        }
+        return try XCTUnwrap(addresses.first)
+    }
+
+    func testGatewayPoolKeepsTheEndpointThatOpenedATunnel() throws {
+        for kind in [ProxySettings.Kind.httpConnect, .socks5] {
+            let wrong = try FakeProxyServer(.closeAtOnce)
+            let healthy = try FakeProxyServer(kind == .socks5 ? .socks5(login: ("u", "p")) : .http(login: ("u", "p"), status: 200))
+            defer { wrong.stop(); healthy.stop() }
+            let settings = ProxySettings(kind: kind, host: "pool.example", port: healthy.port,
+                                         username: "u", password: "p", excludedDomains: ["intranet.example"])
+            var launch = probe
+            launch.protocolSelection = .configured
+            launch.latencySamples = 1
+            // Two listeners on loopback stand in for the two endpoints of a DNS answer.
+            let diagnosis = try launch.diagnose(settings, at: [loopback(wrong), loopback(healthy)])
+            XCTAssertEqual(diagnosis.verdict, .works)
+            XCTAssertEqual(healthy.acceptedConnections, 1)
+            let transport = diagnosis.transport(for: settings)
+            var expected = settings
+            expected.host = "127.0.0.1"
+            XCTAssertEqual(transport, expected)
+            XCTAssertEqual(launch.runNow(transport).verdict, .works)
+            XCTAssertEqual(healthy.acceptedConnections, 2)
+            // The child's launch pipe carries the selection, a saved report never does.
+            let gateway = try XCTUnwrap(diagnosis.gateway)
+            let record = try ProxyRoutes.encodeRecord([:], gateway: gateway)
+            let child = try ProxyRoutes.readLaunchRecord(XrayLinkProxyTests.reader(record))
+            XCTAssertEqual(child.gateway?.transport(for: settings), expected)
+            let saved = try JSONDecoder().decode(ProxyDiagnosis.self, from: JSONEncoder().encode(diagnosis))
+            XCTAssertEqual(saved.transport(for: settings), settings)
+            var otherAccount = settings
+            otherAccount.username = "other"
+            XCTAssertEqual(gateway.transport(for: otherAccount), otherAccount)
+            var tls = settings
+            tls.tlsToProxy = true
+            XCTAssertEqual(gateway.transport(for: tls), tls)
+        }
+    }
+
+    func testGatewayPoolRetriesHTTP400ButStopsOnExplicitAccessRefusals() throws {
+        let healthy = try FakeProxyServer(.http(login: nil, status: 200))
+        defer { healthy.stop() }
+        var launch = probe
+        launch.protocolSelection = .configured
+        launch.latencySamples = 1
+        let settings = ProxySettings(kind: .httpConnect, host: "pool.example", port: healthy.port)
+        for (status, expected) in [(400, ProxyDiagnosis.Verdict.works), (403, .refusedByProxy), (407, .credentialsNeeded)] {
+            let first = try FakeProxyServer(.http(login: nil, status: status))
+            defer { first.stop() }
+            let before = healthy.acceptedConnections
+            let diagnosis = try launch.diagnose(settings, at: [loopback(first), loopback(healthy)])
+            XCTAssertEqual(diagnosis.verdict, expected)
+            XCTAssertEqual(healthy.acceptedConnections - before, expected == .works ? 1 : 0)
+        }
+        let rejecting = try FakeProxyServer(.http(login: ("u", "p"), status: 200))
+        defer { rejecting.stop() }
+        var login = settings
+        login.username = "u"
+        login.password = "wrong"
+        let before = healthy.acceptedConnections
+        XCTAssertEqual(try launch.diagnose(login, at: [loopback(rejecting), loopback(healthy)]).verdict, .credentialsRejected)
+        XCTAssertEqual(healthy.acceptedConnections, before)
+        XCTAssertNil(ProxyGateway(proxy: settings, address: "240.0.0.92"))
+    }
+
     // MARK: The states that must differ
 
     func testTodaysCaseAPortThatTakesTheConnectionAndSaysNothingIsSilent() throws {

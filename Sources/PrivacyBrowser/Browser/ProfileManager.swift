@@ -77,6 +77,7 @@ final class ProfileManager: ObservableObject {
     /// process *is* the profile: ending a warm-up there means quitting, which the host does, so
     /// this manager does not stop the profile itself.
     var runsInProfileProcess = false
+    var gatewayFromManager: ProxyGateway?
     /// A profile's stored configuration changed outside the editor (a proxy lookup remembered a
     /// new exit location): the Profiles list shows it.
     var onConfigurationChanged: ((UUID) -> Void)?
@@ -385,22 +386,27 @@ final class ProfileManager: ObservableObject {
         }
         // Settings → Proxies → "Do not start it": the proxy is asked before anything is decrypted,
         // and a profile whose proxy does not work stays stopped; the Profiles window says why.
-        var probedBeforeLaunch = false
-        if let proxy = stored.proxy, !runsInProfileProcess, refusesFailingProxy(), (try? proxy.validate()) != nil {
+        var selectedGateway = gatewayFromManager
+        if let proxy = stored.proxy, !runsInProfileProcess, (try? proxy.validate()) != nil {
+            let strict = refusesFailingProxy()
             let (probe, reportsNoUpstream) = launchProbe(startURL: stored.startURL)
-            let diagnosis = await probe.run(proxy)
-            if !diagnosis.isWorking, diagnosis.verdict != .noUpstream || reportsNoUpstream {
-                log.notice("Not starting \(id.uuidString, privacy: .public): its proxy does not work (\(diagnosis.verdict.rawValue, privacy: .public))")
-                onProxyLaunchRefused?(id, proxy, diagnosis)
-                return
+            let resolved = strict || ProxyGateway.canSelect(for: proxy) ? await probe.resolve(proxy) : nil
+            if let resolved, strict || resolved.hasGatewayPool {
+                let diagnosis = await resolved.run()
+                selectedGateway = diagnosis.gateway
+                if !diagnosis.isWorking, diagnosis.verdict != .noUpstream || reportsNoUpstream {
+                    if strict {
+                        onProxyLaunchRefused?(id, proxy, diagnosis)
+                        return
+                    }
+                    onProxyProblem?(id, proxy, diagnosis)
+                }
+            } else {
+                diagnoseProxy(of: id, proxy, startURL: stored.startURL, resolved: resolved)
             }
-            probedBeforeLaunch = true
         }
-        // A proxy that does not work leaves the profile with no page loaded: said in words, by the
-        // same probe the Proxies section's check runs, while the profile starts.
-        if let proxy = stored.proxy, !runsInProfileProcess, !probedBeforeLaunch {
-            diagnoseProxy(of: id, proxy, startURL: stored.startURL)
-        }
+        let gateway = selectedGateway
+        if isShuttingDown { return }
         // A profile's own process runs its profile itself: it never starts another process. Every
         // profile runs in one of its own, WebRTC through its proxy included: the relay is this
         // process's, and the network guard holds the profile's process to its proxy
@@ -418,14 +424,14 @@ final class ProfileManager: ObservableObject {
             // when the country changed.
             var foundNow = false
             if stored.needsProxyLocation, stored.proxy == nil || (try? stored.proxy?.validate()) != nil {
-                let lookup = Task { await self.lookUpProxyLocation(stored) }
+                let lookup = Task { await self.lookUpProxyLocation(stored, gateway: gateway) }
                 if let result = await Self.value(of: lookup, within: Self.firstLookupWait), result.location != nil {
                     proxyLookupFinished(result, for: id, name: summary.name, stored: stored)
                     stored = (try? repository.loadConfiguration(id, key: key)) ?? stored
                     foundNow = true
                 }
             }
-            try startInOwnProcess(id, summary: summary, stored: stored, forWarmUpOnly: !openingWindow, proxyLocationFound: foundNow)
+            try startInOwnProcess(id, summary: summary, stored: stored, forWarmUpOnly: !openingWindow, proxyLocationFound: foundNow, gateway: gateway)
             return
         }
         // Refuse a proxy that cannot be applied before decrypting anything: the profile must not
@@ -452,7 +458,7 @@ final class ProfileManager: ObservableObject {
         if stored.needsProxyLookup, !locationFoundByManager {
             lookupsInFlight.insert(token)
             lookupTask = Task {
-                let result = await self.lookUpProxyLocation(stored)
+                let result = await self.lookUpProxyLocation(stored, gateway: gateway)
                 self.lookupsInFlight.remove(token)
                 return result
             }
@@ -495,6 +501,7 @@ final class ProfileManager: ObservableObject {
         }
         if let lookup { proxyLookupFinished(lookup, for: id, name: summary.name, stored: stored) }
         var configuration = stored.applying(location)
+        if let proxy = configuration.proxy, let gateway { configuration.proxy = gateway.transport(for: proxy) }
         let webRTC = await webRTCLaunch(for: id, configuration)
         configuration.webRTCRelay = webRTC.relay
         configuration.webRTCSilent = webRTC.silent
@@ -621,7 +628,7 @@ final class ProfileManager: ObservableObject {
     /// answer applies at its next launch. For a profile that does not follow its proxy, the user's
     /// own languages, as Safari uses them.
     private func startInOwnProcess(_ id: UUID, summary: ProfileSummary, stored: ProfileConfiguration,
-                                   forWarmUpOnly: Bool = false, proxyLocationFound: Bool = false) throws {
+                                   forWarmUpOnly: Bool = false, proxyLocationFound: Bool = false, gateway: ProxyGateway? = nil) throws {
         // LumenProfile, never the app's own executable: in a build with the network guard that one
         // carries the app's keychain, which every profile would then share (`ProfileExecutable`).
         let executable: URL
@@ -669,7 +676,7 @@ final class ProfileManager: ObservableObject {
             menusInAppLanguage: stored.menusInAppLanguage,
             cameraAllowed: cameraAllowed(),
             systemCameraActive: systemCameraActive,
-            routes: LocalRelays.routes(for: stored.proxy, owner: id))
+            routes: LocalRelays.routes(for: stored.proxy, owner: id), gateway: gateway)
         // The process object is held by `children` and, until its exit has been handled, by its own
         // termination handler — never by what it calls: each of these held it, and it and its
         // pipes were never freed (`ProfileProcess.didExit`).
@@ -808,7 +815,7 @@ final class ProfileManager: ObservableObject {
         // A profile with a proxy waits for this before it builds anything (`WebRTCGate.managerDecides`).
         if let proxy = stored.proxy, WebRTCGate.managerDecides(proxy: proxy) {
             let userAgent = stored.userAgent(hostSafariVersion: HostSafari.version)
-            Task { await self.decideWebRTC(for: id, name: summary.name, child: child, proxy: proxy, policy: stored.webRTCLaunchPolicy,
+            Task { await self.decideWebRTC(for: id, name: summary.name, child: child, proxy: gateway?.transport(for: proxy) ?? proxy, policy: stored.webRTCLaunchPolicy,
                                            automatic: stored.webRTCAutomatic, userAgent: userAgent) }
         }
     }
@@ -1062,11 +1069,12 @@ final class ProfileManager: ObservableObject {
     /// is measured here. The probe talks to the proxy alone. Without a start page, a proxy that
     /// works and only cannot reach that service is not reported: the pages the user opens may well
     /// load through it.
-    private func diagnoseProxy(of id: UUID, _ proxy: ProxySettings, startURL: URL?) {
+    private func diagnoseProxy(of id: UUID, _ proxy: ProxySettings, startURL: URL?, resolved: ProxyProbe.Resolved?) {
         guard onProxyProblem != nil, (try? proxy.validate()) != nil else { return }
         let (probe, reportsNoUpstream) = launchProbe(startURL: startURL)
         Task { @MainActor [weak self] in
-            let diagnosis = await probe.run(proxy)
+            let diagnosis: ProxyDiagnosis
+            if let resolved { diagnosis = await resolved.run() } else { diagnosis = await probe.run(proxy) }
             guard let self, !diagnosis.isWorking, diagnosis.verdict != .noUpstream || reportsNoUpstream,
                   self.isRunning(id) || self.busyProfileIDs.contains(id) else { return }
             self.log.notice("The proxy of \(id.uuidString, privacy: .public) does not work: \(diagnosis.verdict.rawValue, privacy: .public)")
@@ -1159,9 +1167,9 @@ final class ProfileManager: ObservableObject {
         runsInProfileProcess && ProcessInfo.processInfo.environment[ProfileProcess.proxyLocationFoundVariable] == "1"
     }
 
-    private func lookUpProxyLocation(_ configuration: ProfileConfiguration) async -> ProxyGeoLookup.Result {
+    private func lookUpProxyLocation(_ configuration: ProfileConfiguration, gateway: ProxyGateway?) async -> ProxyGeoLookup.Result {
         guard configuration.needsProxyLookup else { return ProxyGeoLookup.Result() }
-        let result = await ProxyGeoLookup.lookUp(proxy: configuration.proxy,
+        let result = await ProxyGeoLookup.lookUp(proxy: configuration.proxy, gateway: gateway,
                                                  userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version))
         if result.location == nil {
             log.notice("Could not look up where the profile's proxy exits; using \(configuration.lastProxyLocation == nil ? "the system time zone" : "the last known location", privacy: .public)")

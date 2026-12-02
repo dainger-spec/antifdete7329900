@@ -233,7 +233,7 @@ struct ProxyReport {
                 return (String(format: L("proxies.explain.resolverFailed"), host), L("proxies.advice.resolverFailed"))
             case .substituteDNS:
                 return (String(format: L("proxies.explain.substituteDNS"), host, diagnosis?.connectedAddress ?? "—"), // l10n: not text
-                        L("proxies.advice.substituteDNS"))
+                        String(format: L("proxies.advice.substituteDNS"), host))
             case .refused:
                 return (String(format: L("proxies.explain.refused"), host, proxy.port), L("proxies.advice.refused"))
             case .unreachable:
@@ -245,6 +245,11 @@ struct ProxyReport {
             case .closedWithoutAnswer:
                 return (L("proxies.explain.closed"), L("proxies.advice.closed"))
             case .notAProxy:
+                if let address = diagnosis?.connectedAddress, SubstituteDNS.isSubstitute(address),
+                   ProxyGateway.canSelect(for: proxy) {
+                    return (String(format: L("proxies.explain.notAProxy"), answer),
+                            String(format: L("proxies.advice.substituteDNS"), host))
+                }
                 return (String(format: L("proxies.explain.notAProxy"), answer), L("proxies.advice.notAProxy"))
             case .credentialsNeeded:
                 return (String(format: L("proxies.explain.credentialsNeeded"), kind), L("proxies.advice.credentialsNeeded"))

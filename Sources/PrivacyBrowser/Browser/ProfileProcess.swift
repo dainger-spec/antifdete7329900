@@ -106,7 +106,7 @@ final class ProfileProcess {
                       menusInAppLanguage: Bool = false,
                       cameraAllowed: Bool = true,
                       systemCameraActive: Bool = false,
-                      routes: [String: ProxyRoutes.Route] = [:]) throws -> ProfileProcess {
+                      routes: [String: ProxyRoutes.Route] = [:], gateway: ProxyGateway? = nil) throws -> ProfileProcess {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
 
         let process = Process()
@@ -141,7 +141,7 @@ final class ProfileProcess {
         // OpenVPN connection (`LocalRelays`, `ProxyRoutes`): its login, the profile's to use and no
         // other process's — on this stream for the same reasons. Always written, an empty one too,
         // so that the process reads exactly what is there.
-        var routesRecord = try ProxyRoutes.encodeRecord(routes)
+        var routesRecord = try ProxyRoutes.encodeRecord(routes, gateway: gateway)
         defer { ProxyRoutes.erase(&routesRecord) }
         try process.run()
 

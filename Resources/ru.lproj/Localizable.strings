@@ -980,7 +980,7 @@
 "proxies.advice.refusedByProxy" = "Так прокси, привязанные к IP-адресам, отвечают всем остальным: добавьте IP этого Mac в кабинете провайдера. Так же отвечает тариф, который не разрешает этот сайт или порт.";
 "proxies.advice.resolverFailed" = "Проверьте интернет и DNS этого Mac или укажите прокси по IP-адресу.";
 "proxies.advice.silent" = "Так прокси с белым списком IP встречает адреса не из списка: добавьте внешний IP этого Mac в белый список в кабинете провайдера или переключите прокси на вход по логину и паролю. Если белый список в порядке — у прокси упал бэкенд: напишите провайдеру.";
-"proxies.advice.substituteDNS" = "Проверьте адрес на опечатку. Чтобы увидеть настоящий ответ, проверьте прокси с выключенным VPN или исключите его имя из подменных адресов (fake IP) в настройках VPN.";
+"proxies.advice.substituteDNS" = "В VPN или DNS-фильтре добавьте «%@» в исключения Fake IP и повторите проверку. Если VPN уже выключен, проверьте, остался ли активный DNS-фильтр, или попробуйте другую сеть.";
 "proxies.advice.unreachable" = "Проверьте сеть этого Mac: мешать может VPN или файрвол на этом Mac.";
 "proxies.assign.unknownLeftOut" = "Отмеченные прокси с ещё неизвестным типом не назначаются: %ld. Сначала проверьте их.";
 "proxies.assign.unknownType" = "Тип неизвестен";
@@ -1010,7 +1010,7 @@
 "proxies.explain.refusedByProxy" = "Его ответ: «%@».";
 "proxies.explain.resolverFailed" = "DNS-запрос имени «%@» не удался или остался без ответа, поэтому неизвестно, существует ли прокси.";
 "proxies.explain.silent" = "Порт открыт и принял соединение. Но дальше — ни слова: ни на приветствие SOCKS5, ни на HTTP-запрос.";
-"proxies.explain.substituteDNS" = "Имя «%1$@» разрешилось в %2$@ — адрес из диапазона, которого нет ни у одного настоящего хоста в интернете: такие адреса вместо настоящих выдаёт DNS у VPN (fake IP). Такой DNS отвечает на любое имя, даже несуществующее, а соединение с этим адресом ответа прокси не получило. Отсюда не отличить: такого хоста нет или прокси не отвечает.";
+"proxies.explain.substituteDNS" = "Системный DNS вернул для «%1$@» адрес %2$@ из диапазона Fake IP. Такой адрес может работать через VPN или DNS-фильтр. При этой проверке открыть через него туннель не удалось.";
 "proxies.explain.unreachable" = "От этого Mac нет маршрута до %@.";
 "proxies.export" = "Экспорт…";
 "proxies.export.action" = "Экспортировать с паролями (%ld)…";
@@ -1063,7 +1063,7 @@
 "proxies.state.refusedByProxy" = "Не пускает этот Mac";
 "proxies.state.resolverFailed" = "Ошибка DNS";
 "proxies.state.silent" = "Не отвечает";
-"proxies.state.substituteDNS" = "Мешает VPN";
+"proxies.state.substituteDNS" = "DNS вернул Fake IP";
 "proxies.state.unreachable" = "Сервер недоступен";
 "proxies.step.connection" = "Подключение";
 "proxies.step.connection.open" = "Порт %ld открыт";
@@ -1255,7 +1255,7 @@
 "proxies.title.refusedByProxy" = "Прокси отказывается обслуживать этот Mac";
 "proxies.title.resolverFailed" = "Не удалось узнать адрес прокси";
 "proxies.title.silent" = "Прокси принимает соединение и молчит";
-"proxies.title.substituteDNS" = "Имя прокси ответил подменный DNS VPN";
+"proxies.title.substituteDNS" = "Туннель через адрес Fake IP не открылся";
 "proxies.title.unchecked" = "Ещё не проверялся";
 "proxies.title.unreachable" = "Хост прокси недоступен";
 "proxies.title.works" = "Прокси работает";

@@ -19,6 +19,7 @@ import os
 enum ProfileSessionHost {
     private static let log = Logger(subsystem: "PrivacyBrowser", category: "ProfileSession")
     private static var delegate: Delegate?
+    private static var gateway: ProxyGateway?
 
     /// Tells the manager something. One line on standard output, prefixed so that Safari's own
     /// output on the same stream is not read as ours.
@@ -57,8 +58,9 @@ enum ProfileSessionHost {
         // OpenVPN connection (`LocalRelays`, `ProxyRoutes`) — right after the grant: this process
         // reaches the link's server or the VPN through it alone, and without it not at all.
         do {
-            let routes = try ProxyRoutes.readRecord { count in try? FileHandle.standardInput.read(upToCount: count) }
-            for (key, route) in routes { ProxyRoutes.shared.add(route, for: key, id: UUID()) }
+            let launch = try ProxyRoutes.readLaunchRecord { count in try? FileHandle.standardInput.read(upToCount: count) }
+            gateway = launch.gateway
+            for (key, route) in launch.routes { ProxyRoutes.shared.add(route, for: key, id: UUID()) }
         } catch {
             FileHandle.standardError.write(Data("--profile-session expects the proxy routes after its grant\n".utf8))
             exit(2)
@@ -67,7 +69,7 @@ enum ProfileSessionHost {
         // is decided before anything in it can send at all — before Safari's frameworks, which
         // start clients of their own as soon as they load, are even loaded (ProfileNetworkGuard).
         let repository: ProfileRepository
-        let stored: ProfileConfiguration
+        var stored: ProfileConfiguration
         do {
             let vault = try MasterVault.open(in: AppEnvironment.vaultDirectory, grant: grant)
             repository = try ProfileRepository(vault: vault)
@@ -76,6 +78,7 @@ enum ProfileSessionHost {
                 DispatchQueue.main.async { MainActor.assumeIsolated { ProfileSessionHost.send(.configurationSaved) } }
             }
             stored = try repository.loadConfiguration(profileID)
+            if let proxy = stored.proxy, let gateway { stored.proxy = gateway.transport(for: proxy) }
             // A proxy a relay carries is held to its relay's port (`ProxyRoutes`), never to the
             // link's server or the VPN server.
             try ProfileNetworkGuard.engage(profileID: profileID, proxy: stored.proxy,
@@ -191,6 +194,7 @@ enum ProfileSessionHost {
             }
             let manager = ProfileManager(repository: repository)
             manager.runsInProfileProcess = true
+            manager.gatewayFromManager = ProfileSessionHost.gateway
             // The plan's camera right, as the parent decided it from the license and carried it here
             // (`PB_CAMERA_ALLOWED`): the manager gates this profile's camera by it (docs/CAMERA.md).
             manager.cameraAllowed = { ProfileProcess.cameraAllowedForThisProcess }
