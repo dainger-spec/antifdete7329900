@@ -21,6 +21,26 @@ enum ProfileSessionHost {
     private static var delegate: Delegate?
     private static var gateway: ProxyGateway?
 
+    private static var startupBegan: TimeInterval?
+
+    enum StartupStage: String {
+        case frameworksLoaded, structuralCheckPassed, chromePrepared, nativeWindowReady, ownWindowReady
+        case readyWithoutWindow, firstVisibleWebPageCommitted
+    }
+    private static var recordedFirstPage = false
+
+    static func recordStartupStage(_ stage: StartupStage) {
+        guard let startupBegan else { return }
+        let milliseconds = Int((ProcessInfo.processInfo.systemUptime - startupBegan) * 1000)
+        log.notice("Profile startup stage=\(stage.rawValue, privacy: .public) elapsedMs=\(milliseconds)")
+    }
+
+    static func recordFirstPageCommit() {
+        guard !recordedFirstPage else { return }
+        recordedFirstPage = true
+        recordStartupStage(.firstVisibleWebPageCommitted)
+    }
+
     /// Tells the manager something. One line on standard output, prefixed so that Safari's own
     /// output on the same stream is not read as ours.
     static func send(_ event: ProfileEvent) {
@@ -29,6 +49,7 @@ enum ProfileSessionHost {
     }
 
     static func start(arguments: [String]) {
+        startupBegan = ProcessInfo.processInfo.systemUptime
         // What this process says goes to the manager alone. With the manager gone (it crashed, or
         // was force-quit), saying it fails — and must not end this process with SIGPIPE before it
         // has sealed the profile's data (main.swift ignores the signal; this holds even if
@@ -261,7 +282,15 @@ enum ProfileSessionHost {
                     guard manager.isRunning(self.profileID) else { return }
                     self.showedWindow = !self.isForWarmUpOnly
                     self.isReady = true
-                    ProfileSessionHost.send(.running(hostsSafariChrome: SafariChromeHost.isHosting))
+                    let hostsChrome: Bool
+                    if self.isForWarmUpOnly {
+                        hostsChrome = SafariChromeHost.isHosting
+                        ProfileSessionHost.recordStartupStage(.readyWithoutWindow)
+                    } else {
+                        hostsChrome = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && SafariChromeHost.isBrowserWindow($0) }
+                        ProfileSessionHost.recordStartupStage(hostsChrome ? .nativeWindowReady : .ownWindowReady)
+                    }
+                    ProfileSessionHost.send(.running(hostsSafariChrome: hostsChrome))
                     ProfileSessionHost.send(.interfaceLanguage(code: Localization.languageCode, bundles: Localization.bundlesLanguage,
                                                                chrome: SafariChrome.chromeLanguage))
                     // Whatever the manager asked for while the profile was still starting.

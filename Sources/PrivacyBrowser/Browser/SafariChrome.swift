@@ -50,7 +50,9 @@ enum SafariChrome {
         "/System/Library/PrivateFrameworks/SafariFoundation.framework/Versions/A/SafariFoundation",
     ]
 
-    private(set) static var isAvailable = false
+    private static var loadResult: Bool?
+    static var isAvailable: Bool { loadResult == true }
+    private static var unavailablePieces: [Piece] = []
 
     // MARK: Loading
 
@@ -58,7 +60,10 @@ enum SafariChrome {
     /// validation, or a macOS that no longer ships them), and then nothing else here may be called.
     @discardableResult
     static func load() -> Bool {
-        guard !isAvailable else { return true }
+        if let loadResult { return loadResult }
+        // A partial load may already have registered Objective-C classes. Keep that result for
+        // this process; retry from a fresh profile process when the user starts it again.
+        loadResult = false
         for path in frameworkPaths {
             guard dlopen(path, RTLD_NOW) != nil else {
                 let reason = dlerror().map { String(cString: $0) } ?? "unknown"
@@ -74,7 +79,10 @@ enum SafariChrome {
                 return false
             }
         }
-        isAvailable = true
+        // All framework classes are registered now. Keep the inventory from before any method
+        // replacements, for both the startup decision and later diagnostics in this process.
+        unavailablePieces = expectedPieces.filter { !$0.isUsable }
+        loadResult = true
         for missing in missingPieces() {
             log.error("This macOS does not have \(missing, privacy: .public)")
         }
@@ -88,7 +96,7 @@ enum SafariChrome {
     /// touches `NSApplication.shared`, and only in a process that hosts Safari's chrome.
     @discardableResult
     static func installApplication() -> Bool {
-        guard isAvailable, let applicationClass = NSClassFromString("BrowserApplication") else { return false }
+        guard isAvailable, missingStructuralPieces().isEmpty, let applicationClass = NSClassFromString("BrowserApplication") else { return false }
         let shared = NSSelectorFromString("sharedApplication")
         guard (applicationClass as AnyObject).responds(to: shared) else { return false }
         _ = (applicationClass as AnyObject).perform(shared)
@@ -103,11 +111,25 @@ enum SafariChrome {
 
     /// The configuration factories of `WebKitPreferencesManager` that `SafariChromeHost` patches.
     /// One `jitEnabled:` variant, one reader sibling: Safari has used each of them.
-    static let configurationFactories = [
-        "contentWebViewConfigurationForBrowsingMode:profileIdentifier:automationSessionIdentifier:",
-        "contentWebViewConfigurationForBrowsingMode:profileIdentifier:jitEnabled:",
-        "readerWebViewConfigurationForBrowsingMode:profileIdentifier:relatedWebView:",
-    ]
+    enum ConfigurationFactory: String, CaseIterable {
+        case content = "contentWebViewConfigurationForBrowsingMode:profileIdentifier:automationSessionIdentifier:"
+        case jit = "contentWebViewConfigurationForBrowsingMode:profileIdentifier:jitEnabled:"
+        case reader = "readerWebViewConfigurationForBrowsingMode:profileIdentifier:relatedWebView:"
+
+        enum Lookup {
+            case absent
+            case incompatible(String)
+            case compatible(Method)
+        }
+
+        func lookup(in owner: AnyClass?) -> Lookup {
+            guard let method = class_getClassMethod(owner, NSSelectorFromString(rawValue)) else { return .absent }
+            guard PBMatchesSafariFactory(method, self == .jit) else {
+                return .incompatible(method_getTypeEncoding(method).map { String(cString: $0) } ?? "?")
+            }
+            return .compatible(method)
+        }
+    }
 
     /// A class, or a method of one, that something here relies on.
     struct Piece {
@@ -127,21 +149,28 @@ enum SafariChrome {
         let selector: String?
         let kind: Kind
         let role: Role
+        enum ResultType { case object, void }
+        var expectedResult: ResultType? = nil
 
         var name: String {
             guard let selector else { return className }
             return "\(kind == .classMethod ? "+" : "-")[\(className) \(selector)]"
         }
 
-        var isPresent: Bool {
+        var isUsable: Bool {
             guard let cls = NSClassFromString(className) else { return false }
             guard let selector else { return true }
             let sel = NSSelectorFromString(selector)
+            let method: Method?
             switch kind {
             case .type: return true
-            case .classMethod: return class_getClassMethod(cls, sel) != nil
-            case .instanceMethod: return class_getInstanceMethod(cls, sel) != nil
+            case .classMethod: method = class_getClassMethod(cls, sel)
+            case .instanceMethod: method = class_getInstanceMethod(cls, sel)
             }
+            guard let method else { return false }
+            guard let expectedResult else { return true }
+            let arity = UInt32(selector.filter { $0 == ":" }.count)
+            return PBMatchesObjectMethod(method, expectedResult == .object, arity)
         }
     }
 
@@ -151,12 +180,12 @@ enum SafariChrome {
     /// of degrading in silence. A missing structural piece means our own window; a missing network
     /// piece means a lock of the guard that is not there; stubs only say what this build has.
     static let expectedPieces: [Piece] = [
-        Piece(className: "BrowserApplication", selector: "sharedApplication", kind: .classMethod, role: .structural),
-        Piece(className: "BrowserWindowController", selector: "openEmptyBrowserWindowController", kind: .classMethod, role: .structural),
-        Piece(className: "BrowserWindowController", selector: "allBrowserTabViewItemsFromAllWindows", kind: .classMethod, role: .structural),
-        Piece(className: "BrowserTabViewItem", selector: "loadURL:", kind: .instanceMethod, role: .structural),
-        Piece(className: "WBSSearchEnginePreferenceObserver", selector: "setUpSharedObserverWithSearchProviderContext:", kind: .classMethod, role: .structural),
-        Piece(className: "NSViewController", selector: "_nibWithName:bundle:", kind: .instanceMethod, role: .structural),
+        Piece(className: "BrowserApplication", selector: "sharedApplication", kind: .classMethod, role: .structural, expectedResult: .object),
+        Piece(className: "BrowserWindowController", selector: "openEmptyBrowserWindowController", kind: .classMethod, role: .structural, expectedResult: .object),
+        Piece(className: "BrowserWindowController", selector: "allBrowserTabViewItemsFromAllWindows", kind: .classMethod, role: .structural, expectedResult: .object),
+        Piece(className: "BrowserTabViewItem", selector: "loadURL:", kind: .instanceMethod, role: .structural, expectedResult: .void),
+        Piece(className: "WBSSearchEnginePreferenceObserver", selector: "setUpSharedObserverWithSearchProviderContext:", kind: .classMethod, role: .structural, expectedResult: .void),
+        Piece(className: "NSViewController", selector: "_nibWithName:bundle:", kind: .instanceMethod, role: .structural, expectedResult: .object),
         Piece(className: "WKWebView", selector: "initWithFrame:configuration:", kind: .instanceMethod, role: .network),
         Piece(className: "WKWebsiteDataStore", selector: "defaultDataStore", kind: .classMethod, role: .network),
         Piece(className: "WKWebsiteDataStore", selector: "nonPersistentDataStore", kind: .classMethod, role: .network),
@@ -186,24 +215,22 @@ enum SafariChrome {
     /// The structural and network pieces this macOS does not have, by name. Meaningful once
     /// `load()` has run (before, Safari's classes are not there to look at).
     static func missingPieces() -> [String] {
-        guard isAvailable else { return [] }
-        return expectedPieces.filter { $0.role != .stub && !$0.isPresent }.map(\.name)
+        unavailablePieces.filter { $0.role != .stub }.map(\.name)
     }
 
     /// The structural pieces that are missing: with any of them, the chrome is not hosted.
     static func missingStructuralPieces() -> [String] {
-        guard isAvailable else { return [] }
-        return expectedPieces.filter { $0.role == .structural && !$0.isPresent }.map(\.name)
+        unavailablePieces.filter { $0.role == .structural }.map(\.name)
     }
 
     /// What this Safari has of the stubbed methods and of the configuration factories: for the log
     /// and `--check-safari-chrome`, never a failure.
     static func absentStubs() -> [String] {
         guard isAvailable else { return [] }
-        var absent = expectedPieces.filter { $0.role == .stub && !$0.isPresent }.map(\.name)
-        if let factories = NSClassFromString("WebKitPreferencesManager"),
-           !configurationFactories.contains(where: { class_getClassMethod(factories, NSSelectorFromString($0)) != nil }) {
-            absent.append("+[WebKitPreferencesManager contentWebViewConfigurationFor…] (none of \(configurationFactories.count): the initializer alone gives web views the profile's data)")
+        var absent = unavailablePieces.filter { $0.role == .stub }.map(\.name)
+        if let owner = NSClassFromString("WebKitPreferencesManager"),
+           ConfigurationFactory.allCases.allSatisfy({ class_getClassMethod(owner, NSSelectorFromString($0.rawValue)) == nil }) {
+            absent.append("No known WebKitPreferencesManager configuration factory; using the web view initializer")
         }
         return absent
     }
@@ -211,8 +238,8 @@ enum SafariChrome {
     /// `LumenProfile --check-safari-chrome`: loads Safari's frameworks and says which of the
     /// pieces this build relies on this macOS has. Exit code 0 when every structural and network
     /// piece is there, 1 when any is missing, 2 when the frameworks do not load (a sandboxed build,
-    /// or a macOS without them). Absent stubs are listed only. Touches nothing else: no window, no
-    /// application object, no preferences.
+    /// or a macOS without them). Incompatible signatures also return 1. Absent factory variants are optional.
+    /// Opens no window and creates no application object.
     static func checkPieces(arguments: [String]) -> Int32 {
         isolateForCheck(arguments: arguments)
         defer { removeCheckHome() }
@@ -220,15 +247,20 @@ enum SafariChrome {
             print("SAFARI-CHROME frameworks did not load")
             return 2
         }
-        let missing = missingPieces()
+        var missing = missingPieces()
         for piece in expectedPieces {
-            let state = piece.isPresent ? "PRESENT" : piece.role == .stub ? "absent " : "MISSING"
+            let state = piece.isUsable ? "PRESENT" : piece.role == .stub ? "absent " : "MISSING"
             print("\(state) \(String(describing: piece.role).padding(toLength: 10, withPad: " ", startingAt: 0)) \(piece.name)")
         }
-        if let factories = NSClassFromString("WebKitPreferencesManager") {
-            for name in configurationFactories {
-                let present = class_getClassMethod(factories, NSSelectorFromString(name)) != nil
-                print("\(present ? "PRESENT" : "absent ") factory    +[WebKitPreferencesManager \(name)]")
+        let owner: AnyClass? = NSClassFromString("WebKitPreferencesManager")
+        for factory in ConfigurationFactory.allCases {
+            let name = "+[WebKitPreferencesManager \(factory.rawValue)]"
+            switch factory.lookup(in: owner) {
+            case .absent: print("absent  factory    \(name)")
+            case .compatible: print("PRESENT factory    \(name)")
+            case .incompatible(let encoding):
+                print("INCOMPATIBLE factory    \(name) \(encoding)")
+                missing.append("\(name) (incompatible ABI \(encoding))")
             }
         }
         print("SAFARI-CHROME \(missing.isEmpty ? "OK" : "MISSING \(missing.count)"): \(missing.joined(separator: ", "))")
@@ -1855,7 +1887,10 @@ extension SafariChrome {
             FileHandle.standardError.write(Data("Safari's private frameworks did not load: this build is sandboxed, or this is the app's own executable, which keeps library validation on — run Contents/MacOS/LumenProfile (see SafariChrome.swift)\n".utf8))
             exit(1)
         }
-        installApplication()
+        guard installApplication() else {
+            FileHandle.standardError.write(Data("Incompatible Safari application or window methods on this Mac\n".utf8))
+            exit(1)
+        }
         prepare()
         installMainMenu()
         let address = arguments.firstIndex(of: "--safari-chrome")

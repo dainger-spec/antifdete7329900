@@ -199,6 +199,7 @@ targets.append(contentsOf: [
         name: "ObjCExceptions",
         path: "Sources/ObjCExceptions"
     ),
+    .testTarget(name: "SafariFactoryTests", dependencies: ["ObjCExceptions"]),
     // The cover over a virtual machine's start (docs/VM.md): the helper shows it, the app's UI
     // snapshots draw it. SwiftUI, and no Virtualization.framework: the app still links none.
     .target(

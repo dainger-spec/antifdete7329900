@@ -81,6 +81,7 @@ enum SafariChromeHost {
             failure = .frameworksDidNotLoad
             return false
         }
+        ProfileSessionHost.recordStartupStage(.frameworksLoaded)
         // Before any of Safari's code runs: its own folders are the profile's (SafariPaths).
         if let realHome = SafariPaths.realHome, let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] {
             SafariPaths.redirectGetters(from: realHome, to: home)
@@ -93,6 +94,7 @@ enum SafariChromeHost {
             failure = .missingPieces(structural)
             return false
         }
+        ProfileSessionHost.recordStartupStage(.structuralCheckPassed)
         // On macOS 27 SwiftUICore reads this undocumented preference when choosing AppKit's
         // toolbar design. Register it only in the profile process so Safari builds the modern
         // controls while WebKit retains the release SDK's network behavior.
@@ -111,6 +113,7 @@ enum SafariChromeHost {
         SafariChrome.installMainMenu()
         giveSafarisWebViewsTheProfilesData()
         isPrepared = true
+        ProfileSessionHost.recordStartupStage(.chromePrepared)
         return true
     }
 
@@ -127,32 +130,50 @@ enum SafariChromeHost {
             log.notice("No WebKitPreferencesManager: Safari's web views get the profile's data from their initializer only")
             return
         }
-        // Opaque arguments and an unmanaged return on purpose. These three factories do not share
-        // one signature — one of them takes a BOOL where the others take an object — and letting
-        // Swift treat that BOOL as an object would have ARC retain the value 1 and take the
-        // process down. Nothing here touches the arguments: they are passed through as the bits
-        // they arrived as, and only the configuration that comes back is read.
-        typealias Factory = @convention(c) (AnyObject, Selector, Int, OpaquePointer?, OpaquePointer?) -> Unmanaged<AnyObject>?
-        var patched: [String] = []
-        for selectorName in SafariChrome.configurationFactories {
-            let selector = NSSelectorFromString(selectorName)
-            guard let method = class_getClassMethod(cls, selector) else { continue }
-            let original = unsafeBitCast(method_getImplementation(method), to: Factory.self)
-            let replacement: @convention(block) (AnyObject, Int, OpaquePointer?, OpaquePointer?) -> Unmanaged<AnyObject>? = { receiver, mode, second, third in
-                let result = original(receiver, selector, mode, second, third)
-                if let configuration = result?.takeUnretainedValue() as? WKWebViewConfiguration {
-                    ProfileNetworkGuard.give(configuration, builtBy: "A configuration factory of Safari's")
-                }
-                return result
+        func configure(_ result: Unmanaged<AnyObject>?) -> Unmanaged<AnyObject>? {
+            if let configuration = result?.takeUnretainedValue() as? WKWebViewConfiguration {
+                ProfileNetworkGuard.give(configuration, builtBy: "A configuration factory of Safari's")
             }
-            method_setImplementation(method, imp_implementationWithBlock(replacement))
-            patched.append(String(selectorName.prefix(while: { $0 != ":" })))
+            return result
+        }
+
+        var patched: [String] = []
+        for factory in SafariChrome.ConfigurationFactory.allCases {
+            let method: Method
+            switch factory.lookup(in: cls) {
+            case .absent: continue
+            case .incompatible:
+                log.error("Skipping incompatible Safari factory \(factory.rawValue, privacy: .public)")
+                continue
+            case .compatible(let found): method = found
+            }
+            let selector = method_getName(method)
+            let imp = method_getImplementation(method)
+            let replacement: IMP
+            if factory == .jit {
+                typealias Original = @convention(c) (AnyObject, Selector, UInt, OpaquePointer?, ObjCBool) -> Unmanaged<AnyObject>?
+                let original = unsafeBitCast(imp, to: Original.self)
+                let block: @convention(block) (AnyObject, UInt, OpaquePointer?, ObjCBool) -> Unmanaged<AnyObject>? = { receiver, mode, profile, flag in
+                    configure(original(receiver, selector, mode, profile, flag))
+                }
+                replacement = imp_implementationWithBlock(block)
+            } else {
+                typealias Original = @convention(c) (AnyObject, Selector, UInt, OpaquePointer?, OpaquePointer?) -> Unmanaged<AnyObject>?
+                let original = unsafeBitCast(imp, to: Original.self)
+                let block: @convention(block) (AnyObject, UInt, OpaquePointer?, OpaquePointer?) -> Unmanaged<AnyObject>? = { receiver, mode, profile, argument in
+                    configure(original(receiver, selector, mode, profile, argument))
+                }
+                replacement = imp_implementationWithBlock(block)
+            }
+            // If Safari moves the method to a superclass, install the override only on this class.
+            class_replaceMethod(object_getClass(cls), selector, replacement, method_getTypeEncoding(method))
+            patched.append(factory.rawValue)
         }
         if patched.isEmpty {
             // Which is what a macOS that renamed them looks like: the web views are then given the
             // profile's data by the initializer alone (ProfileNetworkGuard), whose report counts
             // them, and this line says to go and find the new names (docs/SAFARI_PROCESS.md).
-            log.error("None of WebKitPreferencesManager's configuration factories is in this Safari: its own names have changed")
+            log.error("No compatible Safari configuration factory; using the web view initializer")
         } else {
             log.notice("Safari's configuration factories patched: \(patched.joined(separator: ", "), privacy: .public)")
         }
@@ -172,7 +193,8 @@ enum SafariChromeHost {
         ProfileNetworkGuard.register(session: session)
         let kept = tabs?.windows ?? []
         let address = kept.first?.tabs.first ?? url ?? session.configuration.startURL
-        guard let controller = SafariChrome.openWindow(address: address) else {
+        guard let controller = SafariChrome.openWindow(address: address), let window = controller.window,
+              isBrowserWindow(window) else {
             log.error("Safari's chrome did not open a window for \(session.profileName, privacy: .private); using ours")
             failure = .windowDidNotOpen
             return false
@@ -180,22 +202,20 @@ enum SafariChromeHost {
         // The first window opens where the user last left one of the profile's (`SavedWindowFrame`);
         // the first time, or once its window size was changed in the editor, at that size. One
         // Safari opens later (⌘N) is Safari's.
-        if let window = controller.window {
-            let size = session.configuration.windowSize
-            savedFrameSize = size
-            if let saved = SavedWindowFrame.read(for: size), let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
-                window.setFrame(SavedWindowFrame.fitted(saved, in: visible), display: false)
-            } else if let size {
-                WindowSizing.apply(size, to: window)
-            }
+        let size = session.configuration.windowSize
+        savedFrameSize = size
+        if let saved = SavedWindowFrame.read(for: size), let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            window.setFrame(SavedWindowFrame.fitted(saved, in: visible), display: false)
+        } else if let size {
+            WindowSizing.apply(size, to: window)
         }
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
         // Whose window it is: the profile's name and colour, once the window is laid out
         // (`SafariProfileMarker`, which compares the window around its chip).
         SafariProfileMarker.install(session: session)
-        if let window = controller.window { SafariProfileMarker.mark(window) }
+        SafariProfileMarker.mark(window)
         // Safari's history items act on the profile's own history (`HistoryMenuRoute`).
         HistoryMenuRoute.install(session: session)
         // View › Show Downloads lists the profile's downloads (`HostedDownloads`).
@@ -204,7 +224,7 @@ enum SafariChromeHost {
         if let bar = NSApp.mainMenu { SafariWindowGuard.guardMenuKeys(in: bar) }
         // What the windows hold is the profile's to open again at its next start (`SafariTabs`).
         SafariTabs.follow()
-        if let window = controller.window, !kept.isEmpty { SafariTabs.reopen(kept, first: window) }
+        if !kept.isEmpty { SafariTabs.reopen(kept, first: window) }
         log.notice("A profile runs in Safari's chrome")
         return true
     }
@@ -378,8 +398,8 @@ enum SafariChromeHost {
     /// A browser window of Safari's: its controller is Safari's `BrowserWindowController` (ours,
     /// of the same name, lives in this module and is named with it).
     static func isBrowserWindow(_ window: NSWindow) -> Bool {
-        guard let controller = window.windowController else { return false }
-        return NSStringFromClass(type(of: controller)) == "BrowserWindowController"
+        guard let safariController = NSClassFromString("BrowserWindowController") else { return false }
+        return window.windowController?.isKind(of: safariController) == true
     }
 
     /// Closes every browser window of Safari's as its close button does (`performClose:`): Safari
@@ -434,6 +454,7 @@ enum HostedPageHistory {
             guard let url = webView.url, isRecorded(webView, url),
                   webView.backForwardList.currentItem?.url == url, url != follower.lastRecorded else { return }
             follower.lastRecorded = url
+            if webView.window?.isVisible == true { ProfileSessionHost.recordFirstPageCommit() }
             ProfileNetworkGuard.session?.library.recordVisit(url: url, title: webView.title)
         }
         follower.observations = [

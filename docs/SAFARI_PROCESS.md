@@ -705,8 +705,10 @@ pages load as the profile.
 
 One trap worth naming: those three factories do not share a signature — one takes a `BOOL` where the
 others take an object. Typing that argument as `AnyObject?` in the replacement had ARC retain the
-value `1`, and no profile would start at all. The arguments are passed through as opaque pointers and
-the return is `Unmanaged`; only the configuration that comes back is touched.
+value `1`, and no profile would start at all. Lumen checks the return type and each argument before
+installing a replacement. The JIT variant forwards an `ObjCBool`, the other two forward an object
+pointer, and all three preserve the unmanaged return. A changed signature skips that factory and
+fails the release check. Safari versions that omit an optional variant use the existing initializer path.
 
 **The factories are not enough (measured).** On the CI runner's macOS 26 the hosted chrome's web
 view reached `-[WKWebView initWithFrame:configuration:]` with a configuration *not* built by the
@@ -746,6 +748,11 @@ of the guard that is not there, and both are shown to the user; a stubbed method
 does not have is only listed (on macOS 26, `+[WBSSearchProvidersController shared]` and
 `-[BrowserWindowController _setUpClusterManagerIfNeeded]` are not there — they are in the Safari of
 macOS 27.0.1, where they crashed a hosted chrome).
+
+The six structural methods also have their calling conventions checked before AppKit creates the
+application object. The normal launch reports a native window once a visible or minimized window
+has Safari's controller. A windowless warm-up reports readiness separately in the startup log.
+The full CI workflow checks the same candidate ZIP on macOS 26 and 27.
 
 ## Sources
 

@@ -559,6 +559,12 @@ jobs:
         # LumenTunnel and LumenXray are read back from the app: no entitlement, the hardened runtime,
         # each starts, their licences in Contents/Resources/ThirdParty.
         run: env PATH=/usr/bin:/bin:/usr/sbin:/sbin VERSION=0.1.1 BUILD=2 OUT=build/release scripts/release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: safari-compatibility-candidate
+          path: build/release/Lumen-0.1.1.zip
+          if-no-files-found: error
+          retention-days: 1
       - name: The disk image's window as a person sees it, light and dark — it must show its picture, and its control must not
         # The owner, 3 November: 0.1.1's window had its icons and its size and no picture while
         # make_dmg.sh said it was laid out. The dry run's image opened in Finder, its window captured
@@ -1625,6 +1631,26 @@ jobs:
           # Measured next to the macOS 27 job's same lines.
           grep -h "^INFO fragment jump" build/egress/selftest-unsandboxed.txt \
             | head -8 | cut -c1-1000 | sed 's/^/::notice title=self-test - measured::/' || true
+
+  safari-candidate-27:
+    name: Safari 27 — run the candidate built and tested on macOS 26
+    needs: macos
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: safari-compatibility-candidate
+          path: build/candidate
+      - name: Check private framework compatibility and open a native profile
+        run: |
+          cd build/candidate
+          ditto -x -k Lumen-0.1.1.zip .
+          codesign --verify --strict --deep Lumen.app
+          Lumen.app/Contents/MacOS/LumenProfile --check-safari-chrome
+          Lumen.app/Contents/MacOS/Lumen --release-check | tee release-check.txt
+          ../../scripts/release_check_gate.sh release-check.txt "${PIPESTATUS[0]}"
 
   # OpenVPN connections end to end (docs/OPENVPN.md): the app built with OVPN=1 (openvpn from its
   # pinned sources, LumenTunnel), an OpenVPN server on the runner (root, utun), a profile through it
