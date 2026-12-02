@@ -54,11 +54,8 @@ struct CountryFlag: View {
     }
 }
 
-/// A country's flag behind a row of the profile list (Settings › Appearance › Country background;
-/// the owner, 13 November): the same width for every country, sharp — never blurred — drawn a little
-/// longer than a flag is, solid for the first third and then fading to nothing, so the row's text
-/// stays on the dark of the list. The leading flag keeps its proportions; its last column
-/// continues under the fade. Both the vector art and the system emoji use the row's canvas.
+/// The exit country's flag behind a profile. Vector flags continue into a fading banner.
+/// Other countries use one system flag at the proportions of the original glyph.
 struct CountryBackdrop: View {
     let code: String
     var strength: Double = 0.3
@@ -73,34 +70,31 @@ struct CountryBackdrop: View {
             let height = size.height
             let flagWidth = min(size.width, height * 1.5)
             guard flagWidth > 0, height > 0 else { return }
-            func drawFlag(in target: inout GraphicsContext) {
-                if let art {
-                    art.draw(in: &target, width: flagWidth, height: height)
-                } else if let emoji {
-                    // The visible Apple emoji flag is smaller than its font's line box.
-                    let text = Text(verbatim: emoji).font(.system(size: height * 1.65))
-                    target.draw(text, at: CGPoint(x: flagWidth / 2, y: height / 2))
-                }
+            if let art {
+                var flag = context
+                flag.clip(to: Path(CGRect(x: 0, y: 0, width: flagWidth, height: height)))
+                art.draw(in: &flag, width: flagWidth, height: height)
+                guard size.width > flagWidth else { return }
+                let sliver = min(flagWidth, 0.75)
+                let stretch = (size.width - flagWidth) / sliver
+                var tail = context
+                tail.clip(to: Path(CGRect(x: flagWidth, y: 0, width: size.width - flagWidth, height: height)))
+                tail.translateBy(x: flagWidth - (flagWidth - sliver) * stretch, y: 0)
+                tail.scaleBy(x: stretch, y: 1)
+                art.draw(in: &tail, width: flagWidth, height: height)
+            } else if let emoji {
+                let text = Text(verbatim: emoji).font(.system(size: height * 1.45))
+                context.draw(text, at: CGPoint(x: flagWidth / 2, y: height / 2))
             }
-            // The emoji's line box includes transparent space beyond its waving edge.
-            // Extend a column inside the flag, so its colours reach the end of the fade.
-            let end = emoji == nil ? flagWidth : flagWidth * 0.95
-            var flag = context
-            flag.clip(to: Path(CGRect(x: 0, y: 0, width: end, height: height)))
-            drawFlag(in: &flag)
-            guard size.width > end else { return }
-            let sliver = min(end, 0.75)
-            let stretch = (size.width - end) / sliver
-            var tail = context
-            tail.clip(to: Path(CGRect(x: end, y: 0, width: size.width - end, height: height)))
-            tail.translateBy(x: end - (end - sliver) * stretch, y: 0)
-            tail.scaleBy(x: stretch, y: 1)
-            drawFlag(in: &tail)
         }
         .frame(maxWidth: Self.width)
         .clipped()
-        .overlay(LinearGradient(colors: [Theme.backdrop.opacity(0.25), Theme.backdrop.opacity(0)],
-                                startPoint: .leading, endPoint: .trailing))
+        .overlay {
+            if art != nil {
+                LinearGradient(colors: [Theme.backdrop.opacity(0.25), Theme.backdrop.opacity(0)],
+                               startPoint: .leading, endPoint: .trailing)
+            }
+        }
         .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.3),
                                      .init(color: .black.opacity(0.45), location: 0.62), .init(color: .clear, location: 1)],
                              startPoint: .leading, endPoint: .trailing))

@@ -988,7 +988,8 @@ enum UISnapshots {
         let exits: [(ProfileExit, String?)] = [
             (.direct, "DE"), (.direct, nil), (.proxy(endpoint: "proxy.example", countryCode: "SG"), nil),
             (.unreadable, nil), (.direct, "EE"), (.proxy(endpoint: "proxy.example", countryCode: "NL"), nil),
-            (.proxy(endpoint: "proxy.example", countryCode: nil), nil)
+            (.proxy(endpoint: "proxy.example", countryCode: nil), nil),
+            (.direct, "KR"), (.proxy(endpoint: "proxy.example", countryCode: "BR"), nil), (.direct, "NZ")
         ]
         let rows = exits.enumerated().map { index, item in
             ProfileRowItem(id: UUID(), name: "Profile \(index + 1)", activity: .stopped, exit: item.0,
@@ -1018,16 +1019,24 @@ enum UISnapshots {
             do { try png.write(to: url) }
             catch { print("FAIL country backdrops: \(error)"); return 1 }
             for (index, row) in rows.enumerated() {
-                // Empty space between the short name and the next column, clear of text and shadows.
                 let ys = (index * height + 2)..<((index + 1) * height - 2)
-                let changed = ys.filter { y in
-                    guard let a = on.colorAt(x: 174, y: y), let b = off.colorAt(x: 174, y: y) else { return false }
-                    return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
-                               abs(a.blueComponent - b.blueComponent)) > 0.025
-                }.count
-                let expectsFlag = row.exitCountryCode != nil
-                if expectsFlag ? changed < height / 3 : changed != 0 {
-                    print("FAIL country backdrops: \(density.rawValue), row \(index + 1), \(changed) pixels changed")
+                func changedPixels(at x: Int) -> Int {
+                    ys.filter { y in
+                        guard let a = on.colorAt(x: x, y: y), let b = off.colorAt(x: x, y: y) else { return false }
+                        return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+                                   abs(a.blueComponent - b.blueComponent)) > 0.025
+                    }.count
+                }
+                // Between the checkbox and avatar, every known exit should have its flag.
+                let leading = changedPixels(at: 33)
+                let code = row.exitCountryCode
+                if code == nil ? leading != 0 : leading < height / 3 {
+                    print("FAIL country backdrops: \(density.rawValue), row \(index + 1), \(leading) changed at the flag")
+                    problems += 1
+                }
+                // Beyond the short profile name, a plain row or emoji flag must have no coloured streak.
+                if !CountryFlag.isDrawn(code ?? ""), changedPixels(at: 174) != 0 {
+                    print("FAIL country backdrops: \(density.rawValue), row \(index + 1) has a stretched flag")
                     problems += 1
                 }
             }
