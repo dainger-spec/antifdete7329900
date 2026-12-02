@@ -630,9 +630,9 @@ private struct DiagnosticsSettings: View {
         saved = nil
         failed = false
         Task {
-            let data = await Diagnostics.bundle(Diagnostics.snapshot(model: model))
             do {
-                try data.write(to: url, options: .atomic)
+                let data = try await Diagnostics.bundle(Diagnostics.snapshot(model: model))
+                try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
                 outcome = String(format: L("settings.diagnostics.saved"), url.lastPathComponent)
                 saved = url
             } catch {

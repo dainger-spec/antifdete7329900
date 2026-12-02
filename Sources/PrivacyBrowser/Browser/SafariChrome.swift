@@ -1799,12 +1799,13 @@ enum SafariChrome {
         // Nothing of this window is worth restoring: what opens is the profile's business.
         controller.window?.isRestorable = false
         if let address, let window = controller.window {
-            let visible = SafariChromeHost.frontPage(in: window)
-            let coldPage = visible == nil ? SafariTabs.preparePage(in: window) : nil
-            if coldPage?.load(URLRequest(url: address)) == nil {
+            if SafariChromeHost.isHosting && OpenTabs.isRestorable(address) {
+                SafariTabs.startWebPage(address, in: window)
+            } else {
                 let tab = SafariChromeHost.isHosting ? SafariTabs.selectedItem(in: window) : firstTab(of: windowClass)
                 if tab.map({ load(address, in: $0) }) != true {
-                    _ = visible?.load(URLRequest(url: address))
+                    let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window)
+                    _ = page?.load(URLRequest(url: address))
                 }
             }
         }

@@ -38,7 +38,7 @@ enum AddressBarCommit {
         /// A previous search still loading in this tab can roll back to its earlier URL.
         var previousNavigationURLs: Set<URL> = []
         var editedAfterSubmit = false
-        weak var tabWithoutPage: NSObject?
+        var initialTabID: ObjectIdentifier?
         /// A page started loading in the window since (its address or its loading changed, or
         /// another page came in front).
         var navigationStarted = false
@@ -300,16 +300,20 @@ enum AddressBarCommit {
     }
 
     private static func begin(typed: String, in window: NSWindow) -> Intent {
-        let intent = Intent(typed: typed, window: window, page: SafariChromeHost.frontPage(in: window))
+        let visible = SafariChromeHost.frontPage(in: window)
+        let tab = SafariTabs.selectedItem(in: window)
+        var page = visible
+        if visible == nil, let tab, let store = ProfileNetworkGuard.session?.dataStore {
+            page = SafariTabs.existingProfilePage(of: tab, in: store)
+        }
+        let intent = Intent(typed: typed, window: window, page: page)
+        intent.initialTabID = tab.map(ObjectIdentifier.init)
         if let previous = current, previous.window === window, previous.rescued != nil || previous.confirmedSearch != nil, let page = intent.page,
            page === previous.page, page.isLoading || (previous.rescued != nil && Date().timeIntervalSince(previous.at) < freshness) {
             intent.previousNavigationURLs = Set([previous.pageURL, previous.rescued, previous.confirmedSearch, page.url].compactMap { $0 })
             if let requested = AddressBarIntent.destination(typed: typed, engine: SafariChrome.profileSearchEngine) {
                 intent.previousNavigationURLs.remove(requested)
             }
-        }
-        if intent.page == nil {
-            intent.tabWithoutPage = SafariTabs.selectedItem(in: window)
         }
         current?.observations.removeAll()
         current = intent
@@ -377,11 +381,11 @@ enum AddressBarCommit {
 
     /// Whether a page started loading in the intent's window since Return.
     private static func started(_ intent: Intent) -> Bool {
-        if intent.navigationStarted { return true }
+        if intent.navigationStarted || intent.editedAfterSubmit { return true }
         guard let window = intent.window else { return false }
-        if let original = intent.tabWithoutPage,
+        if let original = intent.initialTabID,
            let selected = SafariTabs.selectedItem(in: window),
-           selected !== original { return true }
+           ObjectIdentifier(selected) != original { return true }
         let front = SafariChromeHost.frontPage(in: window)
         if let front, front !== intent.page {
             // A start tab getting its first, still-empty web view has not navigated yet.
@@ -440,6 +444,10 @@ enum AddressBarCommit {
         log.error("Recovering an address-bar navigation (\(place, privacy: .public)) to \(shown, privacy: .private)")
         rescues.append("\(place) → \(url.absoluteString)")
         let tab = SafariTabs.selectedItem(in: window)
+        if let original = intent.initialTabID, tab.map(ObjectIdentifier.init) != original {
+            loadInPage(url, for: intent, place: place)
+            return
+        }
         if SafariChromeHost.frontPage(in: window) == nil, let page = SafariTabs.preparePage(in: window),
            page.load(URLRequest(url: url)) != nil { return }
         if let tab, SafariChrome.load(url, in: tab) {
@@ -460,7 +468,9 @@ enum AddressBarCommit {
             for attempt in 0...8 {
                 guard current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
-                if let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window),
+                let selected = SafariTabs.selectedItem(in: window)
+                if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID,
+                   let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window),
                    page.load(URLRequest(url: url)) != nil {
                     return
                 }

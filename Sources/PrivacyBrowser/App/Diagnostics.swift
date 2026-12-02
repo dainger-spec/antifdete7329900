@@ -1,5 +1,6 @@
 import AppKit
 import BrowserCore
+import Darwin
 import Foundation
 import OSLog
 
@@ -69,10 +70,10 @@ enum Diagnostics {
 
     /// The checks the app can make of itself here and now.
     static func checks(_ snapshot: Snapshot) async -> [Check] {
-        await ContentRules.prepare()
+        let ready: Void? = await beforeDeadline(.seconds(2)) { await ContentRules.prepare() }
         var checks: [Check] = [
-            Check(passed: ContentRules.proxiedProfileRules != nil, text: "Rule list of profiles with a proxy compiled (pings, dns-prefetch, this Mac)"),
-            Check(passed: ContentRules.localNetworkRules != nil, text: "Rule list of profiles that protect their local requests compiled"),
+            Check(passed: ready == nil ? nil : ContentRules.proxiedProfileRules != nil, text: ready == nil ? "Proxy rule status unavailable before export" : "Rule list of profiles with a proxy compiled (pings, dns-prefetch, this Mac)"),
+            Check(passed: ready == nil ? nil : ContentRules.localNetworkRules != nil, text: ready == nil ? "Local rule status unavailable before export" : "Rule list of profiles that protect their local requests compiled"),
             Check(passed: nil, text: "Vault: \(snapshot.vault); profiles: \(snapshot.profiles.count), running: \(snapshot.profiles.filter { $0.state == "running" }.count)"),
         ]
         let working = snapshot.proxies.filter { $0.lastCheck?.isAlive == true }.count
@@ -149,7 +150,8 @@ enum Diagnostics {
         return (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
     }
 
-    private static let logPredicate = #"subsystem == "PrivacyBrowser" OR subsystem == "PrivacyBrowser.NetworkGuard""#
+    nonisolated private static let logReadLock = NSLock()
+    nonisolated private static let logPredicate = #"subsystem == "PrivacyBrowser" OR subsystem == "PrivacyBrowser.NetworkGuard""#
 
     /// A Mac can be configured to record private log arguments. Export only the template of a
     /// message with a private or unclassified argument, even when the stored message includes it.
@@ -162,8 +164,10 @@ enum Diagnostics {
     }
 
     /// This process's most recent Lumen messages, bounded even in a long-running session.
-    static func appLog(limit: Int = 20_000) -> String {
+    nonisolated static func appLog(limit: Int = 20_000) -> String {
         guard limit > 0 else { return "" }
+        guard logReadLock.try() else { return "The previous log read is still busy.\n" }
+        defer { logReadLock.unlock() }
         do {
             let store = try OSLogStore(scope: .currentProcessIdentifier)
             let predicate = NSPredicate(format: logPredicate)
@@ -171,6 +175,7 @@ enum Diagnostics {
             var lines: [String] = []
             var next = 0
             for entry in entries {
+                if Task.isCancelled { break }
                 guard let log = entry as? OSLogEntryLog else { continue }
                 let message = logMessage(format: log.formatString, rendered: log.composedMessage)
                 let line = "\(log.date.formatted(.iso8601)) \(level(log.level)) \(log.subsystem) [\(log.category)] \(message)"
@@ -193,7 +198,7 @@ enum Diagnostics {
         guard !AppEnvironment.isSandboxed else {
             return "The App Sandbox allows the current process's log only. See this-run.txt.\n"
         }
-        let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", logPredicate], timeout: 90)
+        let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", logPredicate], timeout: 12)
         return await Task.detached(priority: .utility) {
             let lines = raw.split(separator: "\n").compactMap { line -> String? in
                 guard let record = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -204,7 +209,9 @@ enum Diagnostics {
                 let category = record["category"] as? String ?? ""
                 return "\(time) \(subsystem) [\(category)] \(message)"
             }
-            return lines.isEmpty ? "No recent Lumen log entries available.\n" : lines.joined(separator: "\n") + "\n"
+            var text = lines.isEmpty ? "No recent Lumen log entries available.\n" : lines.joined(separator: "\n") + "\n"
+            if raw.hasSuffix(truncatedOutput) { text += truncatedOutput }
+            return text
         }.value
     }
 
@@ -214,26 +221,46 @@ enum Diagnostics {
         // From the profile's executable, as a profile's process runs Safari's code: never with the
         // app's own keychain (`ProfileExecutable`).
         guard !AppEnvironment.isSandboxed, let executable = try? ProfileExecutable.url() else { return nil }
-        return await run(executable.path, ["--check-safari-chrome"], timeout: 60)
+        return await run(executable.path, ["--check-safari-chrome"], timeout: 12)
     }
 
     // MARK: The bundle
 
     /// The ZIP, as saved: the report, the state, the logs.
-    static func bundle(_ snapshot: Snapshot, logMinutes: Int = 30) async -> Data {
+    static func bundle(_ snapshot: Snapshot, logMinutes: Int = 30) async throws -> Data {
+        async let currentLog = beforeDeadline(.seconds(8)) { appLog() }
+        async let recentLog = systemLog(minutes: logMinutes)
+        async let chromeCheck = safariChromeCheck()
         let checks = await checks(snapshot)
         let report = shortReport(snapshot, checks: checks)
         var entries = [
             StoredZip.Entry(path: "report.txt", data: Data(report.utf8)),
             StoredZip.Entry(path: "state.json", data: state(snapshot, checks: checks)),
-            StoredZip.Entry(path: "logs/this-run.txt", data: Data(appLog().utf8)),
-            StoredZip.Entry(path: "logs/system-last-\(logMinutes)-minutes.txt", data: Data(await systemLog(minutes: logMinutes).utf8)),
+            StoredZip.Entry(path: "logs/this-run.txt", data: Data((await currentLog ?? "Current-process log timed out.\n").utf8)),
+            StoredZip.Entry(path: "logs/system-last-\(logMinutes)-minutes.txt", data: Data(await recentLog.utf8)),
         ]
-        if let chrome = await safariChromeCheck() {
+        if let chrome = await chromeCheck {
             entries.append(StoredZip.Entry(path: "safari-chrome.txt", data: Data(chrome.utf8)))
         }
         entries.append(StoredZip.Entry(path: "README.txt", data: Data(readme.utf8)))
-        return (try? StoredZip.archive(entries)) ?? Data()
+        return try await Task.detached(priority: .utility) { [entries] in try StoredZip.archive(entries) }.value
+    }
+
+    /// Some Apple APIs do not return promptly on cancellation. Let the report finish with the
+    /// available sections even if such a read is still inside the system log daemon.
+    nonisolated static func beforeDeadline<T: Sendable>(_ duration: Duration, operation: @escaping @Sendable () async -> T) async -> T? {
+        let (stream, result) = AsyncStream<T>.makeStream()
+        let reader = Task.detached(priority: .utility) {
+            result.yield(await operation())
+            result.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(for: duration)
+            result.finish()
+        }
+        defer { reader.cancel(); timer.cancel() }
+        for await value in stream { return value }
+        return nil
     }
 
     /// "Lumen-Diagnostics-2026-10-30-1015.zip".
@@ -317,7 +344,7 @@ enum Diagnostics {
         }
     }
 
-    private static func level(_ level: OSLogEntryLog.Level) -> String {
+    nonisolated private static func level(_ level: OSLogEntryLog.Level) -> String {
         switch level {
         case .debug: return "debug"
         case .info: return "info"
@@ -336,7 +363,9 @@ enum Diagnostics {
     }
 
     /// A tool's output (at most 20 MB), or why there is none.
-    private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval) async -> String {
+    nonisolated private static let truncatedOutput = "(Diagnostic output incomplete: time or size limit reached.)\n"
+
+    nonisolated static func run(_ path: String, _ arguments: [String], timeout: TimeInterval) async -> String {
         await Task.detached(priority: .utility) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
@@ -350,15 +379,32 @@ enum Diagnostics {
                 return "\(path) did not start: \(error.localizedDescription)\n"
             }
             let deadline = DispatchTime.now() + timeout
-            DispatchQueue.global().asyncAfter(deadline: deadline) { if process.isRunning { process.terminate() } }
             let limit = 20 * 1024 * 1024
+            let descriptor = output.fileHandleForReading.fileDescriptor
+            var pollFD = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             var data = Data()
-            while let chunk = try? output.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty {
-                data.append(chunk.prefix(limit - data.count))
+            var eof = false
+            while DispatchTime.now() < deadline && data.count < limit {
+                if eof {
+                    if !process.isRunning {
+                        let text = String(decoding: data, as: UTF8.self)
+                        return text + (process.terminationStatus == 0 ? "" : "\n(\(path) ended with \(process.terminationStatus))\n")
+                    }
+                    usleep(20_000)
+                    continue
+                }
+                let available = poll(&pollFD, 1, 50)
+                if available == 0 || (available < 0 && errno == EINTR) { continue }
+                if available < 0 { break }
+                let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 { break }
+                if count == 0 { eof = true; continue }
+                data.append(contentsOf: buffer.prefix(min(count, limit - data.count)))
             }
-            process.waitUntilExit()
-            let text = String(decoding: data, as: UTF8.self)
-            return text + (process.terminationStatus == 0 ? "" : "\n(\(path) ended with \(process.terminationStatus))\n")
+            if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+            return String(decoding: data, as: UTF8.self) + "\n" + truncatedOutput
         }.value
     }
 }

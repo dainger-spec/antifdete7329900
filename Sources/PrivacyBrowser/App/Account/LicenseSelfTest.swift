@@ -149,7 +149,7 @@ enum LicenseSelfTest {
         check("the app's defaults hold no form of the key", !contains(defaults, keyForms), "a form of the key is in the defaults")
         let planted = (try? StoredZip.archive([StoredZip.Entry(path: "planted.txt", data: Data(keyText.utf8))])) ?? Data()
         check("the diagnostics' search finds a key planted in a ZIP (the search can fail)", contains(planted, keyForms), "not found")
-        let bundle = await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1)
+        let bundle = (try? await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1)) ?? Data()
         check("the diagnostics ZIP holds no form of the key, and none of the server's tokens",
               !bundle.isEmpty && !contains(bundle, keyForms + [server.deviceToken]), bundle.isEmpty ? "no ZIP" : "a key or a token is in it")
         // The system's log, as this process wrote it since the group began: every line of every
@@ -430,7 +430,7 @@ enum LicenseSelfTest {
               + " a line just written in clear is found in it (the search can fail)",
               finalLog.contains(secondMarker) && !contains(Data(finalLog.utf8), secretForms + [server.sessionToken]),
               finalLog.contains(secondMarker) ? "a key, the code or the token is in the log" : "the marker was not found in \(finalLog.count) characters")
-        let finalBundle = await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 2)
+        let finalBundle = (try? await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 2)) ?? Data()
         check("the diagnostics ZIP after the email and the new key holds no form of either key, the purchase code or the session's token",
               !finalBundle.isEmpty && !contains(finalBundle, secretForms + [server.sessionToken]), finalBundle.isEmpty ? "no ZIP" : "a secret is in it")
         // "Lost your key?" says how long the site gives the key again — from the server only (§17.1).

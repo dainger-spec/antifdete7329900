@@ -63,6 +63,26 @@ args=(--address-bar-check)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
+if [[ "$status" == 0 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
+  python3 - "$PORT" <<'PY' | tee -a "$OUT/check.txt"
+from collections import Counter
+from http.client import HTTPConnection
+import json
+import sys
+
+connection = HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+connection.request("GET", "/pb-served.json")
+counts = Counter(json.load(connection.getresponse()))
+connection.close()
+# One request in each profile (direct and proxied), including the slow response.
+expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2, "lumen-abandoned-address": 0}
+for path, count in expected.items():
+    if counts["/" + path] != count:
+        sys.exit(f"ADDRESS-BAR FAIL {path}: expected {count} requests, received {counts['/' + path]}")
+print("ADDRESS-BAR PASS slow restored page requested once per profile; cancelled address never requested")
+PY
+  status=${PIPESTATUS[0]}
+fi
 if [[ -n "$TRACE" ]]; then
   sudo -n pkill -INT -f "fs_usage -w" 2>/dev/null
   sleep 2

@@ -74,9 +74,11 @@ enum AddressBarTyping {
               base.user == nil, base.password == nil else { return (false, "unexpected fixture address") }
         guard let page = SafariChromeHost.frontPage(in: window), let store = ProfileNetworkGuard.session?.dataStore,
               page.configuration.websiteDataStore === store else { return (false, "no visible profile page at startup") }
-        func rendered(_ url: URL) async -> Bool {
+        func rendered(_ url: URL, in other: NSWindow? = nil) async -> Bool {
             for _ in 0..<100 {
-                if page.url == url, page.title == "PB proxied " + url.path + (url.query.map { "?" + $0 } ?? ""),
+                let target: WKWebView? = if let other { SafariChromeHost.frontPage(in: other) } else { page }
+                if let page = target, page.configuration.websiteDataStore === store,
+                   page.url == url, page.title == "PB proxied " + url.path + (url.query.map { "?" + $0 } ?? ""),
                    let body = try? await page.evaluateJavaScript("document.body.innerText") as? String,
                    body.contains("PB-PROXY-OK") { return true }
                 try? await Task.sleep(nanoseconds: 100_000_000)
@@ -98,7 +100,7 @@ enum AddressBarTyping {
         let original = method_getImplementation(method)
         let native = unsafeBitCast(original, to: Load.self)
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
-            if item === tab, url.host == base.host { return }
+            if url.host == base.host, item === tab || url.path?.hasPrefix("/lumen-restore-") == true { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -123,6 +125,10 @@ enum AddressBarTyping {
                 if search {
                     AddressBarCommit.confirmSearch(url, text: text, in: window)
                     NSException(name: .invalidArgumentException, reason: "Controlled unavailable navigation", userInfo: nil).raise()
+                } else {
+                    // Safari may put the last committed address back into the editor after Return.
+                    // This is a field update from the browser, without a second user edit.
+                    editor.string = page.url?.absoluteString ?? ""
                 }
             }
             guard await rendered(url), AddressBarCommit.current?.rescued == url else {
@@ -133,7 +139,39 @@ enum AddressBarTyping {
                 return (false, "navigation left the active tab or displayed a notice")
             }
         }
-        return (true, "startup, search and typed URL rendered in the same profile tab without a notice")
+        let first = base.appendingPathComponent("lumen-restore-window")
+        let next = base.appendingPathComponent("lumen-restore-tab")
+        guard let controller = SafariChrome.openWindow(address: first), let other = controller.window else {
+            return (false, "no second window for the restored pages")
+        }
+        controller.showWindow(nil)
+        defer { other.close() }
+        guard await rendered(first, in: other) else { return (false, "restored window did not render the first address") }
+        guard await SafariTabs.openTab(next, in: other), await rendered(next, in: other) else {
+            return (false, "additional tab did not render its own address on the same host")
+        }
+        guard await rendered(base.appendingPathComponent("lumen-cold-address")), SafariChrome.noticesPresented == notices else {
+            return (false, "opening the other window changed the original tab or displayed a notice")
+        }
+        window.makeKeyAndOrderFront(nil)
+        guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window),
+              SafariTabs.selectedItem(in: window) === tab else { return (false, "original tab lost its address editor") }
+        let abandoned = base.appendingPathComponent("lumen-abandoned-address")
+        editor.string = abandoned.absoluteString
+        AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: nil) {
+            NSException(name: .invalidArgumentException, reason: "Controlled interrupted navigation", userInfo: nil).raise()
+        }
+        guard let pending = AddressBarCommit.current,
+              SafariTabs.send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
+            return (false, "could not switch away from a pending address")
+        }
+        try? await Task.sleep(for: .seconds(2.8))
+        guard let selected = SafariTabs.selectedItem(in: window), selected !== tab, pending.rescued == nil,
+              page.url == base.appendingPathComponent("lumen-cold-address"),
+              SafariChromeHost.frontPage(in: window)?.url != abandoned, SafariChrome.noticesPresented == notices else {
+            return (false, "a pending address survived switching tabs or raised a notice")
+        }
+        return (true, "startup, search, typed address and restored tabs rendered; switching tabs cancelled the pending address")
     }
 
     /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.

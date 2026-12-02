@@ -881,6 +881,9 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                 f'<iframe id="frame" src="{src}" width="480" height="220" style="border:0"></iframe></body></html>').encode()
         content_type = "text/html; charset=utf-8"
     else:
+        # Keep the restored tab's request in flight through several navigation checks.
+        if plain_path == "/lumen-restore-tab":
+            time.sleep(1.2)
         body = (
             f"<html><head><title>PB proxied {path}</title></head>"
             f"<body>PB-PROXY-OK {via} path={path} accept-language={accept_language}</body></html>"

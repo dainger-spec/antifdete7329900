@@ -4945,7 +4945,17 @@ final class SelfTest {
                 && !Diagnostics.logMessage(format: "field %@", rendered: run).contains(run)
                 && Diagnostics.logMessage(format: "count %{public}d", rendered: "count 3") == "count 3")
 
-        let data = await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 5)
+        let clock = ContinuousClock()
+        let started = clock.now
+        let slowLog = await Diagnostics.run("/bin/sleep", ["20"], timeout: 0.2)
+        check("diagnostics: a stalled helper stops before the report is saved",
+              slowLog.contains("output incomplete") && started.duration(to: clock.now) < .seconds(3))
+        let missing: String? = await Diagnostics.beforeDeadline(.milliseconds(40)) {
+            try? await Task.sleep(for: .seconds(5))
+            return "late"
+        }
+        check("diagnostics: an unavailable optional section does not block the report", missing == nil)
+        let data = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 5)
         let entries = StoredZip.entries(of: data) ?? []
         let paths = Set(entries.map(\.path))
         let wanted: Set<String> = ["report.txt", "state.json", "logs/this-run.txt", "README.txt"]

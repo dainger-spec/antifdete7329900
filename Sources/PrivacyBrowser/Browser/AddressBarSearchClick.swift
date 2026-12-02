@@ -7,6 +7,7 @@ import ObjCExceptions
 enum AddressBarSearchClick {
     private struct Press {
         weak var popup: NSWindow?
+        weak var browser: NSWindow?
         let query: String
     }
 
@@ -34,12 +35,14 @@ enum AddressBarSearchClick {
         press = nil
         let plain = event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
         if event.type == .leftMouseDown {
-            guard plain, event.clickCount == 1, let query = query(at: event.locationInWindow, in: popup) else { return false }
-            press = Press(popup: popup, query: query)
+            guard plain, event.clickCount == 1, let browser = popup.parent, SafariChromeHost.isBrowserWindow(browser),
+                  let query = query(at: event.locationInWindow, in: popup, owner: browser) else { return false }
+            press = Press(popup: popup, browser: browser, query: query)
             return true
         }
         guard let previous, previous.popup === popup else { return false }
-        if plain, let parent = popup.parent, query(at: event.locationInWindow, in: popup) == previous.query {
+        if plain, let parent = previous.browser, parent.isVisible,
+           popup.parent == nil || popup.parent === parent, query(at: event.locationInWindow, in: popup, owner: parent) == previous.query {
             _ = PBCatchException { _ = parent.makeFirstResponder(nil) }
             AddressBarCommit.openSearch(previous.query, in: parent, eventTimestamp: event.timestamp)
         }
@@ -48,8 +51,8 @@ enum AddressBarSearchClick {
 
     /// Only the search row for exactly what the user typed. Other suggestions, buttons, the engine
     /// picker and switch-to-tab rows keep their own actions. A changed or unknown layout stays native.
-    private static func query(at point: NSPoint, in popup: NSWindow) -> String? {
-        guard popup.isVisible, let owner = popup.parent, let content = popup.contentView else { return nil }
+    private static func query(at point: NSPoint, in popup: NSWindow, owner: NSWindow) -> String? {
+        guard popup.isVisible, let content = popup.contentView else { return nil }
         var result: String?
         _ = PBCatchException {
             guard let editor = AddressBarCommit.addressBarEditor(in: owner), !editor.hasMarkedText() else { return }
