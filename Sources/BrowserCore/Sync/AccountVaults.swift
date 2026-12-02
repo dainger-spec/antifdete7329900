@@ -48,7 +48,8 @@ public enum AccountVaults {
         switch result {
         case .success(let vaults):
             return vaults.isEmpty ? .noVaults : .vaults(vaults)
-        case .failure(.unreachable), .failure(.document):
+        case .failure(.signInEnded): return .signedOut
+        case .failure(.requestInProgress), .failure(.unreachable), .failure(.document):
             return .unreachable
         case .failure(.server(let error)):
             switch (error.status, error.code) {

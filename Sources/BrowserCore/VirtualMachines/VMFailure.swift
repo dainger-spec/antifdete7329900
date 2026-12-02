@@ -19,6 +19,7 @@ public enum VMFailureKind: String, Codable, Sendable, CaseIterable {
     case disk
     /// Files the machine is made of are missing or cannot be read.
     case files
+    case inUse
     /// This macOS does not run as a guest on this Mac as it is (its virtual Mac model is not
     /// supported here: this Mac's macOS is older than it needs). Named by the helper, which asks
     /// the framework exactly that; no code of the framework's is taken for it.

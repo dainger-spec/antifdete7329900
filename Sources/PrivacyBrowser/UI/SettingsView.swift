@@ -659,7 +659,8 @@ private struct StartupSettings: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            SettingRow(L("settings.startup.restoreTabs"), detail: L("settings.startup.restoreTabs.detail"), effect: .profileLaunch) {
+            SettingRow(L("settings.startup.restoreTabs"), detail: L(settings.browsing.restoreTabsFrom == nil
+                    ? "settings.startup.restoreTabs.detail" : "settings.startup.restoreTabs.newProfiles"), effect: .profileLaunch) {
                 SettingSwitch(isOn: $settings.browsing.restoreTabs, label: L("settings.startup.restoreTabs"))
             }
             SettingRow(L("settings.startup.confirmQuit"), detail: L("settings.startup.confirmQuit.detail"), effect: .now) {

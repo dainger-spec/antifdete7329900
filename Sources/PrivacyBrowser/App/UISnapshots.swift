@@ -14,6 +14,35 @@ import UpdateProgress
 /// control. Exit code 0 when every capture was written and both clicks arrived.
 @MainActor
 enum UISnapshots {
+    #if DEBUG
+    static func reviewNetworkGuard() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 540),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = L("guard.title")
+        Theme.applyChrome(to: window)
+        let host = NSHostingView(rootView: ScrollView {
+            NetworkGuardSettingsView(embedded: true, networkGuard: NetworkGuard(previewing: .awaitingApproval))
+                .padding(24)
+        }.background(Theme.raised).environment(\.colorScheme, .dark))
+        host.sizingOptions = []
+        window.contentView = host
+        window.setContentSize(CGSize(width: 620, height: 540))
+        window.minSize = CGSize(width: 500, height: 440)
+        window.center()
+        DispatchQueue.main.async {
+            window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+        }
+        let close = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            NSApp.terminate(nil)
+        }
+        withExtendedLifetime(close) { app.run() }
+    }
+    #endif
+
     static func start(arguments: [String]) {
         setvbuf(stdout, nil, _IOLBF, 0)
         guard let index = arguments.firstIndex(of: "--render-ui-snapshots"), arguments.indices.contains(index + 1) else {
@@ -303,6 +332,24 @@ enum UISnapshots {
         }
         NSApp.activate(ignoringOtherApps: true)
         // The update's windows alone, for a quick look (a scratch run of CI): PB_SNAPSHOTS_ONLY=updates.
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "onboarding" {
+            let license = previewLicenses().signedOut
+            let model = AppModel(accountModel: license)
+            var failures = await firstRun(into: folder, model: model)
+            failures += await Shot(name: "webrtc-approval", size: CGSize(width: 600, height: 640), titled: false) {
+                NetworkGuardSettingsView(networkGuard: NetworkGuard(previewing: .awaitingApproval))
+            }.capture(into: folder)
+            failures += await Shot(name: "webrtc-approval-switch", size: CGSize(width: 600, height: 300), titled: false) {
+                NetworkGuardWalkthrough(step: .permission)
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.raised)
+            }.capture(into: folder)
+            failures += await Shot(name: "first-sign-in", size: CGSize(width: 1180, height: 820), edges: true) {
+                LockBackdrop { SignInFlow(license: license, onFinished: {}, standalone: false).environmentObject(model) }
+            }.capture(into: folder)
+            return failures
+        }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "country-backdrops" {
             return countryBackdrops(into: folder)
         }
@@ -310,6 +357,9 @@ enum UISnapshots {
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-tools" { return await guestToolsNotice(into: folder) }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-onboarding" {
             return await machineOnboarding(into: folder)
+        }
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-list-scale" {
+            return await largeMachineList(into: folder)
         }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-list" {
             var failures = await machinesList(into: folder)
@@ -1438,6 +1488,36 @@ enum UISnapshots {
         return await Shot(name: "vm-list-states", size: CGSize(width: 1040, height: 760), titled: false) {
             VMListPreview(samples: samples)
         }.capture(into: folder)
+    }
+
+    private static func largeMachineList(into folder: URL) async -> Int {
+        guard VMCenter.availability == .available else {
+            print("FAIL VM list measurement requires a build with its VM helper")
+            return 1
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-list-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let vault = try MasterVault.create(in: root, password: "snapshots", iterations: 10_000)
+            let profiles = (1...VMProfiles.maximumProfiles).map { VMProfile(name: "VM " + String($0), proxy: nil) }
+            try VMProfiles(profiles: profiles).save(to: vault)
+            let center = VMCenter(vault: vault, library: VMLibrary(vaultDirectory: root)) { print($0) }
+            let license = LicenseModel(preview: AccountRecord(), state: nil, configuration: nil)
+            let start = Date()
+            return await Shot(name: "vm-list-200", size: CGSize(width: 980, height: 680), titled: false) {
+                VirtualMachinesScreen(center: center, license: license, proxyList: nil, openAccount: {})
+                    .background(Theme.surface)
+            }.capture(into: folder) { window in
+                print("VM list, first capture: " + String(format: "%.3f s", -start.timeIntervalSinceNow))
+                guard let host = window.contentView, let scroll = Self.listScrollView(in: host) else { return 1 }
+                Self.scrollToFoot(scroll)
+                try? await Task.sleep(for: .milliseconds(350))
+                return capture(window, name: "vm-list-200-end", into: folder)
+            }
+        } catch {
+            print("FAIL VM list measurement: \(error)")
+            return 1
+        }
     }
 
     /// Focused review of the first-launch guide and selection in the two lists. The VM

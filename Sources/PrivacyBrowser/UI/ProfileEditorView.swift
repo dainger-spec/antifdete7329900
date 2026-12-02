@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Editable, string-based mirror of `ProfileConfiguration` for form binding.
-struct ProfileDraft {
+struct ProfileDraft: Equatable {
     enum GeoMode: String, CaseIterable, Identifiable {
         case deny, fixed
         var id: String { rawValue }
@@ -56,7 +56,7 @@ struct ProfileDraft {
     /// check leaves (`ProfileCheck.applying`), and what the three choices cannot say. Kept as it is
     /// stored, beside what the form shows for it, and written back while neither is touched — a
     /// save of something else must not put this Mac's own time zone into the profile.
-    struct LocaleMix {
+    struct LocaleMix: Equatable {
         var mode: LocaleSource
         var timeZone: String?
         var language: String?
@@ -236,6 +236,16 @@ struct ProfileDraft {
         setWindowSize(c.windowSize)
         safariVersion = c.safariVersion
         localRequests = c.localRequests
+    }
+
+    /// Compare the editable values. A launch warning or the parser finishing the same paste
+    /// is a status update. A different file, even with the same name, is an edit.
+    func hasEdits(since original: Self) -> Bool {
+        var baseline = original
+        baseline.proxyLocationLookupFailed = proxyLocationLookupFailed
+        baseline.cookieReportText = cookieReportText
+        if cookieFileName == nil, original.cookieFileName == nil { baseline.cookieReport = cookieReport }
+        return self != baseline
     }
 
     var hasProxy: Bool { proxyMode != .direct }
@@ -444,8 +454,6 @@ struct ProfileDraft {
         return location.proxyEndpoint == ProxyLocation.endpoint(of: proxy) ? location : nil
     }
 
-    var trimmedNotes: String { notes.trimmingCharacters(in: .whitespacesAndNewlines) }
-
     static var noteLimitMessage: String {
         String(format: L("editor.notes.limit"), ProfileConfiguration.maximumNotesLength)
     }
@@ -510,7 +518,7 @@ struct ProfileDraft {
         // saving such a profile unchanged is no edit.
         configuration.searchEngine = searchEngine == .standard ? nil : searchEngine
         configuration.tags = ProfileTags.normalized(tags)
-        configuration.notes = trimmedNotes
+        configuration.notes = notes.nonblankNote
         configuration.avatar = avatarStyle
         if windowChoice == .custom && windowSize == nil {
             throw DraftProblem(String(format: L("editor.window.error"), WindowSize.minimumWidth,
@@ -538,6 +546,7 @@ extension ProfileDraft {
     /// range).». Those a person can reach from the form are said here; any other keeps the core's
     /// detail behind a sentence of the interface's language.
     static func saveProblem(_ error: Error) -> (text: String, topic: ProfileEditorForm.Topic?) {
+        if case CoreError.vaultNotFound = error { return (L("editor.error.unlockToSave"), nil) }
         guard case let .invalidConfiguration(detail)? = error as? CoreError else { return (errorText(error), nil) }
         let known: [(prefix: String, topic: ProfileEditorForm.Topic, text: () -> String)] = [
             ("profile notes exceed", .profile, { noteLimitMessage }),
@@ -579,8 +588,7 @@ struct ProfileEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openSettings) private var openSettings
     @State private var draft = ProfileDraft()
-    /// The draft as it was loaded, in words (it is not Equatable): what Cancel compares it with.
-    @State private var loadedDraft: String?
+    @State private var loadedDraft: ProfileDraft?
     @State private var confirmingDiscard = false
     @State private var error: String?
     @State private var loaded = false
@@ -589,6 +597,7 @@ struct ProfileEditorView: View {
     @State private var topic: ProfileEditorForm.Topic = .profile
     /// A check run from the editor: Check, or Save finding a proxy's type.
     @State private var checking = false
+    @State private var pendingSaveCheck: Task<Void, Never>?
     /// Add to the list, from the connection's part (`ProxyAddSheet`).
     @State private var addingProxy: ProxyAddRequest?
     @State private var choosingCookieFile = false
@@ -620,9 +629,12 @@ struct ProfileEditorView: View {
             }
         }
         .onAppear(perform: load)
+        .onDisappear(perform: cancelPendingSaveCheck)
         // Esc or Cancel with something changed asks first: one Esc lost a whole new profile — its
         // proxy, its pasted cookies, its notes.
         .confirmationDialog(L("editor.discard.title"), isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(L("common.save"), action: save)
+                .disabled(checking || savingCookies || settingsUnreadable)
             Button(L("editor.discard.confirm"), role: .destructive) { dismiss() }
             Button(L("editor.discard.keep"), role: .cancel) {}
         }
@@ -782,14 +794,14 @@ struct ProfileEditorView: View {
                 draft.windowSizeIsRandom = true
             }
         }
-        // What Cancel compares with, once the form has settled what it fills in by itself.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { loadedDraft = String(describing: draft) }
+        loadedDraft = draft
     }
 
     /// Cancel: at once when nothing was changed since the form was loaded, after a question when
     /// something was.
     private func cancel() {
-        if let loadedDraft, String(describing: draft) != loadedDraft {
+        cancelPendingSaveCheck()
+        if let loadedDraft, draft.hasEdits(since: loadedDraft) {
             confirmingDiscard = true
         } else {
             dismiss()
@@ -800,10 +812,12 @@ struct ProfileEditorView: View {
     /// replaces kept in its place; the form shows them. What the form held unsaved goes with it.
     private func useVersion(_ file: String) {
         guard case .existing(let summary) = target else { return }
+        cancelPendingSaveCheck()
         do {
             try model.useKeptSettings(file, for: summary.id)
             draft = ProfileDraft(name: summary.name, configuration: try model.configuration(for: summary.id),
                                  savedProxies: model.proxyList?.entries ?? [])
+            loadedDraft = draft
             keptVersions = model.keptSettings(for: summary.id)
             error = nil
         } catch {
@@ -885,6 +899,13 @@ struct ProfileEditorView: View {
         draft.savedProxy = proxies.list.entry(chosen.id)
     }
 
+    private func cancelPendingSaveCheck() {
+        guard let pendingSaveCheck else { return }
+        pendingSaveCheck.cancel()
+        self.pendingSaveCheck = nil
+        checking = false
+    }
+
     private func save() {
         guard !checking, !savingCookies, !settingsUnreadable else { return }
         error = nil
@@ -902,10 +923,16 @@ struct ProfileEditorView: View {
         // way is not saved; the field says why.
         if draft.needsKindCheck, let proxy = draft.proxyLine.checkable {
             checking = true
-            Task {
+            let submitted = draft
+            pendingSaveCheck = Task {
                 let result = await ProxyChecker.check(proxy)
+                guard !Task.isCancelled else { return }
+                pendingSaveCheck = nil
                 checking = false
+                let editedSinceSave = draft.hasEdits(since: submitted)
+                guard draft.proxyMode == .new, draft.proxyLine.checkable == proxy else { return }
                 take(result, for: proxy)
+                guard !editedSinceSave else { return }
                 guard !draft.needsKindCheck else {
                     if draft.proxyLine.currentCheck?.proxy == proxy { error = L("editor.proxy.error.kindNotFound") }
                     return
@@ -923,7 +950,7 @@ struct ProfileEditorView: View {
         if draft.proxyMode == .saved { refreshSavedProxy() }
         do {
             let configuration = try draft.makeConfiguration()
-            let id: UUID?
+            let id: UUID
             switch target {
             case .new:
                 id = try model.createProfile(name: draft.name, configuration: configuration)
@@ -935,7 +962,7 @@ struct ProfileEditorView: View {
             if draft.unreadCookieText != nil { draft.readCookieText() }
             // The cookies pasted or dropped: into the profile now if it runs, else queued
             // (encrypted) for its next launch, before its first page loads — as Import Cookies.
-            if let id, let cookies = draft.cookieReport?.cookies, !cookies.isEmpty {
+            if let cookies = draft.cookieReport?.cookies, !cookies.isEmpty {
                 savingCookies = true
                 Task {
                     do {

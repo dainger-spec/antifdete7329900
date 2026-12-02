@@ -62,6 +62,8 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
     public var restoreImagePath: String?
     /// `install`, `run`: the machine's folder (`VMLibrary.MachineFiles`).
     public var machineDirectory: String?
+    /// The managed library stays in use while a guest runs or installs.
+    public var libraryDirectory: String?
     /// `run`: the base's folder — a machine whose folder has no disk yet is cloned from it first,
     /// with an identifier of its own.
     public var baseDirectory: String?
@@ -106,6 +108,10 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
     /// then a start's window keeps the machine's screen behind a cover (`VMStartCover`). Nil: no
     /// cover — the base system, whose window is for its setup.
     public var settingsRevision: String?
+    /// Applied by the helper after it claims the machine, before starting or restoring macOS.
+    public var guestSettingsText: String?
+    public var guestToolsDirectory: String?
+    public var placesWallpaper: Bool?
     /// The app's own "animations off" (Settings → Appearance): the cover moves nothing, as under
     /// macOS's Reduce Motion, which the helper reads itself.
     public var reducesMotion: Bool?
@@ -205,6 +211,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
         let revision = VMGuestSettings(profile: profile).revision
         request.stateStamp = request.stamp(settingsRevision: revision)
         request.settingsRevision = revision
+        request.libraryDirectory = library.root.path
         request.transfersFiles = profile.transfersFiles ? true : nil
         request.sharesClipboard = profile.sharesClipboard ? true : nil
         request.sleepsScreenWhenHidden = profile.sleepsScreenWhenHidden ? true : nil

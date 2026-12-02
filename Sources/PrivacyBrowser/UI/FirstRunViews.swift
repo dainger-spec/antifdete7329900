@@ -146,19 +146,19 @@ struct FirstRunProtectionView: View {
     private var cameraAllowed: Bool { preview?.cameraAllowed ?? model.license.allowsCamera }
 
     var body: some View {
-        LockScreen(title: L("firstRun.protection.title"), subtitle: L("firstRun.protection.subtitle")) {
+        LockScreen(title: L("firstRun.protection.title"), subtitle: L("firstRun.protection.subtitle"), columnWidth: 500) {
             VStack(alignment: .leading, spacing: 12) {
                 // Clear of the horizon's light — its line drops by the column's edges — so that no
                 // line of it crosses a card or a word (the coordinator's review of run 44124663489).
-                Color.clear.frame(height: 46)
+                Color.clear.frame(height: 18)
                 // The cards whole where the window has room for them; else they scroll in a fixed
                 // area, so that the button and the line under it never leave the window (two cards
                 // with their steps in "Ждёт вас" ran past its foot: the owner's review).
                 ViewThatFits(in: .vertical) {
-                    cards
+                    cards.fixedSize(horizontal: false, vertical: true)
                     ScrollView(.vertical) { cards.padding(.trailing, 2) }
-                        .frame(maxHeight: 300)
                 }
+                .frame(maxHeight: 305)
                 LockActionButton(title: L(allDone ? "firstRun.done" : "firstRun.continue"), action: done)
                     .keyboardShortcut(.defaultAction)
                     .padding(.top, 16)
@@ -203,18 +203,20 @@ struct FirstRunProtectionView: View {
                      detail: guardDetail(state), status: guardStatus(state)) {
             switch state {
             case .notInstalled:
-                Button(L("firstRun.install")) { networkGuard.install() }
-                    .buttonStyle(.lumenPrimary)
-                    .disabled(networkGuard.checking)
+                HStack(spacing: 8) {
+                    Button(L("firstRun.install")) { networkGuard.install() }
+                        .buttonStyle(.lumenPrimary)
+                        .disabled(networkGuard.checking)
+                    NetworkGuardExampleButton()
+                }
             case .off:
                 Button(L("guard.enable")) { networkGuard.install() }
                     .buttonStyle(.lumenPrimary)
                     .disabled(networkGuard.checking)
             case .awaitingApproval:
-                // Side by side where they fit in the card's width, else one under the other.
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { approvalButtons }
-                    VStack(alignment: .leading, spacing: 6) { approvalButtons }
+                    HStack(spacing: 8) { approvalActions }
+                    VStack(alignment: .leading, spacing: 4) { approvalActions }
                 }
             case .notAnswering:
                 Button(L("guard.refresh")) { networkGuard.checkAgain() }
@@ -226,13 +228,9 @@ struct FirstRunProtectionView: View {
         }
     }
 
-    @ViewBuilder
-    private var approvalButtons: some View {
-        Button(L("firstRun.openSystemSettings")) { networkGuard.openSystemSettings() }
-            .buttonStyle(.lumenPrimary)
-        Button(L("guard.refresh")) { networkGuard.checkAgain() }
-            .buttonStyle(.lumenGhost)
-            .disabled(networkGuard.checking)
+    @ViewBuilder private var approvalActions: some View {
+        NetworkGuardSettingsButton(networkGuard: networkGuard)
+        NetworkGuardExampleButton()
     }
 
     private func guardDetail(_ state: NetworkGuardState) -> String {

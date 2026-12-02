@@ -294,6 +294,34 @@ final class ArchiveTests: XCTestCase {
         XCTAssertNil(try Data(contentsOf: archive).range(of: Data("cookie=1".utf8)))
     }
 
+    func testTwoLabelsCannotLeaveHalfARestoreAtOneDestination() throws {
+        let (data, cache, _) = try makeTree()
+        let archive = root.appendingPathComponent("webdata.pbsa")
+        try EncryptedDirectoryArchive.seal(roots: ["data": data, "cache": cache], to: archive, key: key)
+        let original = try Data(contentsOf: archive)
+        let output = root.appendingPathComponent("restored")
+        XCTAssertThrowsError(try EncryptedDirectoryArchive.unseal(from: archive, key: key,
+                                                                    destinations: ["cache": output, "data": output]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        XCTAssertEqual(try Data(contentsOf: archive), original)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.contains(".unseal-") })
+    }
+
+    func testAnEmptyDirectoryAppearingMidRestoreIsPreserved() throws {
+        let (data, cache, _) = try makeTree()
+        let archive = root.appendingPathComponent("webdata.pbsa")
+        try EncryptedDirectoryArchive.seal(roots: ["a": cache, "b": data, "c": cache], to: archive, key: key)
+        let outputs = ["a", "b", "c"].map { root.appendingPathComponent("out-" + $0) }
+        XCTAssertThrowsError(try EncryptedDirectoryArchive.unseal(from: archive, key: key) { label in
+            if label == "c" { try FileManager.default.createDirectory(at: outputs[1], withIntermediateDirectories: false) }
+            return self.root.appendingPathComponent("out-" + label)
+        })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outputs[1].path), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outputs[0].path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outputs[2].path))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.contains(".unseal-") })
+    }
+
     func testTamperingTruncationAndWrongKeyLeaveNoPlaintext() throws {
         let (data, cache, _) = try makeTree()
         let archive = root.appendingPathComponent("webdata.pbsa")

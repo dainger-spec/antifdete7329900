@@ -157,6 +157,7 @@ final class VMCenter: ObservableObject {
     private let onError: (String) -> Void
     private var helpers: [UUID: VMHelperProcess] = [:]
     private var setupHelper: VMHelperProcess?
+    private var cancellingInstallation = false
     private var downloader: VMImageDownloader?
     /// A restore image the person already had, being checked (the helper's `inspect`) and then
     /// taken into the library: the setup's first step says so instead of "downloading".
@@ -166,7 +167,10 @@ final class VMCenter: ObservableObject {
     private var setupRun: UUID?
     private var awake: NSObjectProtocol?
     /// When the disk was last measured (`measureDisk`).
+    private var pendingInitialStates: Set<UUID> = []
     private var lastMeasure = Date.distantPast
+    private var measuringDisk = false
+    private var measureAgain = false
     private let log = Logger(subsystem: "PrivacyBrowser", category: "VirtualMachines")
 
     init(vault: UnlockedVault, library: VMLibrary, onError: @escaping (String) -> Void) {
@@ -182,8 +186,7 @@ final class VMCenter: ObservableObject {
             loadError = errorText(error)
             log.error("The virtual machines' list could not be read: \(error.logKind, privacy: .public) \(String(describing: error), privacy: .private)")
         }
-        for profile in list.profiles { readGuestStatus(of: profile.id) }
-        asleep = Set(list.profiles.map(\.id).filter { library.machine(for: $0).hasSavedState })
+        readInitialMachineStates()
         // An installation the app did not see end — it was quit or replaced by an update while
         // macOS was being installed, so neither its failure nor Cancel removed what it wrote — left
         // up to twenty gigabytes in the base's folder that are no system: removed at the next
@@ -233,6 +236,14 @@ final class VMCenter: ObservableObject {
     }
     var isReady: Bool { if case .ready = setup { return true } else { return false } }
 
+    var recordedBaseInfo: VMBaseInfo? {
+        switch setup {
+        case .ready(let info), .needsGuestSetup(let info): return info
+        // Storage can still describe an incomplete base when its metadata survived.
+        default: return library.baseInfo()
+        }
+    }
+
     /// What the machines take on disk in all: the base, what was fetched for it, every machine,
     /// and the leftovers no profile names.
     var totalDiskUsage: Int64 { diskUsage.values.reduce(0, +) + leftoverBytes }
@@ -270,14 +281,15 @@ final class VMCenter: ObservableObject {
         case .none: break
         }
         if case .downloading(let progress)? = activity, let total = progress.total { download = max(0, total - progress.have) }
-        // Where the system says nothing of the room, nothing is refused on a guess.
-        var problems = VMRequirements.problems(appleSilicon: Self.availability != .notAppleSilicon, helperAvailable: true,
-                                               freeDisk: startRoom.free ?? .max, downloadBytes: download,
-                                               hostMemory: Int64(clamping: ProcessInfo.processInfo.physicalMemory))
-        // Once macOS is installed, the room it needed is taken already.
-        if case .needsGuestSetup = setup { problems.removeAll { if case .notEnoughDisk = $0 { return true } else { return false } } }
-        if case .ready = setup { problems.removeAll { if case .notEnoughDisk = $0 { return true } else { return false } } }
-        return problems
+        // Only an installation still to be done needs its disk space checked.
+        let free: Int64
+        switch setup {
+        case .needsGuestSetup, .ready: free = .max
+        default: free = startRoom.free ?? .max
+        }
+        return VMRequirements.problems(appleSilicon: Self.availability != .notAppleSilicon, helperAvailable: true,
+                                       freeDisk: free, downloadBytes: download,
+                                       hostMemory: Int64(clamping: ProcessInfo.processInfo.physicalMemory))
     }
 
     /// Free room on the volume the library is on, as the setup and a start go by it (`startRoom`):
@@ -365,7 +377,7 @@ final class VMCenter: ObservableObject {
                     self.activity = .downloading(progress)
                     // What is fetched so far is on disk, and the section says how much the
                     // machines take: counted again now and then, not at every step.
-                    if Date().timeIntervalSince(self.lastMeasure) > 8 { self.measureDisk() }
+                    if !self.measuringDisk, Date().timeIntervalSince(self.lastMeasure) > 8 { self.measureDisk() }
                 }
             }
         }, onFinish: { [weak self] result in
@@ -496,26 +508,33 @@ final class VMCenter: ObservableObject {
         holdAwake(true)
         excludeFromBackups()
         activity = .installing(0)
-        var installed: VMRestoreImage?
+        var installed = false
+        var refusedBusy = false
         let helper = VMHelperProcess(onEvent: { [weak self] event in
-            guard let self, self.setupRun == run else { return }
+            if event.failureKind == .inUse { refusedBusy = true }
+            guard let self, self.setupRun == run, !self.cancellingInstallation else { return }
             switch event.kind {
             case .progress: self.activity = .installing(min(1, max(0, event.fraction ?? 0)))
-            case .installed: installed = event.image
+            case .installed: installed = event.image != nil
             default: break
             }
         }, onEnd: { [weak self] failure in
             guard let self, self.setupRun == run else { return }
             self.setupHelper = nil
-            guard failure == nil else {
-                self.removeUnfinishedInstallation()
-                return self.setupFailed(failure ?? .keyed("vm.error.unknown"))
+            if self.cancellingInstallation {
+                self.cancellingInstallation = false
+                self.setupRun = nil
+                if !refusedBusy { self.removeUnfinishedInstallation() }
+                self.activity = nil
+                self.holdAwake(false)
+                self.setup = self.library.setupState()
+                self.measureDisk()
+                return
             }
-            do {
-                try self.library.saveBaseInfo(VMBaseInfo(stage: .installed, version: installed?.version ?? "",
-                                                         build: installed?.build ?? ""))
-            } catch {
-                return self.setupFailed(VMProblem(errorText(error)))
+            guard failure == nil, installed, self.library.base.isComplete, self.library.baseInfo() != nil else {
+                if !refusedBusy { self.removeUnfinishedInstallation() }
+                self.measureDisk()
+                return self.setupFailed(failure ?? .keyed("vm.failure.installation"))
             }
             // The restore image stays until the base is set up: starting the setup over is then
             // an installation, not another download of its gigabytes.
@@ -533,15 +552,11 @@ final class VMCenter: ObservableObject {
 
     /// Stops an installation under way. What it wrote is not a system: the next one starts over.
     func cancelInstallation() {
-        guard case .installing? = activity else { return }
-        setupRun = nil
+        guard case .installing? = activity, !cancellingInstallation else { return }
+        // The installer still owns the base's files until the helper exits. Keep the run active
+        // so a second installation cannot start writing into the same directory.
+        cancellingInstallation = true
         setupHelper?.terminate()
-        setupHelper = nil
-        activity = nil
-        holdAwake(false)
-        removeUnfinishedInstallation()
-        setup = library.setupState()
-        measureDisk()
     }
 
     /// What an installation that did not finish wrote into the base's folder — a disk of up to
@@ -550,12 +565,13 @@ final class VMCenter: ObservableObject {
     /// then. Only while no base is recorded (`base.json`, written once an installation is whole);
     /// the share and its tools stay. The downloaded image stays too: Continue installs again.
     private func removeUnfinishedInstallation() {
-        guard library.baseInfo() == nil else { return }
         let base = library.base
+        guard let access = try? base.claim() else { return }
+        defer { withExtendedLifetime(access) {} }
+        guard !FileManager.default.fileExists(atPath: library.baseInfoURL.path) else { return }
         for url in [base.disk, base.auxiliaryStorage, base.hardwareModel, base.machineIdentifier] {
             try? FileManager.default.removeItem(at: url)
         }
-        measureDisk()
     }
 
     /// The memory the base gets while it is set up: macOS's first run is the heaviest thing a
@@ -592,10 +608,9 @@ final class VMCenter: ObservableObject {
             return
         }
         setupError = nil
-        do {
-            try placeGuestTools()
-        } catch {
-            setupError = VMProblem(errorText(error))
+        guard let tools = Bundle.main.resourceURL?.appendingPathComponent("VMGuest"),
+              FileManager.default.fileExists(atPath: tools.path) else {
+            setupError = VMProblem(errorText(VMHelperProcess.Failure.noHelper))
             return
         }
         // A base not set up yet says in its own window what is left to do in it.
@@ -610,21 +625,23 @@ final class VMCenter: ObservableObject {
             guard let self, self.setupRun == run else { return }
             self.setupHelper = nil
             self.activity = nil
-            if let failure { self.setupError = failure }
+            if let failure { return self.setupFailed(failure) }
             // The tools' installer says in the shared folder that it has done its work — read off
             // the main thread, as a file the guest may have made anything of (`VMShareFile`).
             let statusURL = self.library.base.status
             Task { [weak self] in
                 let read = await Task.detached(priority: .userInitiated) { VMGuestStatus.read(from: statusURL) }.value
-                guard let self else { return }
+                guard let self, self.setupRun == run else { return }
                 self.finishBaseSetup(info, status: self.accepted(read))
             }
         })
-        start(helper, VMHelperRequest(mode: .run, machineDirectory: library.baseDirectory.path,
+        var request = VMHelperRequest(mode: .run, machineDirectory: library.baseDirectory.path,
                                       cores: VMRequirements.cores(hostCores: ProcessInfo.processInfo.activeProcessorCount),
                                       memoryBytes: Int64(Self.setupMemoryGB) * VMRequirements.gibibyte,
                                       macAddress: VMProfile.randomMACAddress(), network: network,
-                                      windowTitle: L("vm.base.window"), texts: baseTexts))
+                                      windowTitle: L("vm.base.window"), texts: baseTexts)
+        request.guestToolsDirectory = tools.path
+        start(helper, request)
     }
 
     /// After the base's window has closed: the base is set up when its installer said so.
@@ -659,6 +676,13 @@ final class VMCenter: ObservableObject {
     /// the download. The profiles' machines stay: each has a disk of its own.
     func removeBase() {
         guard activity == nil else { return }
+        let access: VMMachineAccess?
+        do { access = try VMMachineAccess.claimIfPresent(library.baseDirectory) }
+        catch {
+            setupError = Self.failureText(kind: VMFailureKind.of(error), message: error.localizedDescription)
+            return
+        }
+        defer { withExtendedLifetime(access) {} }
         try? FileManager.default.removeItem(at: library.baseDirectory)
         try? FileManager.default.removeItem(at: library.baseInfoURL)
         setupError = nil
@@ -667,6 +691,8 @@ final class VMCenter: ObservableObject {
     }
 
     private func start(_ helper: VMHelperProcess, _ request: VMHelperRequest) {
+        var request = request
+        if request.mode == .run || request.mode == .install { request.libraryDirectory = library.root.path }
         do {
             try helper.start(request)
             setupHelper = helper
@@ -718,14 +744,14 @@ final class VMCenter: ObservableObject {
         guard !hasRunning, running.isEmpty, activity == nil else { throw Refusal.busy }
         // A list that did not read names no machine: their folders are then not this call's to remove.
         guard loadError == nil else { throw Refusal.listUnreadable }
+        let access = try claimForRemoval(library.root, refusal: .busy)
+        defer { withExtendedLifetime(access) {} }
         for profile in list.profiles {
             try deleteMachineBecauseThePersonAsked(profile.id)
         }
-        removeDownloads()
-        try? FileManager.default.removeItem(at: library.baseDirectory)
-        try? FileManager.default.removeItem(at: library.baseInfoURL)
-        // What is left are folders no profile names any more: nothing can start them.
-        try? FileManager.default.removeItem(at: library.root)
+        if access != nil {
+            try FileManager.default.removeItem(at: library.root)
+        }
         setupError = nil
         offeredImage = nil
         setup = library.setupState()
@@ -735,8 +761,13 @@ final class VMCenter: ObservableObject {
     /// The machines' folders no profile in the list names: each named by a machine's identifier
     /// exactly as `VMLibrary.machineDirectory` writes it (anything else in the folder is not a
     /// machine's, and is not this app's to count or remove).
-    nonisolated static func leftoverMachineIDs(in library: VMLibrary, named: Set<UUID>) -> [UUID] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: library.machinesDirectory.path)) ?? []
+    nonisolated static func leftoverMachineIDs(in library: VMLibrary, named: Set<UUID>) throws -> [UUID] {
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: library.machinesDirectory.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        }
         return names.compactMap { name in
             guard let id = UUID(uuidString: name), id.uuidString == name, !named.contains(id) else { return nil }
             return id
@@ -751,40 +782,14 @@ final class VMCenter: ObservableObject {
     func deleteLeftoversBecauseThePersonAsked() throws {
         guard !hasRunning, running.isEmpty, activity == nil else { throw Refusal.busy }
         guard loadError == nil else { throw Refusal.listUnreadable }
-        for id in Self.leftoverMachineIDs(in: library, named: Set(list.profiles.map(\.id))) where helpers[id] == nil {
-            try? FileManager.default.removeItem(at: library.machineDirectory(for: id))
+        defer { measureDisk() }
+        for id in try Self.leftoverMachineIDs(in: library, named: Set(list.profiles.map(\.id))) where helpers[id] == nil {
+            guard let access = try claimForRemoval(library.machineDirectory(for: id), refusal: .machineRunning) else { continue }
+            defer { withExtendedLifetime(access) {} }
+            try FileManager.default.removeItem(at: library.machineDirectory(for: id))
+            leftovers.removeValue(forKey: id)
         }
-        leftovers = [:]
-        measureDisk()
     }
-
-    /// The tools' installer and the boot script, into the folder the base shares with this Mac
-    /// (Resources/VMGuest): the person opens the installer from it in the guest's Finder.
-    private func placeGuestTools() throws {
-        guard let source = Bundle.main.resourceURL?.appendingPathComponent("VMGuest", isDirectory: true),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: source.path), !names.isEmpty else {
-            throw VMHelperProcess.Failure.noHelper
-        }
-        let share = library.base.share
-        try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
-        for name in names where !name.hasPrefix(".") && name != Self.guestToolsUpdater {
-            let runs = name.hasSuffix(".command") || name.hasSuffix(".sh")
-            try Self.placeFresh(source.appendingPathComponent(name), at: share.appendingPathComponent(name), stagingIn: library.base.directory, runs: runs)
-        }
-        // What an earlier setup said is not this one's.
-        try? VMShareFile.removeEntry(library.base.status)
-    }
-
-    /// One of the tools, into a folder the guest reads: its bytes in a new file, not a copy of the
-    /// file. A copy keeps the file's extended attributes, and in a Lumen downloaded from the
-    /// internet those may be the download's quarantine — on which macOS in the machine would
-    /// refuse to run "Install Lumen Tools" (or ask about it), with nothing of it from the internet.
-    static func placeFresh(_ source: URL, at target: URL, stagingIn directory: URL, runs: Bool) throws {
-        let data = try Data(contentsOf: source)
-        try VMShareFile.write(data, to: target, stagingIn: directory, executable: runs)
-    }
-
-    private static let guestToolsUpdater = "update.sh"
 
     // MARK: Profiles
 
@@ -804,13 +809,20 @@ final class VMCenter: ObservableObject {
         }
     }
 
+    private func claimForRemoval(_ directory: URL, refusal: Refusal) throws -> VMMachineAccess? {
+        do { return try VMMachineAccess.claimIfPresent(directory) }
+        catch where VMFailureKind.of(error) == .inUse { throw refusal }
+    }
+
     /// Saves a new profile or a changed one; throws what is wrong with it (`VMProfile.validate`).
     func save(_ profile: VMProfile) throws {
         guard loadError == nil else { throw Refusal.listUnreadable }
+        let isNew = list.profile(profile.id) == nil
         var updated = list
         try updated.save(profile)
         try updated.save(to: vault)
         list = updated
+        if isNew { measureDisk() }
     }
 
     /// An entry of the Proxies section was edited (`AppModel.followProxyEntry`): the machines
@@ -834,17 +846,26 @@ final class VMCenter: ObservableObject {
     func deleteMachineBecauseThePersonAsked(_ id: UUID) throws {
         guard running[id] == nil, helpers[id] == nil else { throw Refusal.machineRunning }
         guard loadError == nil else { throw Refusal.listUnreadable }
+        let access = try claimForRemoval(library.machineDirectory(for: id), refusal: .machineRunning)
+        defer { withExtendedLifetime(access) {} }
         var updated = list
         updated.remove(id)
         try updated.save(to: vault)
         list = updated
-        try? FileManager.default.removeItem(at: library.machineDirectory(for: id))
+        pendingInitialStates.remove(id)
+        defer { measureDisk() }
         problems[id] = nil
         exits[id] = nil
         guests[id] = nil
         diskUsage[id] = nil
         asleep.remove(id)
         wakeNotes[id] = nil
+        guard access != nil else { return }
+        do {
+            try FileManager.default.removeItem(at: library.machineDirectory(for: id))
+        } catch CocoaError.fileNoSuchFile {
+            // A profile that was never started has no machine directory.
+        }
     }
 
     // MARK: Running
@@ -1044,36 +1065,8 @@ final class VMCenter: ObservableObject {
     /// `udp`: where the machine's UDP goes in this run (`VMUDPRoute`); nil keeps it off.
     private func launch(_ profile: VMProfile, through transport: ProxySettings?, udp: VMUDPRoute?) {
         let id = profile.id
-        let files = library.machine(for: id)
         do {
             excludeFromBackups()
-            try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
-            try VMShareFile.write(Data(VMGuestSettings(profile: profile).text.utf8), to: files.settings, stagingIn: files.directory)
-            // The boot script as this Lumen has it: a machine whose own is older takes it, so that a
-            // later Lumen's settings need no visit to the base system. From the tools' folder, which
-            // the machine is given read-only (tools 7 on take it from there only); and, for a
-            // machine whose script is older than that, in the shared folder, where those look.
-            if let script = Bundle.main.resourceURL?.appendingPathComponent("VMGuest/" + VMGuestSettings.scriptFileName),
-               FileManager.default.fileExists(atPath: script.path) {
-                do {
-                    try FileManager.default.createDirectory(at: files.tools, withIntermediateDirectories: true)
-                    try Self.placeFresh(script, at: files.tools.appendingPathComponent(VMGuestSettings.scriptFileName),
-                                        stagingIn: files.directory, runs: true)
-                    let updater = script.deletingLastPathComponent().appendingPathComponent(Self.guestToolsUpdater)
-                    try Self.placeFresh(updater, at: files.tools.appendingPathComponent(Self.guestToolsUpdater),
-                                        stagingIn: files.directory, runs: true)
-                } catch {
-                    log.error("Could not prepare the read-only guest tools: \(error.logKind, privacy: .public)")
-                }
-                try? Self.placeFresh(script, at: files.share.appendingPathComponent(VMGuestSettings.scriptFileName),
-                                    stagingIn: files.directory, runs: true)
-            }
-            if profile.lumenWallpaper {
-                // Lumen's desktop picture for this machine's screen, drawn once and left where the
-                // boot script looks — beside the start, which takes the guest far longer.
-                let display = profile.display
-                Task.detached(priority: .userInitiated) { VMWallpaper.place(for: display, in: files) }
-            }
             var routed = profile
             routed.proxy = transport
             let helper = VMHelperProcess(onEvent: { [weak self] event in self?.take(event, of: id) },
@@ -1092,6 +1085,9 @@ final class VMCenter: ObservableObject {
             // The app's own "animations off": the start's cover moves nothing, as under Reduce Motion.
             if !AppearancePreferences.animationsEnabled { request.reducesMotion = true }
             request.windowBar = Self.windowBar(for: profile, exit: exits[id], udp: udp)
+            request.guestSettingsText = VMGuestSettings(profile: profile).text
+            request.guestToolsDirectory = Bundle.main.resourceURL?.appendingPathComponent("VMGuest").path
+            request.placesWallpaper = profile.lumenWallpaper ? true : nil
             try helper.start(request)
             helpers[id] = helper
         } catch {
@@ -1123,12 +1119,14 @@ final class VMCenter: ObservableObject {
             }
             // Woken or started anew, the saved state is used up.
             asleep.remove(id)
+            if pendingInitialStates.contains(id) { readGuestStatus(of: id) }
+            let launchID = running[id]?.launchID
             // What the guest says of itself — its system, its tools, whether Lumen's picture is on
             // its desktop — is read while it runs too, not only when it has stopped.
             for delay in [25.0, 60, 120, 240] {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    guard let self, self.running[id] != nil else { return }
+                    guard let self, let launchID, self.running[id]?.launchID == launchID else { return }
                     self.readGuestStatus(of: id)
                 }
             }
@@ -1168,7 +1166,10 @@ final class VMCenter: ObservableObject {
     private func ended(_ id: UUID, failure: VMProblem?) {
         if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
         helpers[id] = nil
-        try? VMClipboardTransfer(files: library.machine(for: id)).discard()
+        let files = library.machine(for: id)
+        if let access = try? files.claim() {
+            withExtendedLifetime(access) { try? VMClipboardTransfer(files: files).discard() }
+        }
         running[id] = nil
         hosts[id] = nil
         if let failure { problems[id] = failure }
@@ -1191,8 +1192,16 @@ final class VMCenter: ObservableObject {
     func startAnewBecauseThePersonAsked(_ id: UUID) {
         guard running[id] == nil, helpers[id] == nil else { return }
         let files = library.machine(for: id)
-        for url in [files.state, files.stateInfo] { try? FileManager.default.removeItem(at: url) }
+        do {
+            let access = try VMMachineAccess.claimIfPresent(files.directory)
+            defer { withExtendedLifetime(access) {} }
+            for url in [files.state, files.stateInfo] { try? FileManager.default.removeItem(at: url) }
+        } catch {
+            problems[id] = Self.failureText(kind: VMFailureKind.of(error), message: error.localizedDescription)
+            return
+        }
         asleep.remove(id)
+        if pendingInitialStates.contains(id) { readGuestStatus(of: id) }
         start(id)
     }
 
@@ -1286,10 +1295,57 @@ final class VMCenter: ObservableObject {
 
     // MARK: What the machines say and take
 
+    /// Read the saved states once off the UI thread when the vault opens. A machine that has
+    /// started, stopped or been removed in the meantime takes its state from that action.
+    private func readInitialMachineStates() {
+        let ids = list.profiles.map(\.id)
+        guard !ids.isEmpty else { return }
+        pendingInitialStates = Set(ids)
+        let library = self.library
+        Task { [weak self] in
+            let records = await Task.detached(priority: .utility) {
+                let entries = try? FileManager.default.contentsOfDirectory(atPath: library.machinesDirectory.path)
+                let onDisk = entries.map { Set($0.compactMap(UUID.init(uuidString:))) }
+                var records: [UUID: (sleeping: Bool, guest: Result<VMGuestStatus, VMShareFile.Refusal>)] = [:]
+                for id in ids where onDisk?.contains(id) != false {
+                    let files = library.machine(for: id)
+                    records[id] = (files.hasSavedState, VMGuestStatus.read(from: files.status))
+                }
+                return records
+            }.value
+            guard let self else { return }
+            var sleeping = self.asleep
+            var guests = self.guests
+            for profile in self.list.profiles where self.pendingInitialStates.contains(profile.id) {
+                guard let record = records[profile.id] else { continue }
+                if record.sleeping { sleeping.insert(profile.id) }
+                if let status = self.accepted(record.guest) {
+                    guests[profile.id] = self.currentStatus(status, of: profile, written: nil)
+                }
+            }
+            self.pendingInitialStates.removeAll()
+            if sleeping != self.asleep { self.asleep = sleeping }
+            if guests != self.guests { self.guests = guests }
+        }
+    }
+
+    private func currentStatus(_ status: VMGuestStatus, of profile: VMProfile, written: Date?) -> VMGuestStatus {
+        let current = status.asOf(start: startedAnew[profile.id], written: written)
+        if let installed = current.toolsVersion {
+            let settings = VMGuestSettings(profile: profile)
+            if current.toolsUpdatePending(for: settings), guests[profile.id]?.toolsUpdatePending(for: settings) != true {
+                log.notice("Guest tools update pending after startup: installed version \(installed, privacy: .public)")
+            }
+        }
+        return current
+    }
+
     /// What a machine's guest says of itself (`VMGuestStatus`), read off the main thread as a file
     /// the guest may have made anything of: a link, a pipe or a file too large is ignored, and the
     /// log says of it its kind only.
     private func readGuestStatus(of id: UUID) {
+        pendingInitialStates.remove(id)
+        let launchID = running[id]?.launchID
         let url = library.machine(for: id).status
         Task { [weak self] in
             // And when it was written — read first, so that a file put in place meanwhile is taken
@@ -1298,15 +1354,10 @@ final class VMCenter: ObservableObject {
                 let written = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
                 return (VMGuestStatus.read(from: url), written)
             }.value
-            guard let self, let status = self.accepted(read) else { return }
-            let current = status.asOf(start: self.startedAnew[id], written: written)
-            if let installed = current.toolsVersion, let profile = self.list.profile(id) {
-                let settings = VMGuestSettings(profile: profile)
-                if current.toolsUpdatePending(for: settings), self.guests[id]?.toolsUpdatePending(for: settings) != true {
-                    self.log.notice("Guest tools update pending after startup: installed version \(installed, privacy: .public)")
-                }
-            }
-            self.guests[id] = current
+            guard let self, self.running[id]?.launchID == launchID, let profile = self.list.profile(id),
+                  let status = self.accepted(read) else { return }
+            let current = self.currentStatus(status, of: profile, written: written)
+            if self.guests[id] != current { self.guests[id] = current }
         }
     }
 
@@ -1327,6 +1378,11 @@ final class VMCenter: ObservableObject {
     /// disk's written blocks, not its length).
     func measureDisk() {
         lastMeasure = Date()
+        if measuringDisk {
+            measureAgain = true
+            return
+        }
+        measuringDisk = true
         let library = self.library
         let ids = list.profiles.map(\.id)
         let listRead = loadError == nil
@@ -1340,7 +1396,7 @@ final class VMCenter: ObservableObject {
             usage[downloadsID] = VMLibrary.allocatedSize(of: library.downloadsDirectory)
             var leftovers: [UUID: Int64] = [:]
             if listRead {
-                for id in VMCenter.leftoverMachineIDs(in: library, named: Set(ids)) {
+                for id in (try? VMCenter.leftoverMachineIDs(in: library, named: Set(ids))) ?? [] {
                     // What removing it gives back: its own blocks — all of them, for a machine
                     // cloned from a base that has since been set up again.
                     leftovers[id] = VMLibrary.allocatedSize(of: library.machineDirectory(for: id), ownOnly: true)
@@ -1349,8 +1405,15 @@ final class VMCenter: ObservableObject {
             let counted = usage
             let found = leftovers
             await MainActor.run {
-                self?.diskUsage = counted
-                self?.leftovers = found
+                guard let self else { return }
+                self.measuringDisk = false
+                if self.measureAgain {
+                    self.measureAgain = false
+                    self.measureDisk()
+                } else {
+                    self.diskUsage = counted
+                    self.leftovers = found
+                }
             }
         }
     }

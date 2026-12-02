@@ -193,10 +193,11 @@ struct VirtualMachinesScreen: View {
                    facts: facts, width: width, action: choosePlan)
         case .setup:
             if center.activity == nil, center.setup == .none {
+                let requirements = center.requirements
                 VMHero(title: L("vm.intro.title"), text: L("vm.intro.text"), actionTitle: L("vm.add"),
-                       actionEnabled: !center.requirements.contains(where: VMRequirements.stops),
+                       actionEnabled: !requirements.contains(where: VMRequirements.stops),
                        footnote: L("vm.hero.note"), facts: facts,
-                       problems: center.requirements, error: center.setupError, width: width,
+                       problems: requirements, error: center.setupError, width: width,
                        secondaryTitle: L("vm.import.choose"), secondaryHelp: L("vm.import.choose.help"),
                        secondaryAction: { VMImageFilePanel.choose(for: center) },
                        action: { center.continueSetup() })
@@ -250,7 +251,7 @@ struct VirtualMachinesScreen: View {
                 VMNote.keyed("vm.base.isOpen", tone: .plain, symbol: "macwindow")
             }
             if center.isReady, center.activity == nil,
-               VMGuestTools.mustBeInstalledAgain(center.library.baseInfo()?.toolsVersion) {
+               VMGuestTools.mustBeInstalledAgain(center.recordedBaseInfo?.toolsVersion) {
                 // The way to the base system beside what asks for it, not only under ⋯.
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     VMNote.keyed("vm.tools.old", tone: .warning)
@@ -278,7 +279,7 @@ struct VirtualMachinesScreen: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
-                VStack(spacing: 8) {
+                LazyVStack(spacing: 8) {
                     ForEach(center.profiles) { profile in
                         row(for: profile, compact: compact)
                     }
@@ -1153,7 +1154,7 @@ struct VMEditorView: View {
     /// The base system's tools are older than the settings of the system's look need: said under
     /// them, with what to do.
     private var toolsAreOld: Bool {
-        VMGuestTools.mustBeInstalledAgain(center.library.baseInfo()?.toolsVersion)
+        VMGuestTools.mustBeInstalledAgain(center.recordedBaseInfo?.toolsVersion)
     }
 
     var body: some View {
@@ -1242,8 +1243,7 @@ struct VMEditorView: View {
             }
         }
         EditorField(L("vm.editor.notes")) {
-            TextField(L("vm.editor.notes"), text: $notes, prompt: Text(verbatim: ""))
-                .lumenField(L("vm.editor.notes.placeholder"), isEmpty: notes.isEmpty)
+            LumenNoteEditor(text: $notes, label: L("vm.editor.notes"), placeholder: L("vm.editor.notes.placeholder"))
         }
     }
 
@@ -1481,14 +1481,14 @@ struct VMEditorView: View {
         }
         EditorToggle(L("vm.editor.clipboard"), detail: L("vm.editor.clipboard.detail"), isOn: $sharesClipboard)
         if sharesClipboard {
-            let installed = draft.isNew ? center.library.baseInfo()?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
+            let installed = draft.isNew ? center.recordedBaseInfo?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
             if let installed, installed < VMGuestTools.clipboardExportFrom {
                 note(L(draft.isNew ? "vm.editor.clipboard.oldBase" : "vm.editor.clipboard.oldGuest"), warns: true)
             }
         }
         EditorToggle(L("vm.editor.files"), detail: L("vm.editor.files.detail"), isOn: $transfersFiles)
         if transfersFiles {
-            let installed = draft.isNew ? center.library.baseInfo()?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
+            let installed = draft.isNew ? center.recordedBaseInfo?.toolsVersion : center.guests[draft.profile.id]?.toolsVersion
             if let installed, installed < VMGuestTools.fileTransferFrom {
                 note(L("vm.editor.files.update"), warns: true)
             }
@@ -1567,7 +1567,7 @@ struct VMEditorView: View {
     private func save() {
         var profile = draft.profile
         profile.name = name
-        profile.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        profile.notes = notes.nonblankNote
         profile.colorIndex = colorIndex
         profile.displayID = displayID
         profile.memoryGB = memoryGB

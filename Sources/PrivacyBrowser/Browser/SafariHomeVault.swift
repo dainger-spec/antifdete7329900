@@ -25,9 +25,7 @@ final class SafariHomeVault {
     }
 
     /// How many homes this process restored from their archives and sealed into them, and how
-    /// long that took in all and at the longest. Both run where they are called, on the main
-    /// thread of the app, at every start and every stop of a profile in its own process: the
-    /// scale check reads these to say what that costs (docs/SCALE.md).
+    /// long that took in all and at the longest (docs/SCALE.md).
     struct Timing {
         var count = 0
         var seconds = 0.0
@@ -48,7 +46,7 @@ final class SafariHomeVault {
     /// the vault's back: its name ends in `.noindex`, which Spotlight does not index, and it is
     /// excluded from Time Machine (and so from its local snapshots) whenever it is made
     /// (`excludeFromCopies`). A home of an earlier build, named `home`, is moved here.
-    func homeDirectory(for profileID: UUID) -> URL {
+    nonisolated func homeDirectory(for profileID: UUID) -> URL {
         let folder = repository.directory(for: profileID)
         let home = folder.appendingPathComponent("home.noindex", isDirectory: true)
         let earlier = folder.appendingPathComponent("home", isDirectory: true)
@@ -75,12 +73,12 @@ final class SafariHomeVault {
     }
 
     /// An ephemeral profile keeps nothing between runs: Safari's state of it neither.
-    private func isEphemeral(_ profileID: UUID, key: SymmetricKey) -> Bool {
+    private nonisolated func isEphemeral(_ profileID: UUID, key: SymmetricKey) -> Bool {
         (try? repository.loadConfiguration(profileID, key: key))?.ephemeral ?? false
     }
 
     /// Removes Safari's state of the profile, the plaintext and the archive.
-    func discard(profileID: UUID) {
+    private nonisolated func discard(profileID: UUID) {
         try? FileManager.default.removeItem(at: homeDirectory(for: profileID))
         try? FileManager.default.removeItem(at: archiveURL(for: profileID))
         try? FileManager.default.removeItem(at: sealedMarkerURL(for: profileID))
@@ -90,13 +88,13 @@ final class SafariHomeVault {
     /// found with it is what a deletion that stopped part-way left of a state the archive holds
     /// whole — discarded at the next launch or seal, never sealed over the archive nor used as the
     /// profile's state (as `webdata.forced` for the WebKit data).
-    func sealedMarkerURL(for profileID: UUID) -> URL {
+    nonisolated func sealedMarkerURL(for profileID: UUID) -> URL {
         repository.directory(for: profileID).appendingPathComponent("home.sealed")
     }
 
     /// What a seal's deletion left of the home (`sealedMarkerURL`): removed, with the marker. True
     /// when there was such a marker. Throws when it cannot be removed — never then used.
-    private func discardResidueOfASeal(profileID: UUID) throws -> Bool {
+    private nonisolated func discardResidueOfASeal(profileID: UUID) throws -> Bool {
         let marker = sealedMarkerURL(for: profileID)
         guard FileManager.default.fileExists(atPath: marker.path) else { return false }
         let home = homeDirectory(for: profileID)
@@ -116,21 +114,26 @@ final class SafariHomeVault {
         return Self.holdsAnyFile(homeDirectory(for: profileID))
     }
 
-    private func archiveURL(for profileID: UUID) -> URL {
+    private nonisolated func archiveURL(for profileID: UUID) -> URL {
         repository.safariHomeArchiveURL(for: profileID)
     }
 
-    private static let label = ProfileTransfer.safariHomeLabel
+    private nonisolated static let label = ProfileTransfer.safariHomeLabel
+
+    enum Preparation {
+        case localHome, restoredArchive
+    }
 
     /// Restores the directory from its archive, ready for the child process to be started.
     /// Anything already there is left alone: it is plaintext from a run that did not get to seal
     /// (a crash), it is newer than the archive, and the next seal takes it.
-    func prepareForLaunch(profileID: UUID, key: SymmetricKey) throws {
+    @discardableResult
+    func prepareForLaunch(profileID: UUID, key: SymmetricKey) async throws -> Preparation {
         let home = homeDirectory(for: profileID)
         if isEphemeral(profileID, key: key) {
             discard(profileID: profileID)
             try excludeFromCopies(home)
-            return
+            return .localHome
         }
         // What a seal's deletion left part of is not the profile's state: gone first.
         _ = try discardResidueOfASeal(profileID: profileID)
@@ -148,27 +151,50 @@ final class SafariHomeVault {
         let contents = try? FileManager.default.contentsOfDirectory(atPath: home.path)
         if let contents, !contents.isEmpty {
             log.notice("Using Safari's unsealed home left by a previous run of \(profileID.uuidString, privacy: .public)")
-            return
+            return .localHome
         }
         let archive = archiveURL(for: profileID)
-        guard FileManager.default.fileExists(atPath: archive.path) else { return }
+        guard FileManager.default.fileExists(atPath: archive.path) else { return .localHome }
         leavesHome = false
         // The archive restores the directory itself and refuses to write over one that is there,
         // so an empty leftover (the child creates the directory before it runs, and a profile that
         // never wrote anything leaves it behind) is removed first.
         if contents != nil { try FileManager.default.removeItem(at: home) }
         let started = Date()
-        try EncryptedDirectoryArchive.unseal(from: archive, key: key) { label in
-            guard label == Self.label else { throw CoreError.corruptData("unexpected label \(label) in Safari's home archive") }
-            return home
-        }
+        _ = try await Task.detached(priority: .userInitiated) {
+            try EncryptedDirectoryArchive.unseal(from: archive, key: key) { label in
+                guard label == Self.label else { throw CoreError.corruptData("unexpected label \(label) in Safari's home archive") }
+                return home
+            }
+        }.value
         Self.restores.add(Date().timeIntervalSince(started))
         leavesHome = true
+        return .restoredArchive
+    }
+
+    /// No child has used the prepared home. A restored copy can be removed with its archive
+    /// intact. A local home can hold newer state from an interrupted run and needs a full seal.
+    func closeUnstartedHome(_ preparation: Preparation, profileID: UUID, key: SymmetricKey) async throws {
+        switch preparation {
+        case .localHome:
+            try await seal(profileID: profileID, key: key)
+        case .restoredArchive:
+            try await Task.detached(priority: .userInitiated) {
+                try Data().write(to: self.sealedMarkerURL(for: profileID), options: .atomic)
+                _ = try self.discardResidueOfASeal(profileID: profileID)
+            }.value
+        }
     }
 
     /// Archives the directory and removes the plaintext. Call once the profile's process has
     /// exited: while it runs, Safari's frameworks are writing in there.
-    func seal(profileID: UUID, key: SymmetricKey) throws {
+    func seal(profileID: UUID, key: SymmetricKey) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try await self.sealFiles(profileID: profileID, key: key)
+        }.value
+    }
+
+    private nonisolated func sealFiles(profileID: UUID, key: SymmetricKey) async throws {
         let home = homeDirectory(for: profileID)
         // What a seal's deletion left part of is already in the archive: discarded, not sealed.
         if try discardResidueOfASeal(profileID: profileID) { return }
@@ -192,7 +218,8 @@ final class SafariHomeVault {
         }
         let started = Date()
         let stats = try EncryptedDirectoryArchive.seal(roots: [Self.label: home], to: archive, key: key)
-        Self.seals.add(Date().timeIntervalSince(started))
+        let seconds = Date().timeIntervalSince(started)
+        await MainActor.run { Self.seals.add(seconds) }
         // The archive holds the state now: a deletion that stops part-way leaves part of it, which
         // the marker, written first, keeps from being sealed over the archive or used. Without the
         // marker nothing is deleted: the whole home is sealed again by the next stop or unlock.
@@ -216,17 +243,6 @@ final class SafariHomeVault {
             return true
         }
         return false
-    }
-
-    /// The lock a profile's process holds on its home for as long as it runs (`holdWhileRunning`).
-    nonisolated static func lockURL(forHome home: URL) -> URL {
-        home.deletingLastPathComponent().appendingPathComponent("home.lock")
-    }
-
-    /// A profile's process is running on this home — possibly one left behind by a manager that
-    /// crashed: its files are in use and must not be sealed from under it.
-    func isInUse(profileID: UUID) -> Bool {
-        Self.isHeld(lock: Self.lockURL(forHome: homeDirectory(for: profileID)))
     }
 
     // MARK: Homes nested in the home
@@ -321,34 +337,9 @@ final class SafariHomeVault {
             .max() ?? .distantPast
     }
 
-    /// A process holds this home lock (`holdWhileRunning`).
-    nonisolated static func isHeld(lock: URL) -> Bool {
-        let descriptor = open(lock.path, O_RDWR)
-        guard descriptor >= 0 else { return false }
-        defer { close(descriptor) }
-        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
-            flock(descriptor, LOCK_UN)
-            return false
-        }
-        return errno == EWOULDBLOCK
-    }
-
-    /// Called by a profile's own process at start: holds the home's lock until the process exits
-    /// (the kernel lets go of it then, however the process ended).
-    nonisolated static func holdWhileRunning(home: URL) {
-        let descriptor = open(lockURL(forHome: home).path, O_RDWR | O_CREAT, 0o600)
-        guard descriptor >= 0 else { return }
-        if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
-            Logger(subsystem: "PrivacyBrowser", category: "SafariHomeVault")
-                .error("Another process holds this profile's home")
-        }
-        // Deliberately never closed: the descriptor is the lock.
-    }
-
     /// With the profile itself.
     func delete(profileID: UUID) {
         try? FileManager.default.removeItem(at: homeDirectory(for: profileID))
         try? FileManager.default.removeItem(at: archiveURL(for: profileID))
-        try? FileManager.default.removeItem(at: Self.lockURL(forHome: homeDirectory(for: profileID)))
     }
 }

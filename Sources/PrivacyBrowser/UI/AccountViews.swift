@@ -13,7 +13,6 @@ import SwiftUI
 /// the first launch it comes before the master password (the owner's order, §10.1); later, over the
 /// Profiles window or Settings.
 struct SignInFlow: View {
-    @EnvironmentObject private var model: AppModel
     @ObservedObject var license: LicenseModel
     /// The Mac is connected, and the person went on.
     var onFinished: () -> Void
@@ -26,6 +25,8 @@ struct SignInFlow: View {
     /// `code`: the password was right, and the server sent a code to the account's address first (§5.2).
     enum Step: Equatable { case credentials, code, activation, connected }
 
+    @State private var flowID = UUID()
+    @State private var request: Task<Void, Never>?
     @State private var step: Step
     @State private var method: Method
     @State private var email = ""
@@ -83,10 +84,11 @@ struct SignInFlow: View {
         .overlay(alignment: .topTrailing) {
             if let onCancel, step != .connected {
                 Button(L("license.signIn.later")) {
-                    license.cancelSignIn()
+                    license.cancelSignIn(flow: flowID)
                     onCancel()
                 }
                 .buttonStyle(.lumenGhost)
+                .disabled(license.isWorking || request != nil)
                 .padding(.top, ProfilesScreen.inspectorTop)
                 .padding(.trailing, 20)
             } else if onCancel == nil, !standalone, step == .credentials {
@@ -95,6 +97,14 @@ struct SignInFlow: View {
                 FirstLaunchLanguagePicker()
                     .padding(.top, ProfilesScreen.inspectorTop)
                     .padding(.trailing, 20)
+            }
+        }
+        .interactiveDismissDisabled(request != nil || license.isWorking)
+        .onDisappear {
+            if step != .connected {
+                license.cancelSignIn(flow: flowID)
+                // Once activation is sent, the server's answer must still be recorded.
+                if step != .activation { request?.cancel() }
             }
         }
         .sheet(isPresented: $keyHelp) { KeyRecoveryNote(license: license) { keyHelp = false } }
@@ -169,6 +179,7 @@ struct SignInFlow: View {
             LockNote(symbol: "lock", text: L("license.signIn.masterNote"))
         }
         .padding(.top, 28)
+        .disabled(license.isWorking || request != nil)
         .sheet(isPresented: $showingRobotCheck) {
             if let url = robotCheckURL {
                 RobotCheckSheet(url: url, onToken: { token in
@@ -190,7 +201,7 @@ struct SignInFlow: View {
     private var canSignIn: Bool {
         if let waitUntil, waitUntil > Date() { return false }
         switch method {
-        case .email: return !email.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty
+        case .email: return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
         case .key: return AccountKeyInput.classify(keyText) != .empty
         }
     }
@@ -207,16 +218,28 @@ struct SignInFlow: View {
         }
     }
 
+    /// Reserve the action on the same event as the click or Return, before the task starts.
+    private func submit(_ action: @escaping @MainActor () async -> Void) {
+        guard request == nil, !license.isWorking else { return }
+        request = Task { @MainActor in
+            defer { request = nil }
+            guard !Task.isCancelled else { return }
+            await action()
+        }
+    }
+
     private func signIn() {
-        guard canSignIn, !license.isWorking else { return }
+        guard canSignIn, request == nil, !license.isWorking else { return }
         problem = nil
         switch method {
         case .email:
             // A robot check's token is good for this one request (§5.5).
             let token = robotToken
             robotToken = nil
-            Task {
-                switch await license.signIn(email: email, password: password, robotToken: token) {
+            submit {
+                let answer = await license.signIn(email: email, password: password, robotToken: token, flow: flowID)
+                guard !Task.isCancelled else { return }
+                switch answer {
                 case .signedIn:
                     password = ""
                     step = .activation
@@ -240,7 +263,7 @@ struct SignInFlow: View {
             // Read here, before anything is sent: a typo is said without a request (the owner's rule).
             switch AccountKeyInput.classify(keyText) {
             case .key(let key):
-                license.useKey(key, remember: !dontRememberKey)
+                guard license.useKey(key, remember: !dontRememberKey, flow: flowID) else { return }
                 keyText = ""
                 step = .activation
             case .purchaseCode: problem = L("license.key.purchaseCode")
@@ -295,6 +318,7 @@ struct SignInFlow: View {
                              enabled: canConfirmCode, action: confirmCode)
             HStack {
                 LockLink(title: L("license.code.back")) { backToPassword(nil) }
+                    .disabled(license.isWorking || request != nil)
                 Spacer(minLength: 0)
             }
         }
@@ -308,14 +332,19 @@ struct SignInFlow: View {
 
     /// `POST /v1/auth/login/confirm`: the session, then this Mac's activation, as after a password.
     private func confirmCode() {
-        guard canConfirmCode, !license.isWorking else { return }
+        guard canConfirmCode, request == nil, !license.isWorking else { return }
         problem = nil
         codeNote = nil
-        Task {
-            if let failure = await license.confirmLogin(email: email, code: codeText, challenge: loginCode?.challenge) {
+        submit {
+            let failure = await license.confirmLogin(email: email, code: codeText, challenge: loginCode?.challenge, flow: flowID)
+            guard !Task.isCancelled else { return }
+            if let failure {
+                if failure == .signInEnded { backToPassword(LicenseText.error(failure)); return }
                 problem = LicenseText.error(failure)
                 waitIfAsked(failure)
-                if case .server(let error) = failure, error.code == "invalid_code", var spent = loginCode {
+                if case .server(let error) = failure, error.code == "login_expired" {
+                    backToPassword(L("contract.error.login_expired"))
+                } else if case .server(let error) = failure, error.code == "invalid_code", var spent = loginCode {
                     spent.codeAttempts = spent.codeAttempts.map { max(0, $0 - 1) }
                     loginCode = spent
                     // The code's tries spent, or its time over: this attempt is over — a new one
@@ -335,11 +364,15 @@ struct SignInFlow: View {
     /// `POST /v1/auth/login/resend`: the same code again (`login.code_resent`); spent — the
     /// attempt's own words; over — back to the password (`error.login_expired`).
     private func resendCode() {
-        guard let code = loginCode, !license.isWorking else { return }
+        guard let code = loginCode, request == nil, !license.isWorking else { return }
         problem = nil
         codeNote = nil
-        Task {
-            switch await license.resendLoginCode(code) {
+        submit {
+            let result = await license.resendLoginCode(code, flow: flowID)
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .failure(.signInEnded):
+                backToPassword(LicenseText.error(.signInEnded))
             case .success(let again):
                 loginCode = again
                 codeNote = L("contract.login.code_resent")
@@ -364,7 +397,7 @@ struct SignInFlow: View {
 
     /// Back to the password: the attempt ended, or the person went back. Nothing of it stays.
     private func backToPassword(_ reason: String?) {
-        license.cancelSignIn()
+        license.cancelSignIn(flow: flowID)
         loginCode = nil
         codeText = ""
         codeNote = nil
@@ -382,17 +415,18 @@ struct SignInFlow: View {
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
             ServerLearnsBlock()
-            if let limit { DeviceLimitList(license: license, error: limit, siteURL: license.configuration?.site("/pricing")) { activate() } }
+            if let limit { DeviceLimitList(license: license, flowID: flowID, error: limit, siteURL: license.configuration?.site("/pricing")) { activate() } }
             if let problem { problemLine(problem) }
             LockActionButton(title: L("license.activate.action"), working: license.isWorking,
                              workingTitle: L("license.activate.working"), action: activate)
             HStack {
                 LockLink(title: L("license.activate.back")) {
-                    license.cancelSignIn()
+                    license.cancelSignIn(flow: flowID)
                     limit = nil
                     problem = nil
                     step = .credentials
                 }
+                .disabled(license.isWorking || request != nil)
                 Spacer(minLength: 0)
             }
         }
@@ -400,10 +434,13 @@ struct SignInFlow: View {
     }
 
     private func activate() {
-        guard !license.isWorking else { return }
+        guard request == nil, !license.isWorking else { return }
         problem = nil
-        Task {
-            switch await license.activate(label: label, vault: model.unlockedVaultForAccount) {
+        submit {
+            switch await license.activate(label: label, flow: flowID) {
+            case .failure(.signInEnded):
+                limit = nil
+                backToPassword(LicenseText.error(.signInEnded))
             case .success(let result):
                 outcome = result
                 limit = nil
@@ -558,6 +595,7 @@ private struct ServerLearnsBlock: View {
 /// confirmation, the connection is tried again.
 private struct DeviceLimitList: View {
     @ObservedObject var license: LicenseModel
+    let flowID: UUID
     let error: AccountServerError
     let siteURL: URL?
     let retry: () -> Void
@@ -596,7 +634,7 @@ private struct DeviceLimitList: View {
                 guard let device = confirming else { return }
                 confirming = nil
                 Task {
-                    switch await license.unlinkDuringActivation(device) {
+                    switch await license.unlinkDuringActivation(device, flow: flowID) {
                     case .success: retry()
                     case .failure(let failure): problem = LicenseText.error(failure)
                     }
@@ -887,7 +925,7 @@ struct AccountSettingsPage: View {
             Button(L("license.account.cancel"), role: .cancel) {}
             Button(L("license.account.signOut.button"), role: .destructive) {
                 Task {
-                    if case .cooldown(let availableAt)? = await license.signOut(vault: model.unlockedVaultForAccount) {
+                    if case .cooldown(let availableAt)? = await license.signOut() {
                         signOutCooldown = .some(availableAt)
                     }
                 }

@@ -296,9 +296,6 @@ final class AppModel: ObservableObject {
         refreshTouchID()
     }
 
-    /// The unlocked vault, for the license's key (`AccountKeyVault`); nil while locked.
-    var unlockedVaultForAccount: UnlockedVault? { repository?.vault }
-
     /// Settings → Proxies → the list: the Profiles window shows its Proxies section.
     func showProxyList() {
         guard proxyList != nil else { return }
@@ -942,8 +939,8 @@ final class AppModel: ObservableObject {
 
     /// The new profile's id.
     @discardableResult
-    func createProfile(name: String, configuration: ProfileConfiguration) throws -> UUID? {
-        guard let repository else { return nil }
+    func createProfile(name: String, configuration: ProfileConfiguration) throws -> UUID {
+        guard let repository else { throw CoreError.vaultNotFound }
         try refuseWhileTheIndexIsUnreadable(repository)
         if let refusal = license.refusalToCreate() { throw refusal }
         let summary = try repository.create(name: name, configuration: configuration)
@@ -1084,7 +1081,7 @@ final class AppModel: ObservableObject {
 
     /// Changes take effect the next time the profile is launched.
     func updateProfile(_ id: UUID, name: String, configuration: ProfileConfiguration) throws {
-        guard let repository else { return }
+        guard let repository else { throw CoreError.vaultNotFound }
         // The settings this edit is of. Settings that cannot be read stop the save (R1): the form
         // was opened without them, and saved, the profile would start without its proxy.
         let stored = try repository.loadConfiguration(id)
@@ -1111,14 +1108,8 @@ final class AppModel: ObservableObject {
     /// Writes the profile to `url`, encrypted with `password`. A running profile is stopped first,
     /// and anything a crash left unsealed is sealed: the export must hold the profile whole.
     func exportProfile(_ id: UUID, to url: URL, password: String) async throws -> ProfileTransfer.Manifest {
-        guard let manager, let repository else { throw CoreError.vaultNotFound }
-        if manager.isRunning(id) { try await manager.stop(id) }
-        try await manager.sealLeftovers(of: id)
-        return try await Task.detached(priority: .userInitiated) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            return try ProfileTransfer.export(id, from: repository, to: url, password: password)
-        }.value
+        guard let manager else { throw CoreError.vaultNotFound }
+        return try await manager.exportProfile(id, to: url, password: password)
     }
 
     /// What a profile export holds, opened with its password (nothing is imported).
@@ -2017,7 +2008,8 @@ final class AppModel: ObservableObject {
         }
         handler.onChange = { [weak self] in self?.refresh() }
         handler.createProfile = { [weak self] name, configuration in
-            try self?.createProfile(name: name, configuration: configuration)
+            guard let self, self.repository != nil else { return nil }
+            return try self.createProfile(name: name, configuration: configuration)
         }
         handler.savedScenario = { [weak self] name in
             let matching = self?.scenarios.scenarios.filter { $0.name == name } ?? []

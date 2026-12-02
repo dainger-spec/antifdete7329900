@@ -386,6 +386,38 @@ extension View {
     }
 }
 
+/// Edit notes as plain text. The hidden text sizes the field to the visible lines,
+/// including the empty line after Return. Longer notes scroll inside the editor.
+struct LumenNoteEditor: View {
+    @Binding var text: String
+    let label: String
+    let placeholder: String
+    var lines: ClosedRange<Int> = 3...8
+
+    var body: some View {
+        Text(verbatim: text + "\u{200B}")
+            .font(.lumenBody)
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: true)
+            .hidden()
+            .accessibilityHidden(true)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay {
+                TextEditor(text: $text)
+                    .font(.lumenBody)
+                    .scrollContentBackground(.hidden)
+                    .accessibilityLabel(label)
+            }
+            .lumenField(placeholder, isEmpty: text.isEmpty, height: nil)
+    }
+}
+
+extension String {
+    /// Preserve all paragraph breaks in a note that contains text.
+    var nonblankNote: String { allSatisfy(\.isWhitespace) ? "" : self }
+}
+
 private struct LumenField: ViewModifier {
     let height: CGFloat?
     let placeholder: String?

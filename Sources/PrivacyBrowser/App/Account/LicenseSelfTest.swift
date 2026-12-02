@@ -130,7 +130,7 @@ enum LicenseSelfTest {
         check("a typo in a key is caught before any request", AccountKeyInput.classify(String(keyText.dropLast()) + "U") == .typo
               && server.requests.isEmpty, "requests: \(server.requests)")
         license.useKey(key)
-        let activation = await license.activate(label: "", vault: nil)
+        let activation = await license.activate(label: "")
         check("a key connects this Mac (activation with the key in the body, no Authorization)",
               (try? activation.get()) != nil && license.mode == .full && license.record.signedInWith == .key
               && server.lastActivation?.hadAuthorization == false && server.lastActivation?.key == keyText,
@@ -232,7 +232,7 @@ enum LicenseSelfTest {
 
         server.serve = .expired
         let expired = freshLicense("expired").model
-        let expiredActivation = await expired.activate(label: "", vault: nil)
+        let expiredActivation = await expired.activate(label: "")
         let expiredGate = await gateRefuses(expired)
         check("an expired document (signed, for this Mac, its grace and period over) gives no work: export only, a profile does not open",
               expired.mode == .exportOnly && expiredGate,
@@ -240,7 +240,7 @@ enum LicenseSelfTest {
 
         server.serve = .forgedSignature
         let forged = freshLicense("forged").model
-        let forgedActivation = await forged.activate(label: "", vault: nil)
+        let forgedActivation = await forged.activate(label: "")
         let forgedGate = await gateRefuses(forged)
         check("a document under a forged signature is refused: this Mac is not connected, a profile does not open",
               refusedDocument(forgedActivation) == .badSignature && forged.mode == .notSignedIn && forgedGate,
@@ -248,7 +248,7 @@ enum LicenseSelfTest {
 
         server.serve = .otherMac
         let other = freshLicense("other-mac").model
-        let otherActivation = await other.activate(label: "", vault: nil)
+        let otherActivation = await other.activate(label: "")
         let otherGate = await gateRefuses(other)
         check("another Mac's document (signed, its machineID not this Mac's) is refused: not connected, a profile does not open",
               refusedDocument(otherActivation) == .wrongDevice && other.mode == .notSignedIn && otherGate,
@@ -258,7 +258,7 @@ enum LicenseSelfTest {
         // before the change (FULL, the profile opens), and is export-only after it.
         server.serve = .valid
         let (stored, folder) = freshLicense("changed-on-disk")
-        _ = await stored.activate(label: "", vault: nil)
+        _ = await stored.activate(label: "")
         let storedMode = stored.mode
         // Asked of the license alone: in FULL the gate would start the profile.
         let storedOpens = stored.refusalToOpen(profile.id) == nil
@@ -312,7 +312,7 @@ enum LicenseSelfTest {
             serverURL: serverURL, siteURL: configuration.siteURL, keys: configuration.keys, source: .environment))
         unkept.profilesHere = { [profile] in [profile] }
         unkept.useKey(key, remember: false)
-        let unkeptActivation = await unkept.activate(label: "", vault: nil)
+        let unkeptActivation = await unkept.activate(label: "")
         let heldAfterRequest = unkept.key != nil
         // A copy kept by an earlier sign-in, as a vault may hold one.
         let unkeptVault = try? MasterVault.create(in: unkeptFolder.appendingPathComponent("vault"), password: "license-check-unkept", iterations: 1_000)
@@ -354,7 +354,7 @@ enum LicenseSelfTest {
             return results
         }
         let (linker, linkerFolder) = freshLicense("email-and-new-key")
-        let linkerActivation = await linker.activate(label: "", vault: nil)
+        let linkerActivation = await linker.activate(label: "")
         guard (try? linkerActivation.get()) != nil,
               let linkerVault = try? MasterVault.create(in: linkerFolder.appendingPathComponent("vault"), password: "license-check-link", iterations: 1_000) else {
             check("a Mac connected with the key, its vault keeping it, to link an email from", false, "\(linkerActivation)")
@@ -364,7 +364,7 @@ enum LicenseSelfTest {
         // Another Mac of the license, its vault keeping the key too (the first license above talks to the
         // server's first port, gone since step 4).
         let (otherMac, otherMacFolder) = freshLicense("another-mac")
-        let otherMacActivation = await otherMac.activate(label: "", vault: nil)
+        let otherMacActivation = await otherMac.activate(label: "")
         let otherMacVault = try? MasterVault.create(in: otherMacFolder.appendingPathComponent("vault"), password: "license-check-other", iterations: 1_000)
         if let otherMacVault { otherMac.vaultOpened(otherMacVault) }
         let email = "person@example.com"
@@ -455,6 +455,92 @@ enum LicenseSelfTest {
             return (model, folder)
         }
 
+        let (interrupted, _) = person("interrupted-sign-in")
+        server.beforeNextReply = { interrupted.cancelSignIn() }
+        _ = await interrupted.signIn(email: "first@example.com", password: server.signInPassword)
+        check("leaving the password screen before the answer discards the session and password comparison",
+              interrupted.pendingSession == nil && !interrupted.isAccountPassword(server.signInPassword))
+
+        _ = await interrupted.signIn(email: server.codeEmail, password: server.signInPassword)
+        server.beforeNextReply = { interrupted.cancelSignIn() }
+        _ = await interrupted.confirmLogin(email: server.codeEmail, code: server.loginCode, challenge: ServerToken(server.challenge))
+        check("leaving the code screen before the answer cannot reopen the signed-in session",
+              interrupted.pendingSession == nil && !interrupted.isAccountPassword(server.signInPassword))
+
+        let (retrying, _) = person("activation-retry")
+        _ = await retrying.signIn(email: "retry@example.com", password: server.signInPassword)
+        server.dropNextReply = true
+        let lost = await retrying.activate(label: "Test Mac")
+        check("a lost activation response preserves the sign-in for a retry and leaves the Mac locally disconnected",
+              (try? lost.get()) == nil && !retrying.record.isSignedIn && retrying.pendingSession != nil)
+        let activationsBefore = server.requests.filter { $0 == "POST /v1/devices/activate" }.count
+        async let firstSubmit = retrying.activate(label: "Test Mac")
+        async let repeatedSubmit = retrying.activate(label: "Test Mac")
+        let retriedActivations = await [firstSubmit, repeatedSubmit]
+        let requests = server.requests.filter { $0 == "POST /v1/devices/activate" }.count - activationsBefore
+        check("two submissions while retrying connect the Mac with a single activation request",
+              requests == 1 && retriedActivations.contains { (try? $0.get()) != nil } && retrying.record.isSignedIn, "requests: \(requests)")
+
+        let (windows, windowFolder) = person("sign-in-windows")
+        let profilesWindow = UUID(), settingsWindow = UUID()
+        _ = await windows.signIn(email: server.codeEmail, password: server.signInPassword, flow: profilesWindow)
+        _ = await windows.signIn(email: "settings@example.com", password: server.signInPassword, flow: settingsWindow)
+        let beforeStale = server.requests.count
+        let staleCodeAnswer = await windows.confirmLogin(email: server.codeEmail, code: server.loginCode,
+                                                        challenge: ServerToken(server.challenge), flow: profilesWindow)
+        let staleActivation = await windows.activate(label: "Profiles window", flow: profilesWindow)
+        windows.cancelSignIn(flow: profilesWindow)
+        check("an old window cannot use or clear the current window's sign-in",
+              staleCodeAnswer == .signInEnded && (try? staleActivation.get()) == nil && server.requests.count == beforeStale
+                && windows.pendingSession != nil)
+        server.beforeNextReply = { windows.cancelSignIn(flow: settingsWindow) }
+        let committed = await windows.activate(label: "Settings window", flow: settingsWindow)
+        let reopened = fixtureModel(root: windowFolder, configuration: current)
+        check("a confirmed activation survives closing the window while the server is replying and reopening the app",
+              (try? committed.get()) != nil && reopened.record.isSignedIn && windows.isAccountPassword(server.signInPassword))
+        _ = await interrupted.signIn(email: "leaving@example.com", password: server.signInPassword, flow: settingsWindow)
+        server.beforeNextReply = { interrupted.cancelSignIn(flow: settingsWindow) }
+        server.dropNextReply = true
+        _ = await interrupted.activate(label: "Test Mac", flow: settingsWindow)
+        check("closing a failed activation forgets the pending credentials", !interrupted.record.isSignedIn
+                && interrupted.pendingSession == nil && !interrupted.isAccountPassword(server.signInPassword))
+
+        let (locking, lockFolder) = person("lock-during-activation")
+        do {
+            let temporaryVault = try MasterVault.create(in: lockFolder.appendingPathComponent("vault"), password: "qa-lock", iterations: 1_000)
+            locking.vaultOpened(temporaryVault)
+            _ = await locking.signIn(email: "lock@example.com", password: server.signInPassword, flow: settingsWindow)
+            server.beforeNextReply = { locking.vaultLocked() }
+            let activation = await locking.activate(label: "Test Mac", flow: settingsWindow)
+            let whileLocked = try AccountSessionVault.load(from: temporaryVault)
+            locking.vaultOpened(temporaryVault)
+            let afterUnlock = try AccountSessionVault.load(from: temporaryVault)
+            check("locking during activation defers saving the session until the vault actually opens again",
+                  (try? activation.get()) != nil && whileLocked == nil && afterUnlock?.token == ServerToken(server.sessionToken))
+        } catch { check("locking during activation", false, String(describing: error)) }
+
+        let (keyed, keyFolder) = person("cancel-key-entry")
+        if case .key(let activeKey) = AccountKeyInput.classify(server.currentKey) {
+            keyed.useKey(activeKey)
+            let connected = await keyed.activate(label: "Test Mac")
+            keyed.useKey(key, flow: profilesWindow)
+            keyed.cancelSignIn(flow: profilesWindow)
+            check("cancelling another key entry preserves the active account's original key",
+                  (try? connected.get()) != nil && activeKey != key && keyed.key == activeKey)
+            do {
+                let vault = try MasterVault.create(in: keyFolder.appendingPathComponent("vault"), password: "qa-lock", iterations: 1_000)
+                keyed.vaultOpened(vault)
+                let beforeLock = try AccountKeyVault.load(from: vault)
+                server.beforeNextReply = { keyed.vaultLocked() }
+                let outcome = await keyed.signOut()
+                let whileLocked = try AccountKeyVault.load(from: vault)
+                keyed.vaultOpened(vault)
+                let afterUnlock = try AccountKeyVault.load(from: vault)
+                check("locking during sign-out defers removing the kept key until the next unlock",
+                      outcome == .signedOut(confirmed: true) && beforeLock == activeKey && whileLocked == activeKey && afterUnlock == nil)
+            } catch { check("locking during sign-out", false, String(describing: error)) }
+        } else { check("active key test fixture", false) }
+
         let (coded, codedFolder) = person("sign-in-code")
         let asked = await coded.signIn(email: server.codeEmail, password: server.signInPassword)
         var shown: LoginCode?
@@ -466,7 +552,7 @@ enum LicenseSelfTest {
               "\(asked)")
         let wrongLoginCode = await coded.confirmLogin(email: server.codeEmail, code: "000000", challenge: shown?.challenge)
         let rightLoginCode = await coded.confirmLogin(email: server.codeEmail, code: server.loginCode, challenge: shown?.challenge)
-        let codedActivation = await coded.activate(label: "", vault: nil)
+        let codedActivation = await coded.activate(label: "")
         check("the letter's code signs in as a password would: a wrong one is refused (error.invalid_code), the right one gives the session,"
               + " which connects this Mac (with Authorization)",
               wrongLoginCode.map { LicenseText.error($0) } == L("contract.error.invalid_code") && rightLoginCode == nil
@@ -548,11 +634,11 @@ enum LicenseSelfTest {
         // cooldown it goes through (the control). The confirmation names the cooldown the activation gave.
         let consequences = LicenseText.signOutConsequences(cooldownSeconds: coded.record.unlinkCooldownSeconds)
         server.unlinkCooldown = true
-        let held = await coded.signOut(vault: nil)
+        let held = await coded.signOut()
         let stillIn = coded.mode == .full && coded.record.isSignedIn && coded.record.session?.sessionToken != nil
             && (try? AccountFile(directory: codedFolder).load())?.isSignedIn == true
         server.unlinkCooldown = false
-        let out = await coded.signOut(vault: nil)
+        let out = await coded.signOut()
         check("signing out under the unlink cooldown (429 unlink_cooldown → signout.cooldown) leaves this Mac signed in — token, document,"
               + " session, account.json — until the date it names; after the cooldown the sign-out goes through (the control); signout.consequences"
               + " names the cooldown the activation gave (7 days)",
@@ -567,13 +653,13 @@ enum LicenseSelfTest {
         if let currentKey = AccountKey(typed: newKeyText) {
             let (lockedOut, lockedOutFolder) = person("signed-out-while-locked")
             lockedOut.useKey(currentKey)
-            let connected = await lockedOut.activate(label: "", vault: nil)
+            let connected = await lockedOut.activate(label: "")
             let lockedOutVault = try? MasterVault.create(in: lockedOutFolder.appendingPathComponent("vault"),
                                                          password: "license-check-locked-out", iterations: 1_000)
             if let lockedOutVault { lockedOut.vaultOpened(lockedOutVault) }
             let keptWhileIn = lockedOutVault.map { (try? AccountKeyVault.load(from: $0)) == currentKey } == true
             lockedOut.vaultLocked()
-            let out = await lockedOut.signOut(vault: nil)
+            let out = await lockedOut.signOut()
             let keptWhileLocked = lockedOutVault.map { (try? AccountKeyVault.load(from: $0)) == currentKey } == true
             if let lockedOutVault { lockedOut.vaultOpened(lockedOutVault) }
             let keptAfterUnlock = lockedOutVault.flatMap { try? AccountKeyVault.load(from: $0) } != nil
@@ -585,7 +671,7 @@ enum LicenseSelfTest {
 
             let (revokedOpen, revokedFolder) = person("signed-out-by-the-server")
             revokedOpen.useKey(currentKey)
-            let revokedConnected = await revokedOpen.activate(label: "", vault: nil)
+            let revokedConnected = await revokedOpen.activate(label: "")
             let revokedVault = try? MasterVault.create(in: revokedFolder.appendingPathComponent("vault"),
                                                        password: "license-check-revoked", iterations: 1_000)
             if let revokedVault { revokedOpen.vaultOpened(revokedVault) }
@@ -608,7 +694,7 @@ enum LicenseSelfTest {
         if let currentKey = AccountKey(typed: newKeyText) {
             let (offline, offlineFolder) = person("key-replaced-not-reconnected")
             offline.useKey(currentKey)
-            let connected = await offline.activate(label: "", vault: nil)
+            let connected = await offline.activate(label: "")
             _ = await offline.linkEmail(typedKey: nil, purchaseCode: code, email: "second@example.com", password: "a long password 3")
             let linked = await offline.confirmEmail(typedKey: nil, email: "second@example.com", code: server.emailCode)
             let linkedBefore = offline.record.emailLinked == true && offline.record.session?.sessionToken != nil
@@ -671,7 +757,7 @@ enum LicenseSelfTest {
             exit(2)
         }
         license.useKey(key)
-        let activation = await license.activate(label: "", vault: nil)
+        let activation = await license.activate(label: "")
         guard (try? activation.get()) != nil, license.mode == .full,
               let vault = try? MasterVault.create(in: root.appendingPathComponent("vault"), password: "key-crash", iterations: 1_000) else {
             print("KEY-CRASH FAIL the key did not sign in: \(activation)")
@@ -841,6 +927,10 @@ final class FakeAccountServer {
         return Request(method: String(start[0]), path: String(start[1]), headers: headers, body: Data(body.prefix(length)))
     }
 
+    /// Run after the server processed its next JSON request, before the client receives the answer.
+    var beforeNextReply: (() -> Void)?
+    var dropNextReply = false
+
     private func answer(_ request: Request, on connection: NWConnection) {
         requests.append("\(request.method) \(request.path)")
         bodies.append(request.body)
@@ -944,6 +1034,14 @@ final class FakeAccountServer {
         default:
             status = 404
             body = ["error": ["code": "not_found", "message": "no such address"]]
+        }
+        let beforeReply = beforeNextReply
+        beforeNextReply = nil
+        beforeReply?()
+        if dropNextReply {
+            dropNextReply = false
+            connection.cancel()
+            return
         }
         // A 204 has no body.
         let json = status == 204 ? Data() : (try? JSONSerialization.data(withJSONObject: body)) ?? Data()

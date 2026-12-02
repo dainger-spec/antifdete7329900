@@ -91,17 +91,24 @@ public enum EncryptedDirectoryArchive {
 
     /// Variant where the destination of each root is decided when the root is first
     /// encountered in the (already authenticated) chunk stream.
+    /// For a multi-root restore, `installationMarker` records which directories belong to
+    /// this restore before the first rename. A caller recovering from process death can
+    /// discard those copies and retry from the untouched archive.
     @discardableResult
-    public static func unseal(from archiveURL: URL, key: SymmetricKey,
+    public static func unseal(from archiveURL: URL, key: SymmetricKey, installationMarker: URL? = nil,
                               resolveDestination: (String) throws -> URL) throws -> Stats {
         final class Staging {
             var roots: [String: (staged: URL, destination: URL)] = [:]
+            var destinations = Set<String>()
         }
         let staging = Staging()
         let stagedRoot: (String) throws -> URL = { label in
             if let existing = staging.roots[label] { return existing.staged }
             try validateComponent(label)
             let destination = try resolveDestination(label)
+            guard staging.destinations.insert(destination.standardizedFileURL.path).inserted else {
+                throw CoreError.corruptData("multiple archive roots resolve to the same directory")
+            }
             if FileManager.default.fileExists(atPath: destination.path) {
                 throw CoreError.io("unseal destination for '\(label)' already exists: \(destination.path)")
             }
@@ -110,7 +117,9 @@ public enum EncryptedDirectoryArchive {
             staging.roots[label] = (staged, destination)
             return staged
         }
-        let cleanupStaging = { for root in staging.roots.values { try? FileManager.default.removeItem(at: root.staged) } }
+        defer {
+            for root in staging.roots.values { try? FileManager.default.removeItem(at: root.staged) }
+        }
 
         var stats = Stats()
         do {
@@ -156,16 +165,118 @@ public enum EncryptedDirectoryArchive {
                 }
             }
             try reader.finish()
-        } catch {
-            cleanupStaging()
-            throw error
         }
 
-        // Everything authenticated: move staged roots into place.
-        for root in staging.roots.values where FileManager.default.fileExists(atPath: root.staged.path) {
-            try SecureFile.replace(root.destination, with: root.staged)
+        let roots = try staging.roots.sorted { $0.key < $1.key }.map { label, paths in
+            guard let id = try DirectoryIdentity.read(paths.staged) else { throw CoreError.io("missing staged archive root") }
+            return (label: label, paths: paths, id: id)
+        }
+        let marker = roots.count > 1 ? installationMarker : nil
+        let record = InstallationRecord(transaction: UUID(), labels: roots.map(\.label))
+        if let marker {
+            for root in roots {
+                let tag = root.paths.staged.appendingPathComponent(record.tag)
+                guard try SecureFile.createNew(Data(), at: tag) else { throw CoreError.io("archive restore tag already exists") }
+            }
+            guard try SecureFile.createNew(JSONEncoder().encode(record), at: marker) else {
+                throw CoreError.io("previous archive installation is still pending")
+            }
+        }
+        var installed = 0
+        do {
+            for root in roots {
+                try moveDirectory(root.paths.staged, to: root.paths.destination)
+                installed += 1
+            }
+            if let marker {
+                // All copies are installed and no store has opened them. An empty marker
+                // already means the whole archive is authoritative. Commit that state before
+                // removing the tags so recovery works even after a second interruption.
+                try Data().write(to: marker, options: .atomic)
+                for root in roots { try FileManager.default.removeItem(at: root.paths.destination.appendingPathComponent(record.tag)) }
+                try FileManager.default.removeItem(at: marker)
+            }
+        } catch {
+            // Leave the on-disk record for recovery, including if cleanup itself fails.
+            for root in roots.prefix(installed).reversed() {
+                try? root.id.removeCopy(at: root.paths.destination)
+            }
+            throw error
         }
         return stats
+    }
+
+    /// Both paths share a parent. Never replace a directory that appeared during extraction.
+    private static func moveDirectory(_ source: URL, to destination: URL) throws {
+        #if canImport(Darwin)
+        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw CoreError.io("move archive directory failed: errno \(errno)")
+        }
+        #else
+        try FileManager.default.moveItem(at: source, to: destination)
+        #endif
+    }
+
+    /// Retire the whole directory before deleting any children. An interrupted deletion can
+    /// then be retried by the staging sweep even if it already removed the ownership tag.
+    private static func discardInstalledDirectory(_ directory: URL) throws {
+        let staged = stagingDirectory(for: directory)
+        try moveDirectory(directory, to: staged)
+        try FileManager.default.removeItem(at: staged)
+    }
+
+    private struct InstallationRecord: Codable {
+        let transaction: UUID
+        let labels: [String]
+        var tag: String { ".lumen-unseal-" + transaction.uuidString }
+    }
+
+    private struct DirectoryIdentity: Equatable {
+        let device: UInt64
+        let inode: UInt64
+
+        static func read(_ directory: URL) throws -> Self? {
+            var info = stat()
+            guard lstat(directory.path, &info) == 0 else {
+                if errno == ENOENT { return nil }
+                throw CoreError.io("stat archive directory failed: errno \(errno)")
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw CoreError.io("archive root is not a directory") }
+            return Self(device: UInt64(truncatingIfNeeded: info.st_dev), inode: UInt64(info.st_ino))
+        }
+
+        func removeCopy(at directory: URL) throws {
+            guard let existing = try Self.read(directory) else { return }
+            guard existing == self else { throw CoreError.io("a different directory occupies an archive destination") }
+            try discardInstalledDirectory(directory)
+        }
+    }
+
+    /// Removes only directories published by the interrupted restore. Labels go through the
+    /// caller's normal destination validation. An unrelated occupant needs to be kept.
+    public static func discardInterruptedInstallation(record: Data, from archive: URL, key: SymmetricKey,
+                                                       resolveDestination: (String) throws -> URL) throws {
+        let receipt = try JSONDecoder().decode(InstallationRecord.self, from: record)
+        // The surviving copy may be the only readable one if the archive was lost or damaged
+        // after the interruption. Authenticate all its chunks before removing any directory.
+        let labels = try labels(in: archive, key: key)
+        guard receipt.labels.count > 1, Set(receipt.labels) == Set(labels) else {
+            throw CoreError.corruptData("archive roots differ from the interrupted installation")
+        }
+        var installed: [URL] = []
+        for label in labels {
+            let directory = try resolveDestination(label)
+            guard try DirectoryIdentity.read(directory) != nil else { continue }
+            // The manager may have sealed and restored the helper's entire home in between.
+            // The tag travels with those files even when the directory's inode has changed.
+            var info = stat()
+            guard lstat(directory.appendingPathComponent(receipt.tag).path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_size == 0 else {
+                throw CoreError.io("a different directory occupies an interrupted archive destination")
+            }
+            installed.append(directory)
+        }
+        for directory in installed { try discardInstalledDirectory(directory) }
     }
 
     // MARK: What an unseal that never finished left
@@ -197,7 +308,8 @@ public enum EncryptedDirectoryArchive {
     /// Returns how many were removed, and how many could not be.
     @discardableResult
     public static func removeStagingLeftovers(below directories: [URL], depth: Int,
-                                              destinationNamed name: String? = nil) -> (removed: Int, failed: Int) {
+                                              destinationNamed name: String? = nil,
+                                              remove: ((URL, String) throws -> Bool)? = nil) -> (removed: Int, failed: Int) {
         var removed = 0, failed = 0
         func walk(_ directory: URL, level: Int) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
@@ -208,7 +320,11 @@ public enum EncryptedDirectoryArchive {
                 if let destination = stagedDestinationName(entry) {
                     if let name, destination.caseInsensitiveCompare(name) != .orderedSame { continue }
                     do {
-                        try FileManager.default.removeItem(at: child)
+                        if let remove {
+                            guard try remove(child, destination) else { continue }
+                        } else {
+                            try FileManager.default.removeItem(at: child)
+                        }
                         removed += 1
                     } catch {
                         failed += 1
@@ -383,10 +499,7 @@ public enum EncryptedDirectoryArchive {
     /// The root labels an archive holds, read and authenticated to its end (nothing is written).
     public static func labels(in archiveURL: URL, offset: UInt64 = 0, key: SymmetricKey) throws -> [String] {
         var labels: [String] = []
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(".pb-labels-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        _ = try transcode(sources: [TranscodeSource(url: archiveURL, offset: offset, key: key)],
-                          to: [TranscodeDestination(url: scratch, key: SymmetricKey(size: .bits256))]) { _, label in
+        _ = try transcode(sources: [TranscodeSource(url: archiveURL, offset: offset, key: key)], to: []) { _, label in
             labels.append(label)
             return nil
         }

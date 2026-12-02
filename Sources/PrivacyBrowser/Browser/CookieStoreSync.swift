@@ -8,7 +8,7 @@ import WebKit
 /// at stop, and applies the document at launch, before the first page loads.
 @MainActor
 enum CookieStoreSync {
-    /// The store's persistent cookies. Session cookies never sync: they end with the run.
+    /// The store's persistent cookies. Session cookies stay on the originating Mac.
     static func persistentCookies(in store: WKHTTPCookieStore) async -> [ImportedCookie] {
         await allCookies(in: store).compactMap(cookie(from:))
     }

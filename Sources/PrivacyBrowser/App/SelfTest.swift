@@ -4,6 +4,7 @@ import CryptoKit
 import Darwin
 import Network
 import NetworkGuardCore
+import SwiftUI
 import TunnelCore
 import TunnelTransport
 import os
@@ -347,11 +348,15 @@ final class SelfTest {
         await group("device generations") { try await deviceGenerations(repository) }
         await group("fingerprint surface") { try await fingerprintSurface(repository) }
         await group("recovery sealing") { try await recoverySealing(repository) }
-        await group("format policy") { try formatPolicy(repository) }
+        await group("Safari home seal responsiveness") { try await safariHomeSealResponsiveness(repository) }
+        await group("Safari home ownership") { try await safariHomeOwnership(repository) }
+        await group("competing Safari managers") { try await competingSafariManagers(repository) }
+        await group("format policy") { try await formatPolicy(repository) }
         await group("unreadable settings") { try await unreadableSettings(repository) }
+        await group("interrupted WebKit restore") { try await interruptedWebKitRestore(repository) }
         await group("unseal leftovers") { try await unsealLeftovers(repository) }
         await group("kept deleted profiles") { try await keptDeletedProfiles(repository) }
-        await group("Safari's home: a restore that fails") { try safariHomeRestoreFailure(repository) }
+        await group("Safari's home: a restore that fails") { try await safariHomeRestoreFailure(repository) }
         await group("a seal whose deletion stops part-way") { try await sealWithAFailedDeletion(repository) }
         await group("earlier versions' Safari keys") { earlierVersionsSafariKeys() }
         await group("update gate") { try updateGate(repository) }
@@ -366,7 +371,10 @@ final class SelfTest {
         await group("unlocking with Touch ID") {
             for result in TouchIDChecks.run() { touchIDVerdict(result) }
         }
-        await group("editor labels") { try editorLabels() }
+        await group("editor labels") {
+            try editorLabels()
+            try await checkNoteKeyboard(repository)
+        }
         await group("window sizes") { try await windowSizes(repository) }
         await group("named Safari version") { try await namedSafariVersion(repository) }
         await group("two engines: said once for each pair") { enginesWarningOnce() }
@@ -415,6 +423,9 @@ final class SelfTest {
         await group("password AutoFill") { try await passwordAutoFill(repository) }
         await group("cookie import") { try await cookieImport(repository) }
         await group("session cookies after a stop") { try await sessionCookieAfterStop(repository) }
+        await group("local cookie handoff") { try await localCookieHandoff(repository) }
+        await group("Safari site session") { try await safariSiteSession(repository) }
+        await group("cookie scan responsiveness") { try await cookieScanResponsiveness() }
         await group("cookie recovery") { try await cookieRecovery(repository) }
         await group("profile transfer") { try await profileTransfer(repository) }
         await group("automation API") { try await automationAPI(repository) }
@@ -429,6 +440,97 @@ final class SelfTest {
         await group("WebRTC through the proxy") { try await webRTCThroughTheProxy(repository) }
         await group("keychain between profiles") { try await keychainBetweenProfiles(repository) }
         await group("Safari's app-link banner tracker") { try await safariAppLinkTracker(repository) }
+        await group("VM disk measurement") {
+            let library = VMLibrary(vaultDirectory: root)
+            let named = VMProfile(name: "Disk measurement", proxy: nil) // l10n: not text
+            let orphan = UUID()
+            for id in [named.id, orphan] {
+                let dir = library.machineDirectory(for: id)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try Data(repeating: 0x51, count: 65536).write(to: dir.appendingPathComponent("sample"))
+            }
+            let center = VMCenter(vault: repository.vault, library: library) { _ in }
+            // The initial reading sees two orphans. Change the list before it can publish.
+            try center.save(named)
+            for _ in 0..<12 { center.measureDisk() }
+            let deadline = Date().addingTimeInterval(5)
+            while center.diskUsage[named.id] == nil && Date() < deadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            check("VM disk measurement: only the unreferenced folder is a leftover after concurrent requests",
+                  center.diskUsage[named.id] != nil && Set(center.leftovers.keys) == [orphan])
+        }
+        await group("VM startup and installation recovery") {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-recovery-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
+            let library = VMLibrary(vaultDirectory: root)
+            let profile = VMProfile(name: "Sleeping", proxy: nil)
+            try VMProfiles(profiles: [profile]).save(to: vault)
+            let files = library.machine(for: profile.id)
+            let manager = FileManager.default
+            try manager.createDirectory(at: files.share, withIntermediateDirectories: true)
+            try Data([1]).write(to: files.state)
+            try Data([1]).write(to: files.stateInfo)
+            try Data("LUMEN_MACOS_VERSION=27.2.1\n".utf8).write(to: files.status)
+            let center = VMCenter(vault: vault, library: library) { _ in }
+            let deadline = Date().addingTimeInterval(5)
+            while center.guests[profile.id] == nil && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            check("VM startup: the existing guest and its saved state appear after unlocking",
+                  center.guests[profile.id]?.systemVersion == "27.2.1" && center.asleep.contains(profile.id))
+            if VMCenter.availability == .available {
+                try manager.createDirectory(at: library.downloadsDirectory, withIntermediateDirectories: true)
+                try Data([0]).write(to: library.restoreImageURL)
+                center.continueSetup()
+                try manager.createDirectory(at: library.baseDirectory, withIntermediateDirectories: true)
+                try Data([1]).write(to: library.base.disk)
+                center.cancelInstallation()
+                center.continueSetup()
+                check("VM cancellation: the installer still owns its files until it has ended",
+                      center.hasRunning && manager.fileExists(atPath: library.base.disk.path))
+                let end = Date().addingTimeInterval(15)
+                while center.activity != nil && Date() < end { try await Task.sleep(for: .milliseconds(30)) }
+                check("VM cancellation: only the incomplete base goes, the image and other guest remain",
+                      center.activity == nil && !center.hasRunning && center.setup == .downloaded &&
+                          center.setupError == nil && !manager.fileExists(atPath: library.base.disk.path) && files.hasSavedState)
+            }
+        }
+        await group("VM cancelled launch") { try await cancelledVMStart() }
+        await group("VM ownership") {
+            let name = "VM ownership: a refused launch and removal preserve the other process's files and profile"
+            guard VMCenter.availability == .available else {
+                skip(name, "needs a VM-enabled build on a physical Apple Silicon Mac", .machine)
+                return
+            }
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-owner-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
+            let library = VMLibrary(vaultDirectory: root)
+            let profile = VMProfile(name: "Owner", proxy: nil, localeFollowsConnection: false)
+            try VMProfiles(profiles: [profile]).save(to: vault)
+            let files = library.machine(for: profile.id)
+            try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
+            let rootAccess = try VMMachineAccess(directory: library.root, shared: true)
+            let guestAccess = try files.claim()
+            defer { withExtendedLifetime((rootAccess, guestAccess)) {} }
+            let marker = files.share.appendingPathComponent("lumen-clipboard")
+            let kept = [files.disk, files.auxiliaryStorage, files.hardwareModel, files.machineIdentifier,
+                        files.state, files.stateInfo, files.settings, marker]
+            for file in kept { try Data(file.lastPathComponent.utf8).write(to: file) }
+            let center = VMCenter(vault: vault, library: library) { _ in }
+            center.start(profile.id)
+            let ended = await waitUntil(timeout: 12) { center.problems[profile.id] != nil && !center.hasRunning }
+            let refusedLaunch = center.problems[profile.id] == .keyed("vm.failure.inUse")
+            center.startAnewBecauseThePersonAsked(profile.id)
+            var refusedDeletion = false, refusedLibraryRemoval = false
+            do { try center.deleteMachineBecauseThePersonAsked(profile.id) } catch VMCenter.Refusal.machineRunning { refusedDeletion = true }
+            do { try center.deleteEverythingBecauseThePersonAsked() } catch VMCenter.Refusal.busy { refusedLibraryRemoval = true }
+            let savedList = try VMProfiles.load(from: vault)
+            check(name, ended && refusedLaunch && refusedDeletion && refusedLibraryRemoval &&
+                  center.list.profile(profile.id) != nil && savedList.profile(profile.id) != nil &&
+                  kept.allSatisfy { (try? Data(contentsOf: $0)) == Data($0.lastPathComponent.utf8) },
+                  "launch refused \(refusedLaunch), deletion refused \(refusedDeletion), library removal refused \(refusedLibraryRemoval)")
+        }
         // The license: signed in with a key against a server played on the loopback; where the key
         // is not (account.json, the defaults, the diagnostics); without the server; revoked.
         await group("licensing") {
@@ -446,6 +548,7 @@ final class SelfTest {
         await group("languages per profile") { try await languagesPerProfile(repository) }
         await group("a direct connection is an exit") { try await directConnectionIsAnExit(repository) }
         await group("lock during launch") { try await lockDuringLaunch(repository) }
+        await group("lock during Safari home restore") { try await lockDuringSafariHomeRestore(repository) }
         await group("quit") { try await quitFromFocusedPage(repository) }
         await group("forced seal") { try await forcedSealAtQuit(repository) }
     }
@@ -453,6 +556,68 @@ final class SelfTest {
     /// One group of checks: an error it throws, which none of its checks expected, fails the group
     /// by name with the error, and the self-test goes on. With `PB_SELFTEST_ONLY` set (group names,
     /// comma-separated), only those groups run: a measurement of one (scripts/aia_variants.py).
+    private func cancelledVMStart() async throws {
+        let name = "VM startup: Stop cancels the lookup and an immediate retry keeps its own connection"
+        guard VMCenter.availability == .available,
+              let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
+            skip(name, "needs the VM helper and local test proxy", .machine)
+            return
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-cancel-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
+        let library = VMLibrary(vaultDirectory: root)
+        let center = VMCenter(vault: vault, library: library) { _ in }
+        let previousServices = ProxyGeoLookup.services
+        defer { ProxyGeoLookup.services = previousServices }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let loopback = "http://127.0.0.1:\(port)"
+
+        for proxy in [nil, ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port)] {
+            let profile = VMProfile(name: "Test VM", proxy: proxy)
+            try center.save(profile)
+            let files = library.machine(for: profile.id)
+            try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+            for file in [files.disk, files.hardwareModel, files.machineIdentifier, files.auxiliaryStorage] {
+                try Data([0]).write(to: file)
+            }
+            let run = UUID().uuidString.prefix(8).lowercased()
+            let logURL = URL(string: loopback + "/pb-leak/log.json?run=" + run)!
+            func observed(_ predicate: ([String]) -> Bool) async throws -> Bool {
+                let deadline = ContinuousClock.now + .seconds(2)
+                repeat {
+                    let (data, _) = try await session.data(from: logURL)
+                    let log = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    let paths = (log?["targets"] as? [[String: Any]])?.compactMap { $0["path"] as? String } ?? []
+                    if predicate(paths) { return true }
+                    try await Task.sleep(for: .milliseconds(50))
+                } while ContinuousClock.now < deadline
+                return false
+            }
+            func start(hold: String) -> String {
+                let path = "/pb-geo.json?run=\(run)&hold=\(hold)&delay=20"
+                let host = proxy == nil ? loopback : "http://geo.selftest.invalid"
+                ProxyGeoLookup.services = [.init(url: URL(string: host + path)!, timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+                center.start(profile.id)
+                return path
+            }
+            let first = start(hold: "headers")
+            let started = try await observed { $0.contains(first) }
+            center.stop(profile.id)
+            let second = start(hold: "body")
+            let retryStarted = try await observed { $0.contains(second) }
+            let firstClosed = try await observed { $0.contains("client closed while waiting for headers: " + first) }
+            let retryActive = center.running[profile.id]?.phase == .checkingProxy
+            await center.stopAll()
+            let retryClosed = try await observed { $0.contains("client closed while waiting for body: " + second) }
+            let kind = proxy == nil ? "direct" : "HTTP proxy"
+            check(name + " (" + kind + ")", started && retryStarted && firstClosed && retryActive && retryClosed &&
+                  center.running.isEmpty && !center.hasRunning && center.problems[profile.id] == nil,
+                  "started \(started), retry started \(retryStarted), stopped socket closed \(firstClosed), retry active \(retryActive), retry socket closed \(retryClosed)")
+        }
+    }
+
     private func group(_ name: String, _ body: () async throws -> Void) async {
         if var filter = remainingGroupFilter {
             // Some group names themselves contain commas. Match the full name at its boundaries.
@@ -2824,6 +2989,14 @@ final class SelfTest {
         check("restore tabs: the next start opens them again, the same tab shown",
               opened && shown == one, "\(reopened?.tabs.compactMap(\.url) ?? []) shown \(shown?.absoluteString ?? "none")")
 
+        reopened?.addTab(url: nil, afterSelected: false)
+        reopened?.closeTab(at: 0)
+        reopened?.closeTab(at: 0)
+        try await manager.stop(profile.id)
+        let afterClosing = try repository.openTabs(for: profile.id)
+        check("restore tabs: a remaining empty tab does not resurrect two deliberately closed tabs", afterClosing == nil)
+        _ = try await browseAndStop(profile.id)
+        try await manager.launch(profile.id)
         BrowsingPreferences.current.restoreTabs = false
         try await manager.stop(profile.id)
         let forgotten = try repository.openTabs(for: profile.id) == nil
@@ -2835,6 +3008,12 @@ final class SelfTest {
         check("restore tabs: an ephemeral profile never keeps its tabs", ephemeralBrowsed && ephemeralKept == nil,
               String(describing: ephemeralKept?.windows))
 
+        let withoutHistory = try repository.create(name: "No history", configuration: ProfileConfiguration(
+            proxy: proxy, historyEnabled: false, matchProxyLocation: false))
+        let browsedWithoutHistory = try await browseAndStop(withoutHistory.id)
+        let withoutHistoryTabs = try repository.openTabs(for: withoutHistory.id)
+        check("restore tabs: a profile with history off never saves its tabs", browsedWithoutHistory && withoutHistoryTabs == nil)
+        try await manager.deleteBecauseThePersonAsked(withoutHistory.id)
         await manager.shutDown()
         try repository.delete(profile.id)
         try repository.delete(ephemeral.id)
@@ -4210,7 +4389,7 @@ final class SelfTest {
     /// Safari's home archive written by a newer version: refused as one, with no home left behind
     /// — an empty one would be sealed over the archive at the next stop or unlock — and the seals
     /// that follow leave the archive as it was. (The rules for every file: FormatPolicyTests.)
-    private func formatPolicy(_ repository: ProfileRepository) throws {
+    private func formatPolicy(_ repository: ProfileRepository) async throws {
         let profile = try repository.create(name: "Newer archive", configuration: ProfileConfiguration())
         defer { try? repository.delete(profile.id) }
         let key = try repository.profileKey(for: profile.id)
@@ -4230,7 +4409,7 @@ final class SelfTest {
         for leftover in [false, true] {
             if leftover { try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true) }
             var refusal: Error?
-            do { try homes.prepareForLaunch(profileID: profile.id, key: key) } catch { refusal = error }
+            do { try await homes.prepareForLaunch(profileID: profile.id, key: key) } catch { refusal = error }
             var refusedAsNewer = false
             if case .newerFormat? = refusal as? CoreError { refusedAsNewer = true }
             let when = leftover ? "after an empty home was left" : "at a first launch"
@@ -4238,7 +4417,7 @@ final class SelfTest {
                   String(describing: refusal))
             check("format policy: the refused archive leaves no home to be sealed over it, \(when)",
                   !FileManager.default.fileExists(atPath: home.path))
-            try? homes.seal(profileID: profile.id, key: key) // what a stop, or the recovery at unlock, does next
+            try? await homes.seal(profileID: profile.id, key: key) // what a stop, or the recovery at unlock, does next
             check("format policy: the newer version's archive is as it was, \(when)", (try? Data(contentsOf: archive)) == newer)
         }
         // Even with a home there, nothing is sealed over the archive. (A home with a file in it: one
@@ -4246,7 +4425,7 @@ final class SelfTest {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try Data("history".utf8).write(to: home.appendingPathComponent("History.db"))
         var sealRefusal: Error?
-        do { try homes.seal(profileID: profile.id, key: key) } catch { sealRefusal = error }
+        do { try await homes.seal(profileID: profile.id, key: key) } catch { sealRefusal = error }
         var sealRefusedAsNewer = false
         if case .newerFormat? = sealRefusal as? CoreError { sealRefusedAsNewer = true }
         check("format policy: a home is not sealed over a newer version's archive",
@@ -4394,7 +4573,7 @@ final class SelfTest {
     /// fails and leaves no home, and the seals that follow (a stop, the recovery at unlock) keep the
     /// archive as it was. Before, the failed restore left an empty home and the next unlock sealed
     /// it over the archive. A home without a file is never sealed over an archive either.
-    private func safariHomeRestoreFailure(_ repository: ProfileRepository) throws {
+    private func safariHomeRestoreFailure(_ repository: ProfileRepository) async throws {
         let profile = try repository.create(name: "Damaged archive", configuration: ProfileConfiguration())
         defer { try? repository.delete(profile.id) }
         let key = try repository.profileKey(for: profile.id)
@@ -4416,12 +4595,12 @@ final class SelfTest {
         for leftover in [false, true] {
             if leftover { try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true) }
             var refusal: Error?
-            do { try homes.prepareForLaunch(profileID: profile.id, key: key) } catch { refusal = error }
+            do { try await homes.prepareForLaunch(profileID: profile.id, key: key) } catch { refusal = error }
             let when = leftover ? "after an empty home was left" : "at a first launch"
             check("Safari's home: an archive that cannot be restored fails the launch, \(when)", refusal != nil)
             check("Safari's home: a restore that failed leaves no home to be sealed over the archive, \(when)",
                   !FileManager.default.fileExists(atPath: home.path))
-            try? homes.seal(profileID: profile.id, key: key) // what a stop, or the recovery at unlock, does next
+            try? await homes.seal(profileID: profile.id, key: key) // what a stop, or the recovery at unlock, does next
             check("Safari's home: the archive is as it was after the seal that follows, \(when)",
                   (try? Data(contentsOf: archive)) == damaged)
         }
@@ -4430,19 +4609,128 @@ final class SelfTest {
         // it restores whole.
         try good.write(to: archive)
         try FileManager.default.createDirectory(at: history.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try homes.seal(profileID: profile.id, key: key)
+        try await homes.seal(profileID: profile.id, key: key)
         check("Safari's home: a home without a file is not sealed over the archive",
               (try? Data(contentsOf: archive)) == good && !FileManager.default.fileExists(atPath: home.path))
-        try homes.prepareForLaunch(profileID: profile.id, key: key)
+        try await homes.prepareForLaunch(profileID: profile.id, key: key)
         check("Safari's home: the archive kept restores whole", (try? Data(contentsOf: history)) == Data("history".utf8))
         // A home with files in it is sealed as before.
         try Data("history 2".utf8).write(to: history)
-        try homes.seal(profileID: profile.id, key: key)
+        try await homes.seal(profileID: profile.id, key: key)
         check("Safari's home: a home with files is sealed as before",
               (try? Data(contentsOf: archive)) != good && !FileManager.default.fileExists(atPath: home.path))
-        try homes.prepareForLaunch(profileID: profile.id, key: key)
+        try await homes.prepareForLaunch(profileID: profile.id, key: key)
         check("Safari's home: and restored as before", (try? Data(contentsOf: history)) == Data("history 2".utf8))
         try? FileManager.default.removeItem(at: home)
+    }
+
+    /// The disk state between the first and second directory rename of a WebKit restore.
+    /// Exercise both callers that used to accept the first directory as the complete store.
+    private func interruptedWebKitRestore(_ repository: ProfileRepository) async throws {
+        let files = FileManager.default
+        let profile = try repository.create(name: "Interrupted WebKit restore", configuration: ProfileConfiguration())
+        defer { try? repository.delete(profile.id) }
+        let key = try repository.profileKey(for: profile.id)
+        let vault = WebDataStoreVault(repository: repository)
+        let layout = WebDataStoreVault.layout
+        let storeLabel = "WebKit|WebsiteDataStore|\(profile.id.uuidString)"
+        let cacheLabel = "Caches|WebKit|WebsiteDataStore|\(profile.id.uuidString)"
+        let store = try layout.destination(forLabel: storeLabel, profileID: profile.id)
+        let cache = try layout.destination(forLabel: cacheLabel, profileID: profile.id)
+        let staged = store.deletingLastPathComponent().appendingPathComponent(".\(store.lastPathComponent).unseal-\(UUID().uuidString)")
+        defer { for url in [store, cache, staged] { try? files.removeItem(at: url) } }
+        let roots = [storeLabel: store, cacheLabel: cache]
+        let archive = repository.webDataArchiveURL(for: profile.id)
+        let marker = vault.forcedSealMarkerURL(for: profile.id)
+        let token = Data(UUID().uuidString.utf8)
+        for directory in roots.values {
+            try SecureFile.ensureDirectory(directory)
+            try token.write(to: directory.appendingPathComponent("last-write"))
+        }
+        try EncryptedDirectoryArchive.seal(roots: roots, to: archive, key: key)
+        let original = try Data(contentsOf: archive)
+
+        func interruptInstallation() throws {
+            try files.moveItem(at: store, to: staged)
+            let transaction = UUID().uuidString
+            for directory in [cache, staged] {
+                try Data().write(to: directory.appendingPathComponent(".lumen-unseal-" + transaction))
+            }
+            let record: [String: Any] = ["transaction": transaction, "labels": [storeLabel, cacheLabel]]
+            try SecureFile.write(JSONSerialization.data(withJSONObject: record), to: marker)
+            _ = AppEnvironment.removeUnsealLeftovers(vault: repository.root, of: profile.id)
+        }
+        func complete() -> Bool {
+            roots.values.allSatisfy { (try? Data(contentsOf: $0.appendingPathComponent("last-write"))) == token }
+        }
+
+        try interruptInstallation()
+        let parked = archive.appendingPathExtension("test")
+        try files.moveItem(at: archive, to: parked)
+        var refused = false
+        do { _ = try await vault.prepareForLaunch(profileID: profile.id, key: key) } catch { refused = true }
+        check("interrupted WebKit restore: a missing archive leaves the surviving copy and marker intact",
+              refused && files.fileExists(atPath: marker.path) && (try? Data(contentsOf: cache.appendingPathComponent("last-write"))) == token)
+        try files.moveItem(at: parked, to: archive)
+
+        var damaged = original
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: archive)
+        refused = false
+        do { _ = try await vault.prepareForLaunch(profileID: profile.id, key: key) } catch { refused = true }
+        check("interrupted WebKit restore: a damaged archive leaves the surviving copy and marker intact",
+              refused && files.fileExists(atPath: marker.path) && (try? Data(contentsOf: cache.appendingPathComponent("last-write"))) == token)
+        try original.write(to: archive)
+
+        // A different directory recreated at the same path must not be removed on recovery.
+        let replacementParent = cache.deletingLastPathComponent()
+        let aside = replacementParent.appendingPathComponent("qa-" + UUID().uuidString)
+        try files.moveItem(at: cache, to: aside)
+        defer { try? files.removeItem(at: aside) }
+        try SecureFile.ensureDirectory(cache)
+        try token.write(to: cache.appendingPathComponent("foreign"))
+        refused = false
+        do { _ = try await vault.prepareForLaunch(profileID: profile.id, key: key) } catch { refused = true }
+        check("interrupted WebKit restore: a different directory is preserved and the launch is refused",
+              refused && (try? Data(contentsOf: cache.appendingPathComponent("foreign"))) == token && files.fileExists(atPath: marker.path))
+        try files.removeItem(at: cache)
+        // Repackaging a helper's outer Safari home also gives this copy a different inode.
+        try files.copyItem(at: aside, to: cache)
+        try files.removeItem(at: aside)
+
+        let launch = try await vault.prepareForLaunch(profileID: profile.id, key: key)
+        check("interrupted WebKit restore: the next launch restores both directories from the original archive",
+              launch == .archive && complete() && !files.fileExists(atPath: marker.path) && (try? Data(contentsOf: archive)) == original
+                && roots.values.allSatisfy { (try? files.contentsOfDirectory(atPath: $0.path)) == ["last-write"] })
+
+        try interruptInstallation()
+        // The OS refuses to delete one file. The half-deleted directory must not be
+        // mistaken for a live store or require its tag to survive the cleanup.
+        let held = try FileHandle(forReadingFrom: cache.appendingPathComponent("last-write"))
+        guard fchflags(held.fileDescriptor, UInt32(UF_IMMUTABLE)) == 0 else { throw POSIXError(.EPERM) }
+        defer { _ = fchflags(held.fileDescriptor, 0) }
+        refused = false
+        do { _ = try await vault.prepareForLaunch(profileID: profile.id, key: key) } catch { refused = true }
+        check("interrupted WebKit restore: a failed cleanup leaves no partial directory at the store path",
+              refused && !files.fileExists(atPath: cache.path) && files.fileExists(atPath: marker.path))
+        guard fchflags(held.fileDescriptor, 0) == 0 else { throw POSIXError(.EPERM) }
+        let swept = AppEnvironment.removeUnsealLeftovers(vault: repository.root, of: profile.id)
+        _ = try await vault.prepareForLaunch(profileID: profile.id, key: key)
+        check("interrupted WebKit restore: cleanup can itself be retried and both last writes survive", swept > 0 && complete())
+
+        try interruptInstallation()
+        await ProfileManager(repository: repository).recoverUnsealedProfiles()
+        check("interrupted WebKit restore: unlock removes partial data and preserves the complete archive byte for byte",
+              layout.discoverDirectories(for: profile.id).isEmpty && !files.fileExists(atPath: marker.path) && (try? Data(contentsOf: archive)) == original)
+        _ = try await vault.prepareForLaunch(profileID: profile.id, key: key)
+        check("interrupted WebKit restore: both last writes are readable after unlock", complete())
+        let updated = Data("after the completed restore".utf8)
+        try updated.write(to: store.appendingPathComponent("last-write"))
+        _ = try await vault.seal(profileID: profile.id, key: key, activeStore: false)
+        _ = try await vault.prepareForLaunch(profileID: profile.id, key: key)
+        check("interrupted WebKit restore: subsequent browsing changes survive the next seal and launch",
+              (try? Data(contentsOf: store.appendingPathComponent("last-write"))) == updated
+                && (try? Data(contentsOf: cache.appendingPathComponent("last-write"))) == token)
     }
 
     /// A seal whose deletion of what it sealed stops part-way — a file it cannot delete, made
@@ -4472,17 +4760,17 @@ final class SelfTest {
         try Data("stuck".utf8).write(to: stuck)
         try immutable(stuck, true)
         var homeError: Error?
-        do { try homes.seal(profileID: profile.id, key: key) } catch { homeError = error }
+        do { try await homes.seal(profileID: profile.id, key: key) } catch { homeError = error }
         try immutable(stuck, false)
         let homeArchive = repository.safariHomeArchiveURL(for: profile.id)
         let homeSealed = try? Data(contentsOf: homeArchive)
         check("a seal's deletion stopped part-way: Safari's home was sealed whole first, and marked so",
               homeSealed != nil && FileManager.default.fileExists(atPath: homes.sealedMarkerURL(for: profile.id).path),
               String(describing: homeError))
-        try homes.seal(profileID: profile.id, key: key) // what the next stop, or the recovery at unlock, does
+        try await homes.seal(profileID: profile.id, key: key) // what the next stop, or the recovery at unlock, does
         check("a seal's deletion stopped part-way: what was left of Safari's home is discarded, not sealed over the archive",
               (try? Data(contentsOf: homeArchive)) == homeSealed && !FileManager.default.fileExists(atPath: home.path))
-        try homes.prepareForLaunch(profileID: profile.id, key: key)
+        try await homes.prepareForLaunch(profileID: profile.id, key: key)
         check("a seal's deletion stopped part-way: Safari's home restores whole",
               (try? Data(contentsOf: history)) == Data("history".utf8) && (try? Data(contentsOf: stuck)) == Data("stuck".utf8))
         try? FileManager.default.removeItem(at: home)
@@ -4633,7 +4921,7 @@ final class SelfTest {
         try? FileManager.default.removeItem(at: home)
         check("update gate: a Safari home left in plaintext fails it", withHome.contains { $0.contains("Safari's home") }, withHome.joined(separator: "; "))
 
-        // Held the way a profile's process holds its home (`SafariHomeVault.holdWhileRunning`).
+        // Held the way a profile's process holds its home.
         let lock = repository.directory(for: profile.id).appendingPathComponent("home.lock")
         let descriptor = open(lock.path, O_RDWR | O_CREAT, 0o600)
         flock(descriptor, LOCK_EX)
@@ -4654,22 +4942,97 @@ final class SelfTest {
     /// profile's own process gets them.
     /// A profile's glyph, tags and notes: through the editor as written and held to their limits,
     /// and the Profiles list finding profiles by them.
+    private func checkNoteKeyboard(_ repository: ProfileRepository) async throws {
+        var draft = ProfileDraft(name: "Paragraphs", configuration: ProfileConfiguration())
+        var submitted = false
+        let binding = Binding<String>(get: { draft.notes }, set: { draft.notes = $0 })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 240),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: VStack {
+            LumenNoteEditor(text: binding, label: L("editor.notes"), placeholder: L("editor.notes.placeholder"))
+            Button(L("common.save")) { submitted = true }.keyboardShortcut(.defaultAction)
+        }.padding())
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func editor(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView { return text }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        guard let host = window.contentView, await waitUntil(timeout: 3, { editor(in: host) != nil }),
+              let text = editor(in: host), window.makeFirstResponder(text) else {
+            check("notes: the note editor receives keyboard focus", false)
+            return
+        }
+        func pressReturn() {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                if let key = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
+                    NSApp.sendEvent(key)
+                }
+            }
+        }
+        text.insertText("Первая", replacementRange: text.selectedRange())
+        pressReturn()
+        text.insertText("Вторая", replacementRange: text.selectedRange())
+        pressReturn()
+        pressReturn()
+        text.insertText("Третья", replacementRange: text.selectedRange())
+        pressReturn()
+        let expected = "Первая\nВторая\n\nТретья\n"
+        check("notes: Return and double Return enter paragraphs without submitting the form",
+              draft.notes == expected && !submitted && window.firstResponder === text)
+        let beforeEditing = ProfileDraft(name: draft.name, configuration: ProfileConfiguration())
+        check("notes: the first edit differs from the original even before focus leaves the field",
+              draft.hasEdits(since: beforeEditing))
+        let profile = try repository.create(name: draft.name, configuration: draft.makeConfiguration())
+        let stored = try repository.loadConfiguration(profile.id, key: repository.profileKey(for: profile.id))
+        check("notes: reopening the profile preserves every paragraph, including a trailing newline",
+              ProfileDraft(name: draft.name, configuration: stored).notes == expected)
+        var machines = try VMProfiles.load(from: repository.vault)
+        let machine = VMProfile(name: "Paragraphs", proxy: nil, notes: draft.notes.nonblankNote)
+        try machines.save(machine)
+        try machines.save(to: repository.vault)
+        let machinesAgain = try VMProfiles.load(from: repository.vault)
+        let login = PasswordEntry(origin: "https://notes.example", username: "reader", password: "fixture", note: draft.notes.nonblankNote)
+        try repository.passwordVault(for: profile.id).upsert(login)
+        let loginAgain = try repository.passwordVault(for: profile.id).allEntries().first { $0.id == login.id }
+        check("notes: reopening the VM and password entries preserves the same paragraph breaks",
+              machinesAgain.profile(machine.id)?.notes == expected && loginAgain?.note == expected)
+
+    }
+
     private func editorLabels() throws {
         var labelled = ProfileDraft(name: "Labelled", configuration: ProfileConfiguration())
         labelled.tags = [" ads ", "ADS", "US"]
-        labelled.notes = "  renews monthly \n"
+        labelled.notes = "First line\nSecond line\n\nNext paragraph\n"
         labelled.avatarColor = 6
         labelled.avatarLetters = "N W"
         let labels = try labelled.makeConfiguration()
         let reopened = ProfileDraft(name: "Labelled", configuration: labels)
         let keptTags: Bool = labels.tags == ["ads", "US"]
-        let keptNotes: Bool = labels.notes == "renews monthly"
+        let keptNotes: Bool = labels.notes == labelled.notes
         let keptGlyph: Bool = labels.avatar == ProfileAvatarStyle(color: 6, letters: "NW")
         let shownAgain: Bool = reopened.tags == labels.tags && reopened.notes == labels.notes
         let glyphAgain: Bool = reopened.avatarStyle == labels.avatar
         check("editor: tags, notes and the glyph are kept as written (each tag once, trimmed) and shown again as kept",
               keptTags && keptNotes && keptGlyph && shownAgain && glyphAgain,
               "tags \(labels.tags), notes \(labels.notes), glyph \(String(describing: labels.avatar))")
+        var edited = reopened
+        edited.notes += "\n"
+        let addedParagraph = edited.hasEdits(since: reopened)
+        edited.notes = reopened.notes
+        edited.proxyLocationLookupFailed.toggle()
+        _ = edited.cookieTextChanged()
+        check("editor: a paragraph is an edit; undoing it and receiving a status update leave the draft clean",
+              addedParagraph && !edited.hasEdits(since: reopened))
+        edited.takeCameraImage(named: "fixture.png", data: Data([1, 2]), type: "public.png")
+        let firstImage = edited
+        edited.takeCameraImage(named: "fixture.png", data: Data([2, 1]), type: "public.png")
+        check("editor: changing an attachment to different bytes of the same size counts as an edit",
+              edited.hasEdits(since: firstImage))
         let boundary = String(repeating: "👩‍💻", count: ProfileConfiguration.maximumNotesLength)
         labelled.notes = boundary + "Ж"
         do {
@@ -5390,10 +5753,12 @@ final class SelfTest {
         let fresh = AppSettings(defaults: defaults)
         let defaultStart: Bool = fresh.startup == AppSettings.Startup.profilesWindow
         let defaultFailure: Bool = fresh.proxyFailure == AppSettings.ProxyFailure.launchAndExplain
-        let defaultBrowsing: Bool = fresh.browsing == BrowsingPreferences()
+        var expectedDefaults = BrowsingPreferences()
+        expectedDefaults.restoreTabsFrom = fresh.browsing.restoreTabsFrom
+        let defaultBrowsing = fresh.browsing == expectedDefaults && fresh.browsing.restoresSession(createdAt: Date())
         let defaultSearch: Bool = fresh.newProfileSearchEngine == SearchEngine.standard
         let defaultWindow: Bool = fresh.newProfileRandomWindowSize && fresh.newProfileBlocksLocalRequests && fresh.newProfileWebRTCAutomatic
-        check("settings: the defaults — the Profiles window after unlocking, quitting asks, new profiles follow the connection, search with the standard engine, get a random window size, block local requests and have WebRTC Automatic, a failing proxy's profile starts and says why, AutoFill on, new tabs next to the current one, closing several tabs asks, 100 %, the Downloads folder, two letters, no tabs restored",
+        check("settings: the defaults — the Profiles window after unlocking, quitting asks, new profiles follow the connection, search with the standard engine, get a random window size, block local requests and have WebRTC Automatic, a failing proxy's profile starts and says why, AutoFill on, new tabs next to the current one, closing several tabs asks, 100 %, the Downloads folder, two letters, new profiles restore their tabs",
               defaultStart && fresh.confirmQuit && fresh.newProfileMatchesConnection && defaultSearch && defaultWindow
                 && defaultFailure && defaultBrowsing,
               String(describing: fresh.browsing))
@@ -5411,6 +5776,7 @@ final class SelfTest {
         fresh.browsing.pageZoom = 1.25
         fresh.browsing.askWhereToSave = true
         fresh.browsing.dockInitials = 3
+        fresh.browsing.restoreTabs = false
         let reread = AppSettings(defaults: defaults)
         var expected = BrowsingPreferences()
         expected.passwordAutoFill = false
@@ -5419,6 +5785,7 @@ final class SelfTest {
         expected.pageZoom = 1.25
         expected.askWhereToSave = true
         expected.dockInitials = 3
+        expected.restoreTabs = false
         let rereadStart: Bool = reread.startup == AppSettings.Startup.reopenProfiles
         let rereadFailure: Bool = reread.proxyFailure == AppSettings.ProxyFailure.doNotLaunch
         let rereadBrowsing: Bool = reread.browsing == expected
@@ -5428,6 +5795,23 @@ final class SelfTest {
               rereadStart && !reread.confirmQuit && !reread.newProfileMatchesConnection && rereadSearch && rereadWindow
                 && rereadFailure && rereadBrowsing,
               String(describing: reread.browsing))
+        for previous in [false, true] {
+            defaults.removeObject(forKey: "PBSettingsTabRestoration")
+            defaults.set(previous, forKey: "PBSettingsRestoreTabs")
+            let upgraded = AppSettings(defaults: defaults)
+            upgraded.browsing.pageZoom = 1
+            let saved = AppSettings(defaults: defaults)
+            check("settings: new profiles restore after upgrade, old profiles retain their previous choice (\(previous))",
+                  saved.browsing.restoresSession(createdAt: Date())
+                    && saved.browsing.restoresSession(createdAt: .distantPast) == previous)
+            saved.browsing.restoreTabs = false
+            let disabled = AppSettings(defaults: defaults)
+            check("settings: turning restoration off survives another launch",
+                  !disabled.browsing.restoresSession(createdAt: .distantFuture))
+            disabled.browsing.restoreTabs = true
+            check("settings: explicitly enabling restoration includes old profiles",
+                  AppSettings(defaults: defaults).browsing.restoresSession(createdAt: .distantPast))
+        }
         defaults.set(3.7, forKey: "PBSettingsPageZoom")
         defaults.set(9, forKey: "PBSettingsDockInitials")
         defaults.set("sideways", forKey: "PBSettingsStartup")
@@ -6110,7 +6494,15 @@ final class SelfTest {
         let keptName = "Safari chrome: a profile stopped with two tabs open in Safari's window keeps both, and the one shown"
         let reopenedName = "Safari chrome: its next start opens both again in Safari's window, through its proxy, the same tab in front"
         let markerName = "Safari chrome: Safari's window says whose it is — the profile's chip in its toolbar, its name before the window's title — and a page measures the same window and screen with it and without"
-        let names = [markerName, savedName, listedName, keptName, reopenedName]
+        let panelWidths = [1000, 640]
+        func panelName(_ width: Int) -> String { "Safari connection: toolbar, popup and page at width " + String(width) }
+        let refreshName = "Safari connection: startup, manual refresh via the profile proxy, and a failed check preserves the last response"
+        let dismissHeaders = "Safari connection: dismiss and retry a refresh while waiting for headers"
+        let dismissBody = "Safari connection: dismiss and retry a refresh while the response body is stalled"
+        let stopRefreshing = "Safari connection: stopping a profile during a stalled refresh finishes normally"
+        let focusName = "Safari tabs: the profile responds after its tab timer, hiding and reopening its window"
+        let exitName = "Safari tabs: both profile processes exit normally"
+        let names = [markerName, savedName, listedName, keptName, reopenedName, refreshName, dismissHeaders, dismissBody, stopRefreshing, focusName, exitName] + panelWidths.map(panelName)
         guard !AppEnvironment.isSandboxed else {
             for name in names { skip(name, "the sandboxed build runs no process per profile", .build) }
             return
@@ -6130,8 +6522,12 @@ final class SelfTest {
         defer { BrowsingPreferences.current = BrowsingPreferences() }
         BrowsingPreferences.current.restoreTabs = true
         BrowsingPreferences.current.downloadFolder = folder.path
-        let profile = try repository.create(name: "Safari's window, every day", configuration: ProfileConfiguration(
-            startURL: one, proxy: proxy, matchProxyLocation: false))
+        let previousServices = ProxyGeoLookup.services
+        defer { ProxyGeoLookup.services = previousServices }
+        ProxyGeoLookup.services = [.init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?tz=Europe%2FBerlin&country=DE&ip=203.0.113.27")!,
+                                         timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+        let profile = try repository.create(name: "Студия / Поддержка / Европа", configuration: ProfileConfiguration(
+            startURL: one, proxy: proxy, matchProxyLocation: true, avatar: ProfileAvatarStyle(color: 3, letters: "08")))
         defer { try? repository.delete(profile.id) }
         let manager = ProfileManager(repository: repository)
         var messages: [String] = []
@@ -6164,7 +6560,7 @@ final class SelfTest {
         func ask(_ action: WindowProbeAction) async -> WindowLook {
             look = nil
             guard manager.lookAtWindow(profile.id, action) else { return WindowLook(action: "\(action)", detail: "no process") }
-            _ = await waitUntil(timeout: 30) { look != nil }
+            _ = await waitUntil(timeout: 30) { look != nil || exited != nil }
             return look ?? WindowLook(action: "\(action)", detail: "no answer")
         }
         /// What the window holds, asked until it holds `wanted` or `seconds` have passed.
@@ -6204,18 +6600,50 @@ final class SelfTest {
         let bare = await ask(.measure)
         _ = await ask(.marker(true))
         let markedAgain = await ask(.measure)
+        func menuShowsTitle(_ look: WindowLook) -> Bool {
+            guard let listed = look.windowMenuTitle, listed != look.windowTitle else { return true }
+            // AppKit abbreviates long titles in the Window menu, keeping both ends.
+            guard let cut = listed.firstIndex(of: "…"), cut != listed.startIndex else { return false }
+            return look.windowTitle.hasPrefix(listed[..<cut]) && look.windowTitle.hasSuffix(listed[listed.index(after: cut)...])
+        }
         info("Safari's window, whose it is: titled '\(marked.windowTitle)', chip \(marked.hasProfileChip ? "there" : "NOT there"); "
              + "a page measures (outer w h, inner w h, chrome, screenX Y, screen w h, avail w h, ratio, client w h, viewport w h) "
              + "with it \(marked.detail) | without \(bare.detail) | with it again \(markedAgain.detail)")
         check(markerName,
               marked.found && bare.found && markedAgain.found
-                && marked.hasProfileChip && marked.titleNamesProfile && marked.windowTitle.hasPrefix("[Safari's window, every day]")
-                && !bare.hasProfileChip && !bare.windowTitle.hasPrefix("[Safari's window, every day]")
+                && marked.hasProfileChip && marked.titleNamesProfile && marked.windowTitle.hasPrefix("[" + profile.name + "]")
+                && !bare.hasProfileChip && !bare.windowTitle.hasPrefix("[" + profile.name + "]")
                 && markedAgain.hasProfileChip && markedAgain.titleNamesProfile
+                && [marked, bare, markedAgain].allSatisfy(menuShowsTitle)
                 && marked.detail == bare.detail && marked.detail == markedAgain.detail,
               "with the marker: title '\(marked.windowTitle)', chip \(marked.hasProfileChip), measured \(marked.detail); "
               + "without: title '\(bare.windowTitle)', chip \(bare.hasProfileChip), measured \(bare.detail); "
               + "back: title '\(markedAgain.windowTitle)', chip \(markedAgain.hasProfileChip), measured \(markedAgain.detail)")
+
+        let preview = ProcessInfo.processInfo.environment["PB_CONNECTION_SCREENSHOTS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let preview {
+            try FileManager.default.createDirectory(at: preview, withIntermediateDirectories: true)
+            let toolbar = await ask(.safariWindowPicture)
+            let image = toolbar.picture.flatMap { Data(base64Encoded: $0) }
+            check("Safari connection: captures the closed toolbar button", toolbar.found && image != nil)
+            try image?.write(to: preview.appendingPathComponent("safari-toolbar.png"), options: .atomic)
+        }
+        for width in panelWidths {
+            let result = await ask(.connectionPanel(width: width, picture: preview != nil))
+            check(panelName(width), result.found && result.urls == [one.absoluteString], result.detail)
+            if let preview, let encoded = result.picture, let image = Data(base64Encoded: encoded) {
+                let name = width < 720 ? "safari-connection-narrow.png" : "safari-connection.png"
+                try image.write(to: preview.appendingPathComponent(name), options: .atomic)
+            }
+        }
+
+        let refreshed = await ask(.refreshConnection)
+        check(refreshName, refreshed.found, refreshed.detail)
+        for (afterHeaders, name) in [(false, dismissHeaders), (true, dismissBody)] {
+            let dismissed = await ask(.delayedConnectionRefresh(afterHeaders: afterHeaders, leaveOpen: false, run: run))
+            let closed = await requested().contains { $0.hasPrefix("client closed while waiting for " + (afterHeaders ? "body:" : "headers:")) && $0.contains("action=dismiss") }
+            check(name, dismissed.found && closed, dismissed.detail + ", service saw connection close " + String(closed))
+        }
 
         // Downloads: the page in front is sent to a file, as a link on it sends it — one the server
         // sends to be saved (an attachment of a type a browser could show), one of a type no
@@ -6251,8 +6679,25 @@ final class SelfTest {
         info("Safari's window, tabs: with a second tab opened — \(said(before))")
 
 
+        let child = manager.processIdentifier(of: profile.id).flatMap { NSRunningApplication(processIdentifier: $0) }
+        if let child, !child.isActive { _ = child.activate(options: [.activateAllWindows]) }
+        let active = await waitUntil(timeout: 4) { child?.isActive == true }
+        // The tab timer fires every five seconds with one second of tolerance.
+        if active { try await Task.sleep(for: .milliseconds(6250)) }
+        _ = child?.hide()
+        let background = await waitUntil(timeout: 4) { child?.isHidden == true && child?.isActive == false }
+        _ = child?.unhide()
+        if exited == nil { try await manager.launch(profile.id) }
+        let afterSwitch = await ask(.describe)
+        check(focusName, active && background && exited == nil && afterSwitch.urls == both,
+              "focused \(active), switched \(background), exit \(String(describing: exited)), \(said(afterSwitch))")
+
+        let pending = await ask(.delayedConnectionRefresh(afterHeaders: true, leaveOpen: true, run: run))
         try? await manager.stop(profile.id)
         _ = await waitUntil(timeout: 60) { exited != nil }
+        let closed = await requested().contains { $0.hasPrefix("client closed while waiting for body:") && $0.contains("action=stop") }
+        check(stopRefreshing, pending.found && exited == 0 && closed, pending.detail + ", service saw connection close " + String(closed) + ", exit " + String(describing: exited))
+        let firstExit = exited
         let kept = try repository.openTabs(for: profile.id)
         check(keptName, opened.found && kept?.windows == [OpenTabs.Window(tabs: [one, two], selected: 1)],
               "the second tab \(opened.found ? "opened" : "did NOT open"); the window held \(said(before)); "
@@ -6276,6 +6721,8 @@ final class SelfTest {
         info("Safari's window, the second start: downloads asked of the proxy again: \(downloadedAgain.isEmpty ? "none" : downloadedAgain.joined(separator: " "))")
         try? await manager.stop(profile.id)
         _ = await waitUntil(timeout: 60) { exited != nil }
+        check(exitName, firstExit == 0 && exited == 0,
+              "exit statuses \(String(describing: firstExit)), \(String(describing: exited))")
         await manager.shutDown()
     }
 
@@ -7225,7 +7672,7 @@ final class SelfTest {
     /// encrypted, and put into its store at launch before the first page loads (the start page's
     /// request carries them, HttpOnly ones too, a Secure one or another path's not over http);
     /// a cut-off JSON export's complete entries go into the running profile at once; persistent
-    /// imported cookies survive a stop (sealed) and a launch, the session cookie does not.
+    /// imported cookies survive a clean stop and a launch with restoration on.
     private func cookieImport(_ repository: ProfileRepository) async throws {
         guard let httpPort = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
             skip("cookie import and export: into a stopped and a running profile, back out, and what survives a stop", "PB_SELFTEST_HTTP_PROXY_PORT not set: scripts/selftest_proxy.py is not running (it shows what a request carries)")
@@ -7325,7 +7772,7 @@ final class SelfTest {
                   && exported.contains { $0.name == "session" && $0.expires == nil }
                   && readBack.count == CookieExport.count(exported, format: .netscape) && !readBack.isEmpty,
               exported.map { "\($0.name)=\($0.value)" }.joined(separator: " "))
-        // Stop (sealed) and launch: persistent imported cookies kept, the session cookie gone.
+        // Stop (sealed) and launch with restoration on: session and persistent cookies kept.
         // WebKit lets go of a stopped profile's store: one still alive is handed back at the next
         // launch (`WKWebsiteDataStore(forIdentifier:)`), session cookies and all.
         weak var storeBeforeStop = manager.session(for: profile.id)?.dataStore
@@ -7336,13 +7783,13 @@ final class SelfTest {
         let fromStopped = (try? await manager.exportCookies(of: profile.id)) ?? []
         let stoppedAgain = await waitUntil(timeout: 30) { !manager.isRunning(profile.id) && !manager.busyProfileIDs.contains(profile.id) }
         check("cookie export: a stopped profile's cookies are read and the profile is stopped again",
-              fromStopped.contains { $0.name == "live" } && !fromStopped.contains { $0.name == "session" } && stoppedAgain,
+              fromStopped.contains { $0.name == "live" } && fromStopped.contains { $0.name == "session" } && stoppedAgain,
               "\(fromStopped.map(\.name)) running=\(manager.isRunning(profile.id))")
         try await manager.launch(profile.id)
         let third = await pageText()
-        check("cookie import: imported persistent cookies survive a stop and a launch; the session cookie does not",
+        check("cookie import: persistent and session cookies survive a clean stop and a launch with restoration on",
               third.contains("hostonly=imported-hostonly-value") && third.contains("live=imported-live-value")
-                  && !third.contains("session="), third)
+                  && third.contains("session=imported-session-value"), third)
         try await manager.deleteBecauseThePersonAsked(profile.id)
     }
 
@@ -7355,6 +7802,9 @@ final class SelfTest {
     /// "gone" without); a stop now deletes them (`ProfileManager.stop`).
     private func sessionCookieAfterStop(_ repository: ProfileRepository) async throws {
         let manager = ProfileManager(repository: repository)
+        let previous = BrowsingPreferences.current
+        defer { BrowsingPreferences.current = previous }
+        BrowsingPreferences.current.restoreTabs = false
         let cookies = CookieImporter.read(Data("session.selftest.invalid\tFALSE\t/\tFALSE\t0\tpbsession\tsession-value".utf8)).cookies
         for withAnother in [false, true] {
             let measured = try repository.create(name: "Session cookie", configuration: ProfileConfiguration())
@@ -7377,9 +7827,247 @@ final class SelfTest {
             try await manager.deleteBecauseThePersonAsked(measured.id)
             if let other { try await manager.deleteBecauseThePersonAsked(other.id) }
         }
+
+        BrowsingPreferences.current.restoreTabs = true
+        guard let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
+            skip("site login across tabs and restarts", "PB_SELFTEST_HTTP_PROXY_PORT not set")
+            return
+        }
+        let account = URL(string: "http://signin.selftest.invalid/pb-site-session/account")!
+        let profile = try repository.create(name: "Local sign-in", configuration: ProfileConfiguration(
+            startURL: account, proxy: ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port),
+            matchProxyLocation: false))
+        func page(_ tab: BrowserTab?, at url: URL, says message: String) async -> Bool {
+            guard let tab, await waitUntil(timeout: 15, { tab.url == url && !tab.isLoading }) else { return false }
+            let text = try? await js(tab.webView, "return document.body.textContent;") as? String
+            return text == message
+        }
+        let signIn = account.deletingLastPathComponent().appendingPathComponent("signin")
+        let signOut = account.deletingLastPathComponent().appendingPathComponent("signout")
+        try await manager.launch(profile.id)
+        guard let window = manager.session(for: profile.id)?.windowControllers.first else { throw CocoaError(.fileReadUnknown) }
+        let guest = await page(window.selectedTab, at: account, says: "Signed out")
+        window.selectedTab?.load(signIn)
+        let signed = await page(window.selectedTab, at: signIn, says: "Signed in")
+        window.addTab(url: account)
+        window.closeTab(at: 0)
+        let kept = await page(window.selectedTab, at: account, says: "Account open")
+        check("site login: closing the sign-in tab leaves the other tab signed in", guest && signed && kept)
+        window.closeSelectedTab()
+        let stopped = await waitUntil(timeout: 35) { !manager.isRunning(profile.id) && !manager.busyProfileIDs.contains(profile.id) }
+        try await manager.launch(profile.id)
+        weak var reopened = manager.session(for: profile.id)?.windowControllers.first?.selectedTab
+        let stillSigned = await page(reopened, at: account, says: "Account open")
+        check("site login: closing the last tab then reopening restores its server-checked HttpOnly session", stopped && stillSigned)
+        reopened?.load(signOut)
+        let loggedOut = await page(reopened, at: signOut, says: "Signed out")
+        reopened?.load(account)
+        let beforeStop = await page(reopened, at: account, says: "Signed out")
+        try await manager.stop(profile.id)
+        try await manager.launch(profile.id)
+        let afterLogout = await page(manager.session(for: profile.id)?.windowControllers.first?.selectedTab, at: account, says: "Signed out")
+        check("site login: the server's logout stays effective after another profile restart", loggedOut && beforeStop && afterLogout)
+        try await manager.deleteBecauseThePersonAsked(profile.id)
+    }
+
+    /// One incompatible cookie record from an earlier system must not discard a different site's login.
+    private func localCookieHandoff(_ repository: ProfileRepository) async throws {
+        let id = try repository.create(name: "Local cookie handoff", configuration: ProfileConfiguration()).id
+        defer { try? repository.delete(id) }
+        let store = WKWebsiteDataStore.nonPersistent()
+        func cookie(_ name: String, _ value: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [.domain: "account.selftest.invalid", .path: "/",
+                                                       .name: name, .value: value]) else { throw CocoaError(.coderInvalidValue) }
+            return cookie
+        }
+        let previous = try cookie("previous", "old")
+        let fresh = try cookie("previous", "changed")
+        let login = try cookie("login", "valid")
+        let native = try LocalSessionCookies.encode([previous, login])
+        guard let nativeRecords = try PropertyListSerialization.propertyList(from: native, format: nil) as? [[String: Any]]
+        else { throw CocoaError(.coderReadCorrupt) }
+        var wrongPartition = nativeRecords[1]
+        wrongPartition[HTTPCookiePropertyKey.name.rawValue] = "unknownPartition"
+        wrongPartition["StoragePartition"] = ["unexpected": "format"]
+        let records: [Any] = [["Path": "/"], nativeRecords[0], wrongPartition, 7, nativeRecords[1]]
+        let mixed = try PropertyListSerialization.data(fromPropertyList: records, format: .binary, options: 0)
+        try repository.saveSessionCookies(mixed, for: id)
+        let handoff = repository.directory(for: id).appendingPathComponent("session-cookies.bin")
+        let sealed = try Data(contentsOf: handoff)
+        await store.httpCookieStore.setCookie(fresh)
+        let complete = try await repository.resumeLocalSession(for: id) { try await LocalSessionCookies.resume($0, in: store.httpCookieStore) }
+        let restored = await store.httpCookieStore.allCookies()
+        check("local cookie handoff: valid cookies are restored and newer store values survive a malformed sibling",
+              !complete && restored.count == 2 && restored.contains { $0.name == "login" && $0.value == "valid" } &&
+                  restored.contains { $0.name == "previous" && $0.value == "changed" })
+        let preserved = try Data(contentsOf: handoff.appendingPathExtension("unreadable"))
+        var replayed = false
+        _ = try await repository.resumeLocalSession(for: id) { _ in replayed = true }
+        check("local cookie handoff: a partial restore keeps the encrypted original aside without replaying it",
+              sealed == preserved && !replayed)
+
+        let scopes = ["", "https://one.invalid", "https://two.invalid"]
+        let partition = HTTPCookiePropertyKey("StoragePartition")
+        for scope in scopes {
+            var properties: [HTTPCookiePropertyKey: Any] = [.name: "scoped", .value: "fixture" + scope,
+                .domain: "account.selftest.invalid", .path: "/member", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+                .discard: "TRUE", .sameSitePolicy: "Strict"]
+            if !scope.isEmpty { properties[partition] = scope }
+            guard let cookie = HTTPCookie(properties: properties) else { throw CocoaError(.coderInvalidValue) }
+            await store.httpCookieStore.setCookie(cookie)
+        }
+        let input = await store.httpCookieStore.allCookies().filter { $0.name == "scoped" }
+        let next = WKWebsiteDataStore.nonPersistent()
+        try await LocalSessionCookies.resume(LocalSessionCookies.encode(input), in: next.httpCookieStore)
+        let output = await next.httpCookieStore.allCookies()
+        check("local cookie handoff: equal names in three scopes keep their path, flags and values",
+              output.count == scopes.count && Set(output.map { $0.properties?[partition] as? String ?? "" }) == Set(scopes) &&
+              output.allSatisfy { $0.name == "scoped" && $0.value == "fixture" + ($0.properties?[partition] as? String ?? "") &&
+                  $0.domain == "account.selftest.invalid" && $0.path == "/member" && $0.isSecure && $0.isHTTPOnly &&
+                  $0.isSessionOnly && $0.sameSitePolicy == HTTPCookieStringPolicy.sameSiteStrict })
+    }
+
+    private func safariSiteSession(_ repository: ProfileRepository) async throws {
+        let name = "Safari session: rotation, closing a tab, closing the last window and reopening after logout"
+        guard !AppEnvironment.isSandboxed else { skip(name, "needs a separate Safari profile process", .build); return }
+        guard let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
+            skip(name, "needs the local site fixture")
+            return
+        }
+        let previous = BrowsingPreferences.current
+        let processSetting = ProcessInfo.processInfo.environment["PB_PROFILE_PROCESS"]
+        defer {
+            BrowsingPreferences.current = previous
+            if let processSetting { setenv("PB_PROFILE_PROCESS", processSetting, 1) } else { unsetenv("PB_PROFILE_PROCESS") }
+        }
+        BrowsingPreferences.current.restoreTabs = true
+        setenv("PB_PROFILE_PROCESS", "1", 1)
+        let site = URL(string: "http://signin.selftest.invalid/pb-site-session/")!
+        let account = site.appendingPathComponent("account").absoluteString
+        let profile = try repository.create(name: "Safari login", configuration: ProfileConfiguration(
+            startURL: URL(string: account), proxy: ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), matchProxyLocation: false))
+        let manager = ProfileManager(repository: repository)
+        var exited: Int32?, safari: Bool?, look: WindowLook?
+        var messages: [String] = []
+        func failed(_ message: String) -> NSError {
+            NSError(domain: "SafariSessionSelfTest", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        manager.onProfileRunning = { _, hosts in safari = hosts }
+        manager.onChildExited = { _, status in exited = status }
+        manager.onChildStopped = { _, status in exited = status }
+        manager.onWindowLook = { _, result in look = result }
+        manager.onError = { messages.append($0) }
+        func start() async throws {
+            exited = nil
+            safari = nil
+            try await manager.launch(profile.id)
+            _ = await waitUntil(timeout: 30) { safari != nil || exited != nil }
+            guard safari == true, exited == nil else { throw failed("Safari profile did not start, exit \(String(describing: exited))") }
+        }
+        func ask(_ action: WindowProbeAction) async throws -> WindowLook {
+            look = nil
+            guard manager.lookAtWindow(profile.id, action) else { throw failed("Could not send \(action) to the test window") }
+            _ = await waitUntil(timeout: 15) { look != nil || exited != nil }
+            guard let look else { throw failed("The test window did not answer \(action)") }
+            return look
+        }
+        func expect(_ action: WindowProbeAction, _ page: String, _ message: String) async throws {
+            var seen = try await ask(action)
+            let deadline = ContinuousClock.now + .seconds(6)
+            while !seen.windowTitle.contains("Fixture - " + message) && ContinuousClock.now < deadline {
+                seen = try await ask(.describe)
+            }
+            guard seen.urls.indices.contains(seen.selected), seen.urls[seen.selected] == page,
+                  seen.windowTitle.contains("Fixture - " + message) else {
+                throw failed("Expected \(message) at \(page), window showed \(seen.windowTitle)")
+            }
+        }
+        do {
+            try await start()
+            try await expect(.describe, account, "Signed out")
+            let login = site.appendingPathComponent("signin").absoluteString
+            try await expect(.openTab(login), login, "Signed in")
+            let rotate = site.appendingPathComponent("rotate").absoluteString
+            try await expect(.go(rotate), rotate, "Session rotated")
+            let closed = try await ask(.closeSelectedTab)
+            guard closed.found && closed.urls == [account] else { throw failed("Close Tab returned \(closed.found), remaining tabs \(closed.urls)") }
+            try await expect(.go(account), account, "Current session")
+            guard manager.closeWindows(profile.id) else { throw failed("Could not close the last test window") }
+            _ = await waitUntil(timeout: 40) { exited != nil && !manager.busyProfileIDs.contains(profile.id) }
+            guard exited == 0 else { throw failed("Closing the last window finished with \(String(describing: exited))") }
+            let file = repository.directory(for: profile.id).appendingPathComponent("session-cookies.bin")
+            let sealed = try Data(contentsOf: file)
+            let fm = FileManager.default
+            do {
+                try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+                defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+                if !fm.isReadableFile(atPath: file.path) {
+                    exited = nil
+                    safari = nil
+                    messages = []
+                    try await manager.launch(profile.id)
+                    let refused = await waitUntil(timeout: 45) { exited != nil || safari != nil }
+                    let expected = String(format: L("cookies.session.accessDenied"), profile.name)
+                    guard refused, exited != nil, safari == nil, messages.contains(expected) else {
+                        throw failed("Read refusal reached the manager: \(messages.contains(expected)), profile opened: \(safari != nil), exit: \(String(describing: exited))")
+                    }
+                }
+            }
+            guard try Data(contentsOf: file) == sealed else { throw failed("The refused launch changed the handoff") }
+            try await start()
+            try await expect(.describe, account, "Current session")
+            let logout = site.appendingPathComponent("signout").absoluteString
+            try await expect(.go(logout), logout, "Signed out")
+            try await expect(.go(account), account, "Signed out")
+            try await manager.stop(profile.id)
+            guard exited == 0 else { throw failed("Stopping the logged-out profile finished with \(String(describing: exited))") }
+            try await start()
+            try await expect(.describe, account, "Signed out")
+            try await manager.stop(profile.id)
+            check(name, exited == 0)
+        } catch {
+            check(name, false, error.localizedDescription)
+        }
+        await manager.shutDown()
+        try repository.delete(profile.id)
     }
 
     // MARK: Cookie recovery (docs/COOKIE_RECOVERY.md)
+
+    private func cookieScanResponsiveness() async throws {
+        let id = UUID()
+        let layout = WebDataStoreVault.layout
+        let directory = try layout.destination(forLabel: "Caches|WebKit|WebsiteDataStore|\(id.uuidString)", profileID: id)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: directory) }
+        for group in 0..<16 {
+            let bucket = directory.appendingPathComponent("Records/\(group)", isDirectory: true)
+            try fm.createDirectory(at: bucket, withIntermediateDirectories: true)
+            for index in 0..<256 { try Data().write(to: bucket.appendingPathComponent("entry-\(index)")) }
+        }
+        try Data("cook".utf8).write(to: directory.appendingPathComponent("Records/15/Cookies.binarycookies"))
+
+        let start = ProcessInfo.processInfo.systemUptime
+        var lastTick = start
+        var maxGap: TimeInterval = 0
+        var ticks = 0
+        let heartbeat = Task { @MainActor in
+            while !Task.isCancelled {
+                let now = ProcessInfo.processInfo.systemUptime
+                maxGap = max(maxGap, now - lastTick)
+                lastTick = now
+                ticks += 1
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+        let finding = await CookieSnapshotKeeper.storeState(for: id, restored: .archive)
+        heartbeat.cancel()
+        let end = ProcessInfo.processInfo.systemUptime
+        maxGap = max(maxGap, end - lastTick)
+        info("cookie scan: 4096 cache entries, \(Int((end - start) * 1000)) ms total, \(ticks) main-actor ticks, longest gap \(Int(maxGap * 1000)) ms")
+        check("cookie scan: the main actor can handle events during inspection", ticks > 0)
+        check("cookie scan: a truncated cookie file inside the cache is still found", finding.state == .damaged)
+    }
 
     /// A profile's cookies come back after its store lost them, and only then. In this process
     /// (both builds): a stopped profile's website data removed, then its cookie file damaged — each
@@ -7478,7 +8166,7 @@ final class SelfTest {
             let data = try Data(contentsOf: file)
             try data.prefix(12).write(to: file)
         }
-        let state = CookieSnapshotKeeper.storeState(for: profile.id, restored: .archive)
+        let state = await CookieSnapshotKeeper.storeState(for: profile.id, restored: .archive)
         _ = try await vault.seal(profileID: profile.id, key: key, activeStore: false)
         recovered = []
         try await manager.launch(profile.id)
@@ -7582,7 +8270,7 @@ final class SelfTest {
             guard let pid = manager.processIdentifier(of: profile.id) else { return -1 }
             _ = kill(pid, SIGKILL)
             guard await waitUntil(timeout: 30, { exited != nil }) else { return -1 }
-            try homes.prepareForLaunch(profileID: profile.id, key: key)
+            try await homes.prepareForLaunch(profileID: profile.id, key: key)
             let target = profile.id.uuidString.lowercased()
             var damaged = 0
             var stores: [URL] = []
@@ -7601,7 +8289,7 @@ final class SelfTest {
                 try FileManager.default.removeItem(at: store)
                 damaged += 1
             }
-            try homes.seal(profileID: profile.id, key: key)
+            try await homes.seal(profileID: profile.id, key: key)
             return damaged
         }
 
@@ -9017,6 +9705,241 @@ final class SelfTest {
     }
 
     // MARK: Lock during launch (regression for orphaned sessions)
+
+    private func safariHomeOwnership(_ repository: ProfileRepository) async throws {
+        let profile = try repository.create(name: "Busy home", configuration: ProfileConfiguration(matchProxyLocation: false))
+        defer { try? repository.delete(profile.id) }
+        let homes = SafariHomeVault(repository: repository)
+        let home = homes.homeDirectory(for: profile.id)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let file = home.appendingPathComponent("latest")
+        try Data("first".utf8).write(to: file)
+        let lock = repository.directory(for: profile.id).appendingPathComponent("home.lock")
+        let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(.EBUSY) }
+        let manager = ProfileManager(repository: repository)
+        let web = try WebDataStoreVault.layout.destination(forLabel: "WebKit|WebsiteDataStore|\(profile.id.uuidString)", profileID: profile.id)
+        let staging = [home, web].map { $0.deletingLastPathComponent().appendingPathComponent(".\($0.lastPathComponent).unseal-\(UUID())") }
+        defer { for directory in staging { try? FileManager.default.removeItem(at: directory) } }
+        for directory in staging { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        AppEnvironment.removeUnsealLeftovers(vault: repository.root)
+        check("busy home: unlocking leaves both active staging directories in place", staging.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        var inUse = false
+        do { _ = try await manager.createRestorePoint(profile.id, name: "busy") }
+        catch ProfileManager.RestorePointRefusal.inUse { inUse = true }
+        check("busy home: the restore point is refused while the old helper owns the profile", inUse)
+        let export = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pbprofile")
+        defer { try? FileManager.default.removeItem(at: export) }
+        let lastWrite = Data("last write before exit".utf8)
+        var returned = false
+        let writer = Task { @MainActor in
+            defer { flock(fd, LOCK_UN) }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            let stillPresent = FileManager.default.fileExists(atPath: file.path)
+            check("busy home: an export waits while the previous process is writing", !returned && stillPresent)
+            if stillPresent { try lastWrite.write(to: file) }
+        }
+        do { _ = try await manager.exportProfile(profile.id, to: export, password: "test") }
+        catch { _ = await writer.result; throw error }
+        returned = true
+        try await writer.value
+        AppEnvironment.removeUnsealLeftovers(vault: repository.root)
+        check("busy home: unlocking clears both abandoned staging directories once ownership is released",
+              staging.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        let copy = try ProfileTransfer.importProfile(from: export, password: "test", into: repository)
+        defer { try? repository.delete(copy.id) }
+        try await homes.prepareForLaunch(profileID: copy.id, key: repository.profileKey(for: copy.id))
+        let copied = try Data(contentsOf: homes.homeDirectory(for: copy.id).appendingPathComponent("latest"))
+        check("busy home: the export includes the previous process's final write", copied == lastWrite)
+        let missing = try repository.create(name: "Missing test home", configuration: ProfileConfiguration())
+        try FileManager.default.removeItem(at: repository.directory(for: missing.id))
+        try await manager.deleteBecauseThePersonAsked(missing.id)
+        check("busy home: a listed profile whose folder is already gone can still be deleted",
+              !repository.list().contains { $0.id == missing.id })
+    }
+
+    private func competingSafariManagers(_ repository: ProfileRepository) async throws {
+        guard !AppEnvironment.isSandboxed else { skip("competing Safari managers", "needs a separate Safari process", .build); return }
+        let setting = ProcessInfo.processInfo.environment["PB_PROFILE_PROCESS"]
+        setenv("PB_PROFILE_PROCESS", "1", 1)
+        defer { if let setting { setenv("PB_PROFILE_PROCESS", setting, 1) } else { unsetenv("PB_PROFILE_PROCESS") } }
+        let profile = try repository.create(name: "Two managers", configuration: ProfileConfiguration(matchProxyLocation: false))
+        defer { try? repository.delete(profile.id) }
+        let first = ProfileManager(repository: repository), second = ProfileManager(repository: repository)
+        var firstUp = false, secondUp = false
+        first.onProfileRunning = { _, _ in firstUp = true }
+        second.onProfileRunning = { _, _ in secondUp = true }
+        do {
+            try await first.launch(profile.id, openingWindow: false)
+            guard await waitUntil(timeout: 30, { firstUp }) else { throw POSIXError(.ETIMEDOUT) }
+            let duplicate = try ProfileProcess.start(profileID: profile.id, executable: ProfileExecutable.url(),
+                vaultRoot: repository.root, grant: repository.grant(for: profile.id),
+                home: SafariHomeVault(repository: repository).homeDirectory(for: profile.id),
+                languages: [], locale: nil, timeZone: nil, forWarmUpOnly: true)
+            var refusal: String?, ran = false
+            duplicate.onEvent = { event in
+                switch event {
+                case .error(let message): refusal = message
+                case .running: ran = true
+                default: break
+                }
+            }
+            let refused = await waitUntil(timeout: 5) { refusal != nil && !duplicate.isRunning }
+            if duplicate.isRunning { duplicate.terminate(); await duplicate.waitUntilExit(timeout: 5) }
+            check("two managers: a duplicate helper reports the occupied profile and exits before browsing",
+                  refused && !ran && duplicate.terminationStatus == ProfileProcess.homeUnavailableStatus
+                    && refusal == String(format: L("profile.home.busy"), profile.name))
+            let next = Task { @MainActor in try await second.launch(profile.id, openingWindow: false) }
+            let waiting = await waitUntil(timeout: 3, { second.busyProfileIDs.contains(profile.id) || second.isRunning(profile.id) })
+            try await Task.sleep(nanoseconds: 300_000_000)
+            check("two managers: a second launch waits for the first Safari process to finish",
+                  waiting && first.processIdentifier(of: profile.id) != nil && second.processIdentifier(of: profile.id) == nil)
+            try await first.stop(profile.id)
+            try await next.value
+            let reopened = await waitUntil(timeout: 30, { secondUp })
+            check("two managers: the waiting manager starts the profile after the first seal", reopened)
+        } catch {
+            await first.shutDown()
+            await second.shutDown()
+            throw error
+        }
+        await second.shutDown()
+        check("two managers: the final stop releases the home and directory locks",
+              !SafariHomeAccess.isBusy(repository.directory(for: profile.id)))
+    }
+
+    private func safariHomeSealResponsiveness(_ repository: ProfileRepository) async throws {
+        let profile = try repository.create(name: "Safari seal", configuration: ProfileConfiguration())
+        defer { try? repository.delete(profile.id) }
+        let homes = SafariHomeVault(repository: repository)
+        let home = homes.homeDirectory(for: profile.id)
+        let fm = FileManager.default
+        func seesArchiveWrite(of id: UUID, until finished: () -> Bool) async throws -> Bool {
+            let archive = repository.safariHomeArchiveURL(for: id)
+            while !finished() {
+                let names = try fm.contentsOfDirectory(atPath: archive.deletingLastPathComponent().path)
+                if names.contains(where: { $0.hasPrefix(".\(archive.lastPathComponent).") && $0.hasSuffix(".tmp") }) { return true }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return false
+        }
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        for n in 0..<256 { try Data(repeating: UInt8(n), count: 32_768).write(to: home.appendingPathComponent("file-\(n)")) }
+        let manager = ProfileManager(repository: repository)
+        var finished = false
+        let recovery = Task { @MainActor in
+            await manager.recoverUnsealedProfiles()
+            finished = true
+        }
+        let writing = try await seesArchiveWrite(of: profile.id) { finished }
+        check("Safari seal: the profile stays busy and Lock can run during encryption", writing && manager.busyProfileIDs.contains(profile.id))
+        await manager.shutDown()
+        check("Safari seal: Lock returns with no profile activity or plaintext home",
+              !manager.hasActivity && !fm.fileExists(atPath: home.path))
+        await recovery.value
+        try await homes.prepareForLaunch(profileID: profile.id, key: repository.profileKey(for: profile.id))
+        let intact = try (0..<256).allSatisfy { n in
+            try Data(contentsOf: home.appendingPathComponent("file-\(n)")) == Data(repeating: UInt8(n), count: 32_768)
+        }
+        check("Safari seal: the archive contains every file from the interrupted run", intact)
+
+        let edit = Data("written after the first seal".utf8)
+        try edit.write(to: home.appendingPathComponent("file-0"))
+        let exporter = ProfileManager(repository: repository)
+        var resealed = false
+        let secondSeal = Task { @MainActor in
+            await exporter.recoverUnsealedProfiles()
+            resealed = true
+        }
+        let duringSeal = try await seesArchiveWrite(of: profile.id) { resealed }
+        let export = fm.temporaryDirectory.appendingPathComponent("safari-seal-\(UUID()).pbprofile")
+        defer { try? fm.removeItem(at: export) }
+        let manifest = try await exporter.exportProfile(profile.id, to: export, password: "test export")
+        await secondSeal.value
+        let copy = try ProfileTransfer.importProfile(from: export, password: "test export", into: repository, name: "Safari seal copy")
+        defer { try? repository.delete(copy.id) }
+        try await homes.prepareForLaunch(profileID: copy.id, key: repository.profileKey(for: copy.id))
+        let exportedEdit = try Data(contentsOf: homes.homeDirectory(for: copy.id).appendingPathComponent("file-0"))
+        check("Safari seal: an export requested mid-write carries the latest home after import",
+              duringSeal && manifest.hasSafariState && exportedEdit == edit)
+
+        let deleting = ProfileManager(repository: repository)
+        var errors: [String] = []
+        deleting.onError = { errors.append($0) }
+        var copySealed = false
+        let lastSeal = Task { @MainActor in
+            await deleting.recoverUnsealedProfiles()
+            copySealed = true
+        }
+        let deletingDuringWrite = try await seesArchiveWrite(of: copy.id) { copySealed }
+        try await deleting.deleteBecauseThePersonAsked(copy.id)
+        await lastSeal.value
+        check("Safari seal: deleting the test copy mid-write finishes without recreating the profile",
+              deletingDuringWrite && errors.isEmpty && !deleting.hasActivity && !fm.fileExists(atPath: repository.directory(for: copy.id).path))
+    }
+
+    private func lockDuringSafariHomeRestore(_ repository: ProfileRepository) async throws {
+        guard !AppEnvironment.isSandboxed else { skip("lock during Safari home restore", "needs a Safari profile process", .build); return }
+        let previous = ProcessInfo.processInfo.environment["PB_PROFILE_PROCESS"]
+        setenv("PB_PROFILE_PROCESS", "1", 1)
+        defer { if let previous { setenv("PB_PROFILE_PROCESS", previous, 1) } else { unsetenv("PB_PROFILE_PROCESS") } }
+        let profile = try repository.create(name: "Safari restore", configuration: ProfileConfiguration(matchProxyLocation: false))
+        defer { try? repository.delete(profile.id) }
+        let key = try repository.profileKey(for: profile.id)
+        let homes = SafariHomeVault(repository: repository)
+        let home = homes.homeDirectory(for: profile.id)
+        let folder = home.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        for n in 0..<256 { try Data(repeating: UInt8(n), count: 32_768).write(to: home.appendingPathComponent("entry-\(n)")) }
+        try await homes.seal(profileID: profile.id, key: key)
+        let archive = repository.safariHomeArchiveURL(for: profile.id)
+        let original = try Data(contentsOf: archive)
+        let manager = ProfileManager(repository: repository)
+        var launchFinished = false
+        var childStopped = false
+        manager.onChildStopped = { _, _ in childStopped = true }
+        let lock = Task { @MainActor in
+            while !launchFinished {
+                let names = try fm.contentsOfDirectory(atPath: folder.path)
+                if names.contains(where: { $0.hasPrefix(".\(home.lastPathComponent).unseal-") }) {
+                    await manager.shutDown()
+                    return true
+                }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return false
+        }
+        defer { launchFinished = true; lock.cancel() }
+        try await manager.launch(profile.id, openingWindow: false)
+        launchFinished = true
+        let interrupted = try await lock.value
+        let childStarted = manager.processIdentifier(of: profile.id) != nil || childStopped
+        await manager.shutDown()
+        let files = try fm.contentsOfDirectory(atPath: folder.path)
+        check("Safari home: the main actor can lock while the archive is extracting", interrupted)
+        check("Safari home: interrupting the restore starts no child and leaves no plaintext",
+              !childStarted && !manager.hasActivity && !fm.fileExists(atPath: home.path)
+                && files.allSatisfy { !$0.hasPrefix(".\(home.lastPathComponent).unseal-") })
+        check("Safari home: a lock before the child starts keeps the original encrypted archive", (try Data(contentsOf: archive)) == original)
+        try await homes.prepareForLaunch(profileID: profile.id, key: key)
+        let intact = try (0..<256).allSatisfy { n in
+            try Data(contentsOf: home.appendingPathComponent("entry-\(n)")) == Data(repeating: UInt8(n), count: 32_768)
+        }
+        check("Safari home: every file restores on the next launch", intact)
+
+        // The same failure to start a child must keep changes from a previously interrupted run.
+        let entry = home.appendingPathComponent("entry-0")
+        let edit = Data("newer than the archive".utf8)
+        try edit.write(to: entry)
+        let leftover = try await homes.prepareForLaunch(profileID: profile.id, key: key)
+        try await homes.closeUnstartedHome(leftover, profileID: profile.id, key: key)
+        let sealed = !fm.fileExists(atPath: home.path)
+        try await homes.prepareForLaunch(profileID: profile.id, key: key)
+        check("Safari home: closing an unstarted local home preserves its newer files", sealed && (try? Data(contentsOf: entry)) == edit)
+    }
 
     /// Lock / Quit while a profile is still decrypting its data: no window may be left without a
     /// manager, nothing may stay decrypted, and the manager must report no activity afterwards.

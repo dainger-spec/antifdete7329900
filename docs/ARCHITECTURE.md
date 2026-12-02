@@ -341,6 +341,14 @@ that a crash or a kill left — part of a profile's plaintext — is removed at 
 unlock (every profile's), and at a profile's launch (its own), and the count said in the log
 (`AppEnvironment.removeUnsealLeftovers`, docs/DESTRUCTIVE_PATHS.md R8).
 
+A WebKit store can span several directories. Before the first directory is moved into place,
+Lumen tags the staged copies and records their labels and transaction ID in `webdata.forced`.
+After the last move succeeds, Lumen clears the marker, removes the tags, then removes the
+marker. If the process exits between moves, the next launch or recovery authenticates the
+entire archive before discarding its tagged copies. The tag survives when the parent
+process archives the helper's home and restores it elsewhere.
+An unexpected directory at one of those destinations is preserved and stops recovery.
+
 ## Profile lifecycle
 
 ```

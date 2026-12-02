@@ -20,6 +20,8 @@ enum WindowProbeAction: Codable, Equatable {
     case search(String)
     /// A picture of the window's content as it is drawn now (PNG, base64), for a person to look at.
     case picture
+    /// The same profile window including its native Safari toolbar, for design review.
+    case safariWindowPicture
     /// Every editing and browsing action a person takes in a browser window, done as the key
     /// presses it, and what came of it, one line each in `detail` (`WindowAudit`). `withoutMenu`:
     /// with the menu bar emptied first, as a process had none before d4cb4ed (0.1.4) — the control.
@@ -27,6 +29,8 @@ enum WindowProbeAction: Codable, Equatable {
     /// A new tab on this address, after the window's last one: in Safari's window as File › New Tab
     /// at End and the address bar make one (`SafariTabs.openTab`), in ours as ⌘T and the address do.
     case openTab(String)
+    /// File > Close Tab with another tab open.
+    case closeSelectedTab
     /// The profile's downloads as View › Show Downloads lists them, in `detail`; found when the
     /// menu bar's item is routed to that list (`HostedDownloads`).
     case downloads
@@ -39,6 +43,9 @@ enum WindowProbeAction: Codable, Equatable {
     /// The profile's name and colour taken out of Safari's windows (false) or put back (true): what
     /// a page measures is compared between the two.
     case marker(Bool)
+    case connectionPanel(width: Int, picture: Bool)
+    case refreshConnection
+    case delayedConnectionRefresh(afterHeaders: Bool, leaveOpen: Bool, run: String)
     /// Typed into the window's address bar one key press at a time, as a person types, and nothing
     /// pressed after: what the field holds then and every exception thrown meanwhile, as JSON in
     /// `detail` (`AddressBarTyping`).
@@ -70,6 +77,7 @@ struct WindowLook: Codable, Equatable {
     /// The window's title, and whether the window says whose it is: by its title, by the chip in
     /// its toolbar (`SafariProfileMarker`).
     var windowTitle = ""
+    var windowMenuTitle: String?
     var titleNamesProfile = false
     var hasProfileChip = false
     /// The accessibility identifiers of the window's controls that are shown.
@@ -250,6 +258,12 @@ enum WindowProbe {
                                            isARepeat: false, keyCode: stroke.code) {
                 look.found = NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
             }
+        case .safariWindowPicture:
+            look.action = "Safari window picture"
+            if let window, SafariChromeHost.isBrowserWindow(window) {
+                look.picture = await pictureOfConnection(window)
+                look.found = look.picture != nil
+            }
         case .picture:
             look.action = "picture"
             if let view = window?.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -290,6 +304,11 @@ enum WindowProbe {
                     look.found = true
                 }
             }
+        case .closeSelectedTab:
+            if let window, SafariChromeHost.isBrowserWindow(window),
+               SafariTabs.tabs().filter({ $0.window === window }).count > 1 {
+                look.found = SafariTabs.send(["closeCurrentTab:"], to: window)
+            }
         case .downloads:
             look.action = "downloads"
             if SafariChromeHost.isHosting {
@@ -305,6 +324,28 @@ enum WindowProbe {
                 ?? (SafariChromeHost.isBrowserWindow(window) ? SafariChromeHost.frontPage(in: window) : nil) {
                 look.detail = await measured(by: page)
                 look.found = !look.detail.hasPrefix("error")
+            }
+        case .refreshConnection:
+            guard let info = session?.safariConnection else { break }
+            let previous = ProxyGeoLookup.services
+            defer { ProxyGeoLookup.services = previous }
+            let startup = info.location?.exitIP == "203.0.113.27" && info.milliseconds != nil
+            ProxyGeoLookup.services = [.init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?country=US&ip=203.0.113.28")!,
+                                             timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+            await info.refresh()
+            let refreshed = info.location?.exitIP == "203.0.113.28" && session?.exitLocation?.countryCode == "US" && info.milliseconds != nil
+            ProxyGeoLookup.services = []
+            await info.refresh()
+            look.found = startup && refreshed && info.lastCheckFailed && info.location?.exitIP == "203.0.113.28" && !info.checking
+            look.detail = "startup sample \(startup), manual refresh \(refreshed), failure shown \(info.lastCheckFailed)"
+        case .delayedConnectionRefresh(let afterHeaders, let leaveOpen, let run):
+            if let window, let info = session?.safariConnection {
+                (look.found, look.detail) = await delayedConnectionRefresh(in: window, info: info, afterHeaders: afterHeaders, leaveOpen: leaveOpen, run: run)
+            }
+        case .connectionPanel(let width, let picture):
+            look.action = "Safari connection panel"
+            if let window, SafariChromeHost.isBrowserWindow(window) {
+                (look.found, look.detail, look.picture) = await connectionPanel(in: window, width: width, picture: picture)
             }
         case .marker(let shown):
             look.action = shown ? "the profile's marker back" : "the profile's marker out"
@@ -369,9 +410,8 @@ enum WindowProbe {
         }
         if let window {
             look.controls = identifiers(in: window)
-            // What the Window menu lists the window as, where it lists it; else the window's own title.
-            let listed = NSApp.windowsMenu?.items.first { $0.target === window }?.title
-            look.windowTitle = listed ?? window.title
+            look.windowTitle = window.title
+            look.windowMenuTitle = NSApp.windowsMenu?.items.first { $0.target === window }?.title
             if SafariChromeHost.isHosting, SafariChromeHost.isBrowserWindow(window) {
                 let state = SafariProfileMarker.state(of: window)
                 look.titleNamesProfile = state.title
@@ -380,6 +420,152 @@ enum WindowProbe {
         }
         look.menuItems = menuShortcuts(NSApp.mainMenu)
         return look
+    }
+
+    /// Use the drawn toolbar control, then dismiss the popover and measure the same tab.
+    private static func connectionPanel(in window: NSWindow, width: Int, picture: Bool) async -> (Bool, String, String?) {
+        let original = window.frame
+        defer { window.setFrame(original, display: true) }
+        var frame = original
+        frame.size.width = CGFloat(width)
+        if let screen = window.screen { frame.origin.x = min(max(frame.minX, screen.visibleFrame.minX), screen.visibleFrame.maxX - frame.width) }
+        window.setFrame(frame, display: true)
+        try? await Task.sleep(for: .milliseconds(250))
+        guard let chip = window.titlebarAccessoryViewControllers.first(where: { $0.identifier?.rawValue == "PBProfileMarker" })?.view,
+              let page = SafariChromeHost.frontPage(in: window) else { return (false, "no chip or page", nil) }
+        let before = await measured(by: page)
+        let url = page.url
+        guard let button = chip.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "LumenProfileConnection" }),
+              button.isEnabled, !button.isAccessibilityExpanded(),
+              chip.hitTest(chip.convert(NSPoint(x: button.frame.midX, y: button.frame.midY), to: chip.superview)) === button else {
+            return (false, "the toolbar button does not receive clicks", nil)
+        }
+        button.performClick(nil)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while SafariProfileMarker.connectionPanelContent(of: window)?.window == nil && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard let panel = SafariProfileMarker.connectionPanelContent(of: window)?.window else {
+            return (false, "click did not open the panel, toolbar width " + String(Int(chip.frame.width)), nil)
+        }
+        try? await Task.sleep(for: .milliseconds(420))
+        let fits = window.screen?.visibleFrame.insetBy(dx: -1, dy: -1).contains(panel.frame) == true
+        let announcedOpen = button.isAccessibilityExpanded()
+        let open = await measured(by: page)
+        let image = picture ? await pictureOfConnection(window) : nil
+        button.performClick(nil)
+        let closing = ContinuousClock.now + .seconds(2)
+        while SafariProfileMarker.connectionPanelContent(of: window)?.window != nil && ContinuousClock.now < closing {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let closed = SafariProfileMarker.connectionPanelContent(of: window)?.window == nil && !button.isAccessibilityExpanded()
+        let after = await measured(by: page)
+        let compact = chip.frame.width < 90
+        let buttonFits = button.frame.width <= SafariProfileMarkerView.maximumWidth + 1 &&
+            chip.bounds.insetBy(dx: -1, dy: -1).contains(button.frame)
+        var repetitions = 0
+        func waitForPanel(shown: Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (SafariProfileMarker.connectionPanelContent(of: window)?.window != nil) != shown {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            return true
+        }
+        for _ in 0..<3 {
+            button.performClick(nil)
+            guard await waitForPanel(shown: true) else { break }
+            button.performClick(nil)
+            guard await waitForPanel(shown: false) else { break }
+            repetitions += 1
+        }
+        let good = buttonFits && fits && announcedOpen && closed && repetitions == 3 && compact == (width < 720) && !before.hasPrefix("error") && before == open && open == after && page.url == url
+        return (good, "window \(Int(window.frame.width)), chip \(Int(chip.frame.width)), button fits \(buttonFits), panel fits \(fits), closed \(closed), repeats \(repetitions), same page geometry \(before == open && open == after)", image)
+    }
+
+    /// Press the actual SwiftUI button, dismiss while the local service is waiting, then retry.
+    private static func delayedConnectionRefresh(in window: NSWindow, info: SafariConnectionInfo, afterHeaders: Bool, leaveOpen: Bool, run: String) async -> (Bool, String) {
+        guard let chip = window.titlebarAccessoryViewControllers.first(where: { $0.identifier?.rawValue == "PBProfileMarker" })?.view,
+              let button = chip.subviews.compactMap({ $0 as? NSButton }).first,
+              let page = SafariChromeHost.frontPage(in: window) else { return (false, "no profile button or page") }
+        let services = ProxyGeoLookup.services
+        var pendingAtStop = false
+        defer {
+            ProxyGeoLookup.services = services
+            if !pendingAtStop, SafariProfileMarker.connectionPanelContent(of: window)?.window != nil { button.performClick(nil) }
+        }
+        func service(_ query: String) -> ProxyGeoLookup.Service {
+            .init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?" + query)!, timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])
+        }
+        func wait(_ condition: () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition() {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            return true
+        }
+        func openAndPress() async -> Bool {
+            button.performClick(nil)
+            guard await wait({ SafariProfileMarker.connectionPanelContent(of: window)?.window != nil }),
+                  let content = SafariProfileMarker.connectionPanelContent(of: window), let panel = content.window else { return false }
+            try? await Task.sleep(for: .milliseconds(180))
+            content.layoutSubtreeIfNeeded()
+            // The 28-point button is at the trailing edge of the panel's header, inside its 16-point padding.
+            let y = content.isFlipped ? content.bounds.minY + 38 : content.bounds.maxY - 38
+            let point = content.convert(NSPoint(x: content.bounds.maxX - 30, y: y), to: nil)
+            for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                                     pressure: kind == .leftMouseDown ? 1 : 0) else { return false }
+                NSApp.postEvent(event, atStart: false)
+            }
+            return true
+        }
+
+        let lastIP = info.location?.exitIP
+        let wasFailed = info.lastCheckFailed
+        let hold = afterHeaders ? "body" : "headers"
+        let action = leaveOpen ? "stop" : "dismiss"
+        ProxyGeoLookup.services = [service("hold=\(hold)&delay=8&ip=203.0.113.29&action=\(action)&run=\(run)")]
+        guard await openAndPress(), await wait({ info.checking }) else { return (false, "refresh did not start") }
+        let responsive = await measured(by: page)
+        try? await Task.sleep(for: .milliseconds(200))
+        guard info.checking, !responsive.hasPrefix("error") else { return (false, "expected a pending request and a responsive page") }
+        if leaveOpen {
+            pendingAtStop = true
+            return (true, "profile will stop with an open panel and a pending request")
+        }
+        button.performClick(nil)
+        guard await wait({ !info.checking && SafariProfileMarker.connectionPanelContent(of: window)?.window == nil }) else {
+            return (false, "dismissed the panel but its delayed refresh is still running")
+        }
+        let kept = lastIP != nil && info.location?.exitIP == lastIP && wasFailed == info.lastCheckFailed
+        ProxyGeoLookup.services = [service("country=FR&ip=203.0.113.30")]
+        let started = Date()
+        let retried = await openAndPress()
+        let finished = await wait {
+            !info.checking && info.location?.exitIP == "203.0.113.30" && (info.location?.resolvedAt ?? .distantPast) >= started && !info.lastCheckFailed
+        }
+        return (kept && retried && finished, "previous sample kept \(kept), retry succeeded \(finished), page \(responsive)")
+    }
+
+    /// The window server includes the attached popover in this single-window capture.
+    private static func pictureOfConnection(_ browser: NSWindow) async -> String? {
+        let number = browser.windowNumber
+        return await Task.detached { () -> String? in
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            defer { try? FileManager.default.removeItem(at: file) }
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            tool.arguments = ["-x", "-o", "-l", String(number), file.path]
+            tool.standardInput = FileHandle.nullDevice
+            tool.standardError = FileHandle.nullDevice
+            do { try tool.run() } catch { return nil }
+            tool.waitUntilExit()
+            guard tool.terminationStatus == 0 else { return nil }
+            return try? Data(contentsOf: file).base64EncodedString()
+        }.value
     }
 
     /// Everything a page can measure of its window and its screen, as the page in front measures

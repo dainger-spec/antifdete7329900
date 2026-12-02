@@ -29,6 +29,8 @@ import os
 /// path stays as it was, for the sandboxed build and as the emergency switch (`isEnabled`).
 @MainActor
 final class ProfileProcess {
+    /// The helper reported a home access error and exited before it opened the profile.
+    static let homeUnavailableStatus: Int32 = EX_TEMPFAIL
     /// On by default in a build without the App Sandbox — the build that can host Safari's chrome,
     /// which needs a process of its own. `PB_PROFILE_PROCESS=0`, or `defaults write <bundle id>
     /// PBProfileProcess -bool NO`, is the emergency switch back to every profile in this one
@@ -48,7 +50,7 @@ final class ProfileProcess {
     private let log = Logger(subsystem: "PrivacyBrowser", category: "ProfileProcess")
     /// Called on the main actor when the child has exited, however it exited. It must not hold
     /// this object (capture it weakly): it is let go once it has been called (`didExit`).
-    var onExit: (@MainActor (Int32) -> Void)?
+    var onExit: (@MainActor (Int32) async -> Void)?
     /// What the profile tells the manager (`ProfileChannel`). It must not hold this object either.
     var onEvent: (@MainActor (ProfileEvent) -> Void)?
     /// Open for as long as the child runs: the key first, then commands. Closed when it has exited.
@@ -111,7 +113,7 @@ final class ProfileProcess {
 
         let process = Process()
         process.executableURL = executable
-        var arguments = ["--profile-session", profileID.uuidString]
+        var arguments = ["--profile-session", profileID.uuidString, "--manager-pid", String(getpid())]
         if !languages.isEmpty {
             // How CFPreferences reads a list from a command line: -AppleLanguages "(de-DE, en)".
             arguments += ["-AppleLanguages", "(\(languages.joined(separator: ", ")))"]
@@ -177,11 +179,9 @@ final class ProfileProcess {
             // still in the log, with its pid.
             Logger(subsystem: "PrivacyBrowser", category: "ProfileProcess")
                 .notice("Profile \(profileID.uuidString, privacy: .public)'s process \(pid, privacy: .public) ended: \(signaled ? "signal" : "exit status", privacy: .public) \(status, privacy: .public)")
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    child.onExit?(status)
-                    child.didExit()
-                }
+            Task { @MainActor in
+                await child.onExit?(status)
+                child.didExit()
             }
         }
         // Notice, not info: info lines are not kept, and which pid was which profile is the first

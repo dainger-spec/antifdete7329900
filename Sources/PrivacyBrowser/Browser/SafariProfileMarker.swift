@@ -61,16 +61,16 @@ enum SafariProfileMarker {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification] {
             _ = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
                 guard let window = note.object as? NSWindow else { return }
-                MainActor.assumeIsolated {
-                    if SafariChromeHost.isBrowserWindow(window) { mark(window) }
+                Task { @MainActor [weak window] in
+                    if let window, window.isVisible, SafariChromeHost.isBrowserWindow(window) { mark(window) }
                 }
             }
         }
     }
 
     private static func whereItExits(_ session: BrowserSession) -> ProfileExit {
-        guard let proxy = session.configuration.proxy else { return .direct }
-        return .proxy(endpoint: "\(proxy.host):\(proxy.port)", countryCode: session.exitLocation?.countryCode)
+        guard let endpoint = session.safariConnection?.endpoint ?? session.configuration.proxy?.displayAddress else { return .direct }
+        return .proxy(endpoint: endpoint, countryCode: session.exitLocation?.countryCode)
     }
 
     /// Where the profile exits became known after its window was up: the chip shows the flag.
@@ -110,21 +110,8 @@ enum SafariProfileMarker {
         }
         guard !droppedForGeometry, accessory(of: window) == nil else { return }
         let before = geometry(of: window)
-        let host = NSHostingView(rootView: SafariProfileMarkerView(model: model))
-        host.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: SafariProfileMarkerView.height))
-        container.addSubview(host)
-        NSLayoutConstraint.activate([
-            host.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            host.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 2),
-        ])
-        let controller = NSTitlebarAccessoryViewController()
+        let controller = ConnectionAccessory(model: model, info: session?.safariConnection, window: window)
         controller.identifier = identifier
-        // Beside the toolbar's items, at its trailing end: never under the toolbar, which would
-        // make the window's chrome taller — a height every page measures.
-        controller.layoutAttribute = .trailing
-        controller.view = container
-        fit(controller)
         if let exception = PBCatchException({ window.addTitlebarAccessoryViewController(controller) }) {
             log.error("Safari's window took no chip: \(exception.name.rawValue, privacy: .public)")
             return
@@ -137,11 +124,142 @@ enum SafariProfileMarker {
         }
     }
 
-    /// The chip's room: as wide as the chip is now.
     private static func fit(_ controller: NSTitlebarAccessoryViewController?) {
-        guard let controller, let host = controller.view.subviews.first else { return }
-        let width = min(host.fittingSize.width, SafariProfileMarkerView.maximumWidth) + 12
-        controller.view.setFrameSize(NSSize(width: width, height: max(controller.view.frame.height, SafariProfileMarkerView.height)))
+        (controller as? ConnectionAccessory)?.fit()
+    }
+
+    private final class ChipArtwork: NSHostingView<SafariProfileMarkerView> {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private final class ConnectionButton: NSButton {
+        override var focusRingMaskBounds: NSRect { bounds }
+
+        override func drawFocusRingMask() {
+            NSBezierPath(roundedRect: bounds, xRadius: Theme.controlRadius, yRadius: Theme.controlRadius).fill()
+        }
+    }
+
+    /// Each window owns its popover. Moving a tab or narrowing one window leaves the others alone.
+    private final class ConnectionAccessory: NSTitlebarAccessoryViewController, NSPopoverDelegate {
+        let model: BrowserChromeModel
+        let info: SafariConnectionInfo?
+        let host: ChipArtwork
+        let button = ConnectionButton()
+        private var compact: Bool
+        private let panel = NSPopover()
+        private var panelWork: Task<Void, Never>?
+        private var resizeObserver: NSObjectProtocol?
+
+        init(model: BrowserChromeModel, info: SafariConnectionInfo?, window: NSWindow) {
+            self.model = model
+            self.info = info
+            compact = window.frame.width < 720
+            host = ChipArtwork(rootView: SafariProfileMarkerView(model: model))
+            super.init(nibName: nil, bundle: nil)
+            layoutAttribute = .trailing
+            view = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: SafariProfileMarkerView.height))
+            button.title = ""
+            button.isBordered = false
+            button.setButtonType(.momentaryChange)
+            button.isEnabled = info != nil
+            button.setAccessibilityIdentifier("LumenProfileConnection")
+            button.target = self
+            button.action = #selector(togglePanel)
+            button.translatesAutoresizingMaskIntoConstraints = false
+            host.translatesAutoresizingMaskIntoConstraints = false
+            host.setAccessibilityElement(false)
+            view.addSubview(button)
+            button.addSubview(host)
+            NSLayoutConstraint.activate([button.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                         button.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 2),
+                                         button.widthAnchor.constraint(equalTo: host.widthAnchor),
+                                         button.heightAnchor.constraint(equalToConstant: SafariProfileMarkerView.height),
+                                         host.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+                                         host.centerYAnchor.constraint(equalTo: button.centerYAnchor)])
+            resizeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    if let window { self?.resize(for: window) }
+                }
+            }
+            panel.delegate = self
+            panel.behavior = .transient
+            panel.appearance = Theme.chromeAppearance
+            updateChip()
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        deinit {
+            panelWork?.cancel()
+            if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        }
+
+        func resize(for window: NSWindow) {
+            let narrow = window.frame.width < 720
+            guard compact != narrow else { return }
+            compact = narrow
+            updateChip()
+        }
+
+        private func updateChip() {
+            host.rootView = SafariProfileMarkerView(model: model, compact: compact, showsDisclosure: info != nil,
+                                                   expanded: panel.isShown)
+            button.setAccessibilityExpanded(panel.isShown)
+            fit()
+        }
+
+        func fit() {
+            let label = L("connection.title") + " · " + model.summary
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+            let width = min(host.fittingSize.width, SafariProfileMarkerView.maximumWidth) + 12
+            view.setFrameSize(NSSize(width: width, height: max(view.frame.height, SafariProfileMarkerView.height)))
+        }
+
+        @objc private func togglePanel() {
+            if panel.isShown { panel.performClose(nil); return }
+            guard let info, host.window != nil else { return }
+            let content = SafariConnectionPanel(info: info, profile: model, refresh: { [weak self] in
+                guard let self, !info.checking else { return }
+                self.panelWork?.cancel()
+                self.panelWork = Task { await info.refresh() }
+            })
+                .onExitCommand { [weak self] in self?.panel.performClose(nil) }
+            let controller = NSHostingController(rootView: content)
+            panel.contentViewController = controller
+            panel.contentSize = controller.view.fittingSize
+            panel.animates = false
+            panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            if panel.isShown { panelWork = Task { await info.readTraffic() } }
+        }
+
+        func popoverDidShow(_ notification: Notification) {
+            updateChip()
+        }
+
+        func popoverWillClose(_ notification: Notification) {
+            panelWork?.cancel()
+            panelWork = nil
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            if !panel.isShown {
+                panel.contentViewController = nil
+                updateChip()
+            }
+        }
+
+        override func viewWillDisappear() {
+            panel.performClose(nil)
+            super.viewWillDisappear()
+        }
+
+        var panelContent: NSView? { panel.isShown ? panel.contentViewController?.view : nil }
+    }
+
+    static func connectionPanelContent(of window: NSWindow) -> NSView? {
+        (accessory(of: window) as? ConnectionAccessory)?.panelContent
     }
 
     private static func accessory(of window: NSWindow) -> NSTitlebarAccessoryViewController? {

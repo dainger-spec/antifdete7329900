@@ -28,7 +28,14 @@ struct BrowsingPreferences: Codable, Equatable {
     var dockInitials = 2
     /// A profile opens again with the tabs it left open (Settings → Startup); not an ephemeral one,
     /// nor one that keeps no history.
-    var restoreTabs = false
+    var restoreTabs = true
+    /// On upgrade, profiles created under the previous default keep their old behaviour.
+    /// Choosing the switch explicitly applies that choice to every profile.
+    var restoreTabsFrom: Date?
+
+    func restoresSession(createdAt: Date) -> Bool {
+        restoreTabs && (restoreTabsFrom.map { createdAt >= $0 } ?? true)
+    }
 
     static let zoomChoices: [Double] = [0.75, 0.85, 0.9, 1, 1.1, 1.15, 1.25, 1.5, 1.75, 2]
 
@@ -95,7 +102,8 @@ final class AppSettings: ObservableObject {
         static let downloadFolderBookmark = "PBSettingsDownloadFolderBookmark"
         static let askWhereToSave = "PBSettingsAskWhereToSave"
         static let dockInitials = "PBSettingsDockInitials"
-        static let restoreTabs = "PBSettingsRestoreTabs"
+        static let legacyRestoreTabs = "PBSettingsRestoreTabs"
+        static let tabRestoration = "PBSettingsTabRestoration"
         /// `ProfileProcess.isEnabled` reads it: the switch was there before the settings window.
         static let profileProcess = "PBProfileProcess"
     }
@@ -137,6 +145,10 @@ final class AppSettings: ObservableObject {
     @Published var browsing: BrowsingPreferences {
         didSet {
             guard browsing != oldValue else { return }
+            if browsing.restoreTabs != oldValue.restoreTabs {
+                browsing.restoreTabsFrom = nil
+                defaults.set(browsing.restoreTabs, forKey: Key.tabRestoration)
+            }
             store(browsing)
             BrowsingPreferences.current = browsing
             onBrowsingChange?(browsing)
@@ -173,7 +185,18 @@ final class AppSettings: ObservableObject {
         if let initials = defaults.object(forKey: Key.dockInitials) as? Int, (0...3).contains(initials) {
             browsing.dockInitials = initials
         }
-        browsing.restoreTabs = defaults.object(forKey: Key.restoreTabs) as? Bool ?? false
+        if let since = defaults.object(forKey: Key.tabRestoration) as? Date {
+            browsing.restoreTabsFrom = since
+        } else if let choice = defaults.object(forKey: Key.tabRestoration) as? Bool {
+            browsing.restoreTabs = choice
+        } else if defaults.bool(forKey: Key.legacyRestoreTabs) {
+            defaults.set(true, forKey: Key.tabRestoration)
+        } else {
+            // Profile creation dates are stored to the second in the vault.
+            let since = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+            browsing.restoreTabsFrom = since
+            defaults.set(since, forKey: Key.tabRestoration)
+        }
         self.browsing = browsing
         BrowsingPreferences.current = browsing
         openDownloadFolder()
@@ -186,7 +209,6 @@ final class AppSettings: ObservableObject {
         defaults.set(browsing.pageZoom, forKey: Key.pageZoom)
         defaults.set(browsing.askWhereToSave, forKey: Key.askWhereToSave)
         defaults.set(browsing.dockInitials, forKey: Key.dockInitials)
-        defaults.set(browsing.restoreTabs, forKey: Key.restoreTabs)
         if let folder = browsing.downloadFolder {
             defaults.set(folder, forKey: Key.downloadFolder)
         } else {

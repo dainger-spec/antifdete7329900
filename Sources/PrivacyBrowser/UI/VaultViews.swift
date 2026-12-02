@@ -54,6 +54,7 @@ struct LockScreen<Content: View>: View {
     let subtitle: String
     /// The line at the foot: which vault this is, or where it is made.
     var footer: String?
+    var columnWidth: CGFloat = 400
     @ViewBuilder let content: () -> Content
     @State private var appeared = false
     @ObservedObject private var appearance = AppearancePreferences.shared
@@ -106,7 +107,7 @@ struct LockScreen<Content: View>: View {
                     .padding(.top, Self.formGap)
                     .offset(y: appeared || Motion.isReduced(reduceMotion) ? 0 : 10)
             }
-            .frame(maxWidth: 400)
+            .frame(maxWidth: columnWidth)
             .padding(.horizontal, 24)
             .opacity(appeared ? 1 : 0)
             Spacer(minLength: 40)

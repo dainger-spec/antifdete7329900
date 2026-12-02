@@ -83,7 +83,7 @@ final class VMFailureTests: XCTestCase {
 
     func testEveryKindHasAWordOfItsOwn() {
         XCTAssertEqual(Set(VMFailureKind.allCases.map(\.rawValue)),
-                       ["noRoom", "limit", "disk", "files", "notSupportedHere", "noBase", "catalog",
+                       ["noRoom", "limit", "disk", "files", "inUse", "notSupportedHere", "noBase", "catalog",
                         "nothingOffered", "image", "needsUpdate", "installation", "noVirtualization"])
     }
 

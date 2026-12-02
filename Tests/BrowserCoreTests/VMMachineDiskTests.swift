@@ -4,6 +4,34 @@ import Foundation
 import XCTest
 
 final class VMMachineDiskTests: XCTestCase {
+    func testIndependentOwnersAndBaseCloneLock() throws {
+        let library = VMLibrary(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let one = library.machine(for: UUID()), two = library.machine(for: UUID())
+        XCTAssertNil(try VMMachineAccess.claimIfPresent(one.directory))
+        for files in [library.base, one, two] {
+            try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        }
+        do {
+            let first = try one.claim(), second = try two.claim()
+            defer { withExtendedLifetime((first, second)) {} }
+            XCTAssertThrowsError(try one.claim()) { XCTAssertEqual(VMFailureKind.of($0), .inUse) }
+        }
+        do {
+            let base = try library.base.claim()
+            defer { withExtendedLifetime(base) {} }
+            XCTAssertThrowsError(try one.prepareDisk(baseDirectory: library.baseDirectory) { Data() }) {
+                XCTAssertEqual(VMFailureKind.of($0), .inUse)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: one.disk.path))
+        }
+        let reader = try VMMachineAccess(directory: library.baseDirectory, shared: true)
+        defer { withExtendedLifetime(reader) {} }
+        XCTAssertNoThrow(try VMMachineAccess(directory: library.baseDirectory, shared: true))
+        XCTAssertThrowsError(try library.base.claim()) { XCTAssertEqual(VMFailureKind.of($0), .inUse) }
+        XCTAssertNoThrow(try one.claim())
+    }
+
     func testExistingMachineSurvivesRepeatedPreparationAndMissingMetadata() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -19,7 +47,7 @@ final class VMMachineDiskTests: XCTestCase {
                 try machine.prepareDisk(baseDirectory: base.directory) { Data([2]) }
                 XCTFail("overlapping initialization succeeded")
             } catch {
-                XCTAssertEqual((error as NSError).domain, NSPOSIXErrorDomain)
+                XCTAssertEqual(VMFailureKind.of(error), .inUse)
             }
             return Data([1])
         }

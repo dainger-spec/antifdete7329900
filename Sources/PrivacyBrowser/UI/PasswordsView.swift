@@ -313,7 +313,7 @@ struct PasswordListView: View {
                         Button { edit(entry) } label: { Label(L("passwords.code.addToLogin"), systemImage: "lock.rotation") }
                             .buttonStyle(.lumenGhost)
                     }
-                    if let note = entry.note, !note.isEmpty { row(L("passwords.field.note"), note, copy: nil) }
+                    if let note = entry.note, !note.isEmpty { row(L("passwords.field.note"), note, copy: nil, lineLimit: nil) }
                     Divider()
                     // Which Mac made this version, and when by that Mac's clock: beside a version kept after a
                     // conflict, what the person tells the two apart by.
@@ -343,12 +343,12 @@ struct PasswordListView: View {
         }
     }
 
-    private func row(_ label: String, _ value: String, copy: String?) -> some View {
+    private func row(_ label: String, _ value: String, copy: String?, lineLimit: Int? = 3) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(label).foregroundStyle(.secondary).frame(width: 132, alignment: .leading)
             // The value takes the room there is: beside a spacer it was given half, and a note
             // went onto a second line with the first half empty.
-            Text(value).textSelection(.enabled).lineLimit(3)
+            Text(verbatim: value).textSelection(.enabled).lineLimit(lineLimit)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let copy {
                 Button { Self.copy(copy, concealed: false) } label: { Image(systemName: "doc.on.doc") }
@@ -399,9 +399,8 @@ struct PasswordListView: View {
                 Button { revealed.toggle() } label: { Image(systemName: revealed ? "eye.slash" : "eye") }
                     .buttonStyle(LumenIconButtonStyle())
             }
-            TextField(L("passwords.placeholder.note"), text: binding.note, prompt: Text(verbatim: ""), axis: .vertical)
-                .lineLimit(2...4)
-                .lumenField(L("passwords.placeholder.note"), isEmpty: binding.wrappedValue.note.isEmpty, height: nil)
+            LumenNoteEditor(text: binding.note, label: L("passwords.field.note"),
+                            placeholder: L("passwords.placeholder.note"), lines: 2...5)
             OneTimeCodeSetup(generator: binding.totp, input: binding.codeInput, saved: saved,
                              saveProblem: binding.wrappedValue.codeProblem,
                              onHelp: {
@@ -472,7 +471,7 @@ struct PasswordListView: View {
             error = L("passwords.error.origin")
             return
         }
-        let note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note = draft.note.nonblankNote
         // A secret typed and not added with its button is added by Save; one that is not a
         // secret stops the save and says why at its field, rather than be dropped.
         var generator = draft.totp

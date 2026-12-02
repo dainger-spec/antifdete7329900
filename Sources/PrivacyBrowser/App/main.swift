@@ -13,6 +13,12 @@ MainActor.assumeIsolated {
     // then, on its own, and what SIGPIPE ended before it could (LumenVM/main.swift does the same).
     signal(SIGPIPE, SIG_IGN)
     let arguments = CommandLine.arguments
+    #if DEBUG
+    if Bundle.main.object(forInfoDictionaryKey: "LumenNetworkGuardPreview") as? Bool == true {
+        UISnapshots.reviewNetworkGuard()
+        exit(0)
+    }
+    #endif
     // A link's relay (XrayRelays): into its sandbox and on to Xray, before anything else of the app
     // runs in this process.
     if arguments.count > 1, arguments[1] == XrayRelayLauncher.argument { XrayRelayLauncher.run(arguments: arguments) }

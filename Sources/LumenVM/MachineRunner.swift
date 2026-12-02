@@ -255,6 +255,8 @@ enum ProxyLatency {
 final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate {
     private let request: VMHelperRequest
     private var files: VMLibrary.MachineFiles!
+    private var machineAccess: VMMachineAccess?
+    private var libraryAccess: VMMachineAccess?
     private var machine: VZVirtualMachine?
     private var network: MachineNetwork?
     private var window: NSWindow?
@@ -279,11 +281,10 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var machineView: VZVirtualMachineView?
     /// Instant wake is asked for and this machine can be saved (the framework says so).
     private var canKeepState = false
-    /// The machine is being woken — its saved state read, then the machine resumed: until that is
-    /// done it can be neither paused nor saved.
-    private var waking = false
-    /// A close that came while the machine was being woken: done once it is awake (`sleep`).
-    private var sleepAfterWake = false
+    /// Virtualization accepts a pause only after start or restore-and-resume completes.
+    private var starting = false
+    private enum CloseAfterStart { case sleep, shutDown }
+    private var closeAfterStart: CloseAfterStart?
     /// This start woke the machine: its macOS is the one that was put to sleep.
     private var woken = false
     /// The app's panel of where the machine connects is open (`hosts on`).
@@ -331,8 +332,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         guard let directory = request.machineDirectory else { HelperIO.fail("The request names no machine.") }
         files = VMLibrary.MachineFiles(directory: URL(fileURLWithPath: directory, isDirectory: true))
         do {
+            if let path = request.libraryDirectory { libraryAccess = try VMMachineAccess(directory: URL(fileURLWithPath: path), shared: true) }
+            let base = request.baseDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            machineAccess = try files.prepareDisk(baseDirectory: base) { VZMacMachineIdentifier().dataRepresentation }
             try VMClipboardTransfer(files: files).discard()
-            try prepareMachine()
+            try prepareGuestFiles(in: files)
             guard let hardwareModel = VZMacHardwareModel(dataRepresentation: try Data(contentsOf: files.hardwareModel)),
                   hardwareModel.isSupported else {
                 HelperIO.fail("This machine's macOS cannot run on this Mac (its virtual Mac model is not supported here).",
@@ -425,20 +429,46 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             network?.restartUDP()
             HelperIO.log("network: this Mac woke from sleep; the UDP associations are made anew")
         }
-        guard request.settingsRevision != nil, machine != nil, !finished, !stopping, !waking else { return }
+        guard request.settingsRevision != nil, machine != nil, !finished, !stopping, !starting else { return }
         HelperIO.log("clock: this Mac woke from sleep; the machine is told to ask for the time")
         tellTheGuestItWoke()
     }
 
     // MARK: The machine's files
 
-    /// A profile's machine that has no disk yet is made from the base: its disk a copy-on-write
-    /// clone (no room taken until the two differ), its firmware variables a copy, and an identifier
-    /// of its own — to macOS inside, and to Apple's services, another Mac than the base and than
-    /// every other profile's.
-    private func prepareMachine() throws {
-        let base = request.baseDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        try files.prepareDisk(baseDirectory: base) { VZMacMachineIdentifier().dataRepresentation }
+    /// All guest-visible launch files belong to the helper that owns the disk.
+    private func prepareGuestFiles(in files: VMLibrary.MachineFiles) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: files.share, withIntermediateDirectories: true)
+        if let settings = request.guestSettingsText {
+            try VMShareFile.write(Data(settings.utf8), to: files.settings, stagingIn: files.directory)
+        }
+        if let path = request.guestToolsDirectory {
+            let source = URL(fileURLWithPath: path, isDirectory: true)
+            func copyTool(_ name: String, to folder: URL, executable: Bool) throws {
+                let data = try Data(contentsOf: source.appendingPathComponent(name))
+                try VMShareFile.write(data, to: folder.appendingPathComponent(name), stagingIn: files.directory, executable: executable)
+            }
+            if request.guestSettingsText == nil {
+                // The base exposes the installer to Finder during guest setup.
+                let names = try manager.contentsOfDirectory(atPath: path)
+                guard !names.isEmpty else { throw VMFailure(.files, "The guest tools folder is empty.") }
+                for name in names where !name.hasPrefix(".") && name != "update.sh" {
+                    try copyTool(name, to: files.share, executable: name.hasSuffix(".command") || name.hasSuffix(".sh"))
+                }
+                try? VMShareFile.removeEntry(files.status)
+            } else if manager.fileExists(atPath: source.appendingPathComponent(VMGuestSettings.scriptFileName).path) {
+                do {
+                    try manager.createDirectory(at: files.tools, withIntermediateDirectories: true)
+                    for name in [VMGuestSettings.scriptFileName, "update.sh"] { try copyTool(name, to: files.tools, executable: true) }
+                } catch { HelperIO.log("Could not prepare the read-only guest tools") }
+                try? copyTool(VMGuestSettings.scriptFileName, to: files.share, executable: true)
+            }
+        }
+        if request.placesWallpaper == true {
+            let display = request.display
+            Task.detached(priority: .userInitiated) { VMWallpaper.place(for: display, in: files) }
+        }
     }
 
     // MARK: The window
@@ -764,7 +794,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         screenSleepCheck = nil
         guard !finished else { return }
         let coverUp = startCover.map { cover in MainActor.assumeIsolated { cover.isUp } } ?? false
-        if screenSleep.check(at: Date(), busy: stopping || waking || coverUp) == .sleep {
+        if screenSleep.check(at: Date(), busy: stopping || starting || coverUp) == .sleep {
             leaveScreenSleepWord(true)
             screenSleepAskedAt = Date()
             HelperIO.log("screen: the window has been out of sight for \(Int(VMScreenSleep.after)) s; the machine's display is put to sleep")
@@ -981,7 +1011,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         }
         clipboardTask?.cancel()
         clipboardTask = nil
-        if let files { try? VMClipboardTransfer(files: files).discard() }
+        if machineAccess != nil, let files { try? VMClipboardTransfer(files: files).discard() }
     }
 
     private static let clipboardOrigin = NSPasteboard.PasteboardType("io.lumenbrowser.vm-clipboard-origin")
@@ -1274,6 +1304,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     private func start(_ machine: VZVirtualMachine, notWoken refusal: VMWakeRefusal?) {
+        starting = true
         startedAt = Date()
         putUpCover(woken: false)
         machine.start { result in
@@ -1281,8 +1312,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 switch result {
                 case .failure(let error): self.fail(error)
                 case .success:
-                    self.startClipboardSync()
-                    HelperIO.emit(VMHelperEvent(kind: .started, notWoken: refusal?.rawValue))
+                    self.didStart(notWoken: refusal)
                 }
             }
         }
@@ -1293,35 +1323,44 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// its own. A state the framework does not take is no reason not to start: the machine then
     /// starts anew, as after a Mac lost power.
     ///
-    /// Closed while this goes on (`sleepAfterWake`): put to sleep again once it is awake. A state
+    /// Closed while this goes on (`closeAfterStart`): put to sleep again once it is awake. A state
     /// the framework did not take leaves nothing to keep, and a machine that never ran is not
     /// started only to be closed.
     private func wake(_ machine: VZVirtualMachine) {
-        waking = true
+        starting = true
         machine.restoreMachineStateFrom(url: files.state) { error in
             DispatchQueue.main.async {
                 self.removeSavedState()
                 if let error {
-                    self.waking = false
                     HelperIO.log("wake: the saved state was not taken (\(Self.kind(of: error)))")
-                    if self.sleepAfterWake { self.finish() }
+                    if self.closeAfterStart != nil { self.finish() }
                     return self.start(machine, notWoken: .failed)
                 }
                 machine.resume { result in
                     DispatchQueue.main.async {
-                        self.waking = false
                         switch result {
                         case .failure(let error):
                             self.fail(error)
                         case .success:
                             self.woken = true
                             self.tellTheGuestItWoke()
-                            HelperIO.emit(VMHelperEvent(kind: .started, woke: true))
-                            if self.sleepAfterWake { self.sleep() } else { self.startClipboardSync() }
+                            self.didStart(notWoken: nil)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func didStart(notWoken refusal: VMWakeRefusal?) {
+        starting = false
+        HelperIO.emit(VMHelperEvent(kind: .started, woke: woken ? true : nil, notWoken: refusal?.rawValue))
+        let close = closeAfterStart
+        closeAfterStart = nil
+        switch close {
+        case .sleep: sleep()
+        case .shutDown: shutDown(asking: false)
+        case nil: startClipboardSync()
         }
     }
 
@@ -1348,7 +1387,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// is closed in it that nobody chose to close.
     func stop(asking: Bool) {
         guard canKeepState else { return shutDown(asking: asking) }
-        if asking, let window, !waking, !stopping, !finished, guestWaitsForItsNextStart() {
+        if asking, let window, !starting, !stopping, !finished, guestWaitsForItsNextStart() {
             let alert = NSAlert()
             alert.messageText = text("nextStartQuestion", "Shut down this machine this time?")
             alert.informativeText = text("nextStartDetail", "A keyboard layout or a menu bar setting was written in its macOS, "
@@ -1380,35 +1419,35 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         return said.asOf(start: woken ? nil : startedAt, written: written).waitsForTheNextStart
     }
 
-    /// How long a close that came during a wake waits for the wake to end: the app gives a machine
-    /// 75 seconds on Lock and Quit (`VMCenter.stopAll`), and the save after the wake needs time too.
-    static let wakePatience: TimeInterval = 45
+    /// Lock and Quit give the helper 75 seconds in total. Leave time for the save after launch.
+    private static let startPatience: TimeInterval = 45
 
-    /// Saves the machine as it is — paused, its memory written beside its disk, then ended — for
-    /// its next start to wake. What goes wrong on the way is no reason to lose what is open in
-    /// it: the machine then goes on, and is shut down as a Mac is.
-    ///
-    /// Asked for while the machine is being woken (its window closed, Lock, Quit, this Mac's
-    /// shutdown — in the seconds a wake takes), it cannot be paused yet, and what it was put to
-    /// sleep with is in the state being read: it is put to sleep again once it is awake (`wake`),
-    /// not shut down. A wake that has not ended in `wakePatience` is not waited for: the process
-    /// ends, and a state not yet taken stays for the next start.
-    private func sleep() {
-        guard let machine, !finished else { exit(0) }
-        guard !stopping else { return }
-        if waking {
-            guard !sleepAfterWake else { return }
-            sleepAfterWake = true
-            window?.title = request.windowTitle + " — " + text("sleeping", "saving…")
-            titleBar?.status = text("sleeping", "saving…")
-            HelperIO.log("sleep: asked for while the machine is being woken; it is put to sleep once it is awake")
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakePatience) { [weak self] in
-                guard let self, self.waking, !self.stopping, !self.finished else { return }
-                HelperIO.log("sleep: the wake did not end in time; the machine is ended")
+    private func deferCloseWhileStarting(_ action: CloseAfterStart) -> Bool {
+        guard starting else { return false }
+        let first = closeAfterStart == nil
+        // Lock, EOF, or another window-close may follow an explicit shutdown.
+        if closeAfterStart != .shutDown { closeAfterStart = action }
+        let status = closeAfterStart == .sleep ? text("sleeping", "saving…") : text("stopping", "shutting down…")
+        window?.title = request.windowTitle + " — " + status
+        titleBar?.status = status
+        if first {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.startPatience) { [weak self] in
+                guard let self, self.starting, !self.finished else { return }
+                HelperIO.log("close: startup did not finish in time")
+                if self.closeAfterStart == .sleep, !self.files.hasSavedState {
+                    HelperIO.emit(VMHelperEvent(kind: .notKept))
+                }
                 self.finish()
             }
-            return
         }
+        return true
+    }
+
+    /// Pauses the running guest and saves its memory beside the disk. If the save fails,
+    /// resume it and request an orderly shutdown.
+    private func sleep() {
+        guard let machine, !finished else { exit(0) }
+        guard !stopping, !deferCloseWhileStarting(.sleep) else { return }
         stopping = true
         haltCover()
         window?.title = request.windowTitle + " — " + text("sleeping", "saving…")
@@ -1497,6 +1536,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             }
             return
         }
+        guard !deferCloseWhileStarting(.shutDown) else { return }
         stopping = true
         haltCover()
         window?.title = request.windowTitle + " — " + text("stopping", "shutting down…")

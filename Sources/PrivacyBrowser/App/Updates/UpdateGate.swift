@@ -31,7 +31,7 @@ enum UpdateGate {
             for name in ["home.noindex", "home"] where FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
                 reasons.append("profile \(id.uuidString): Safari's home is not encrypted")
             }
-            if SafariHomeVault.isHeld(lock: folder.appendingPathComponent("home.lock")) {
+            if SafariHomeAccess.isBusy(folder) {
                 reasons.append("profile \(id.uuidString): a process still holds its home")
             }
         }

@@ -216,6 +216,8 @@ enum LicenseText {
     /// `invalid_credentials` is then the password's alone.
     static func error(_ failure: AccountFailure, withKey: Bool = false, passwordOnly: Bool = false) -> String {
         switch failure {
+        case .requestInProgress: return L("license.signIn.requestInProgress")
+        case .signInEnded: return L("license.signIn.ended")
         case .unreachable:
             return L("contract.error.unreachable")
         case .document(let check):

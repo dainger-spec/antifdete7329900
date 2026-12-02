@@ -2,19 +2,51 @@
 import Darwin
 import Foundation
 
-extension VMLibrary.MachineFiles {
-    public func prepareDisk(baseDirectory: URL?, newIdentity: () -> Data) throws {
-        let manager = FileManager.default
-        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Two helper processes may overlap during relaunch. Lock the directory inode before
-        // inspecting the disk or removing staging files. The kernel releases it on exit.
+/// Keeps the directory inode locked until this owner releases it or the process exits.
+public final class VMMachineAccess {
+    private let descriptor: Int32
+
+    public init(directory: URL, shared: Bool = false) throws {
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        while flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            close(fd)
+            if code == EWOULDBLOCK { throw VMFailure(.inUse, "Another Lumen process is using this machine.") }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
-        guard !isComplete else { return }
+        // An exclusive deletion may have unlinked the directory between open and flock.
+        var current = stat(), locked = stat()
+        guard fstat(fd, &locked) == 0, stat(directory.path, &current) == 0 else {
+            let code = errno
+            close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        guard current.st_dev == locked.st_dev, current.st_ino == locked.st_ino else {
+            close(fd)
+            throw POSIXError(.ESTALE)
+        }
+        descriptor = fd
+    }
+
+    public static func claimIfPresent(_ directory: URL) throws -> VMMachineAccess? {
+        do { return try VMMachineAccess(directory: directory) }
+        catch let error as POSIXError where error.code == .ENOENT { return nil }
+    }
+
+    deinit { close(descriptor) }
+}
+
+extension VMLibrary.MachineFiles {
+    public func claim() throws -> VMMachineAccess { try VMMachineAccess(directory: directory) }
+
+    @discardableResult
+    public func prepareDisk(baseDirectory: URL?, newIdentity: () -> Data) throws -> VMMachineAccess {
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let access = try claim()
+        guard !isComplete else { return access }
         if manager.fileExists(atPath: disk.path) {
             throw VMFailure(.files, "This machine has an existing disk but is missing firmware or identity files. Restore its metadata before starting it.")
         }
@@ -22,6 +54,11 @@ extension VMLibrary.MachineFiles {
             throw VMFailure(.noBase, "This machine has no disk, and no base system to make it from.")
         }
         let base = VMLibrary.MachineFiles(directory: baseDirectory)
+        guard manager.fileExists(atPath: baseDirectory.path) else {
+            throw VMFailure(.noBase, "The base system is not installed.")
+        }
+        let baseAccess = try VMMachineAccess(directory: baseDirectory, shared: true)
+        defer { withExtendedLifetime(baseAccess) {} }
         guard base.isComplete else {
             throw VMFailure(.noBase, "The base system is not installed.")
         }
@@ -51,6 +88,7 @@ extension VMLibrary.MachineFiles {
             for url in [cloning] + made { try? manager.removeItem(at: url) }
             throw error
         }
+        return access
     }
 }
 #endif

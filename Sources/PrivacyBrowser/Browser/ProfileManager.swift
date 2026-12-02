@@ -147,6 +147,7 @@ final class ProfileManager: ObservableObject {
     /// Profiles running in their own process (`ProfileProcess`, off unless asked for). A profile is
     /// in this or in `sessions`, never both.
     private var children: [UUID: ProfileProcess] = [:]
+    private var homeAccess: [UUID: SafariHomeAccess] = [:]
     /// The profiles whose own process has said its window is up (`.running`), and who waits for that.
     private var windowsUp: Set<UUID> = []
     private var windowWaiters: [UUID: [CheckedContinuation<Bool, Never>]] = [:]
@@ -202,9 +203,10 @@ final class ProfileManager: ObservableObject {
     /// hold the launch.
     static var rememberedLookupWait: TimeInterval = 1
 
-    /// Why a launch was refused before anything was decrypted (shown to the user).
+    /// Why a profile could not open, in the person's language.
     enum LaunchError: LocalizedError, Equatable {
         case invalidProxy(host: String)
+        case sessionAccess(String)
         /// The proxy answered 407 and the profile has no user name and password for it.
         case proxyNeedsCredentials(host: String)
         /// A process of the profile that an earlier run of the app left behind is still sealing
@@ -219,6 +221,7 @@ final class ProfileManager: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .invalidProxy(let host): return String(format: L("launch.error.proxyInvalid"), host)
+            case .sessionAccess(let name): return String(format: L("cookies.session.accessDenied"), name)
             case .proxyNeedsCredentials(let host): return String(format: L("launch.error.proxyNeedsCredentials"), host)
             case .stillSealing(let name): return String(format: L("launch.error.stillSealing"), name)
             case .openVPN(let name, let reason): return String(format: L("launch.error.openVPN"), name, reason)
@@ -270,17 +273,20 @@ final class ProfileManager: ObservableObject {
 
     /// The profile can have a point made or restored now: stopped, nothing under way, and its
     /// website data and Safari's home sealed (the archives on disk are the whole of it).
-    private func checkRestorable(_ id: UUID) throws {
-        guard !isRunning(id), !busyProfileIDs.contains(id) else { throw RestorePointRefusal.inUse }
+    private func checkRestorable(_ id: UUID) throws -> SafariHomeAccess {
+        guard !isRunning(id), !busyProfileIDs.contains(id),
+              let access = try SafariHomeAccess.claim(repository.directory(for: id)) else { throw RestorePointRefusal.inUse }
         guard !webDataVault.holdsUnsealedData(profileID: id), !safariHomeVault.holdsUnsealedHome(profileID: id) else {
             throw RestorePointRefusal.unsealed
         }
+        return access
     }
 
     /// Makes a restore point of a stopped profile (`ProfileRepository.createRestorePoint`); the
     /// profile is busy meanwhile, so it does not start while its files are copied.
     func createRestorePoint(_ id: UUID, name: String) async throws -> RestorePoint {
-        try checkRestorable(id)
+        let access = try checkRestorable(id)
+        defer { withExtendedLifetime(access) {} }
         busyProfileIDs.insert(id)
         defer { busyProfileIDs.remove(id) }
         let repository = repository
@@ -293,7 +299,8 @@ final class ProfileManager: ObservableObject {
     /// state it replaces kept as a point first. Returns that point.
     @discardableResult
     func restore(_ id: UUID, to pointID: UUID) async throws -> RestorePoint {
-        try checkRestorable(id)
+        let access = try checkRestorable(id)
+        defer { withExtendedLifetime(access) {} }
         busyProfileIDs.insert(id)
         defer { busyProfileIDs.remove(id) }
         let repository = repository
@@ -356,13 +363,11 @@ final class ProfileManager: ObservableObject {
         // killed) quits by itself when its channel closes, and seals the profile's data as it goes:
         // a second process on the same home and website data would write under it. Waited for, as
         // long as a stop waits for a process to seal, then refused.
-        if ProfileProcess.isEnabled, !runsInProfileProcess, safariHomeVault.isInUse(profileID: id) {
-            log.notice("\(id.uuidString, privacy: .public) is still held by a process an earlier run left: waiting for it to seal and quit")
-            guard await waitUntilHomeIsFree(of: id, seconds: 30) else {
-                if isShuttingDown { return }
-                throw LaunchError.stillSealing(name: (try? repository.summary(for: id).name) ?? "")
-            }
+        if !runsInProfileProcess {
+            do { homeAccess[id] = try await claimHome(of: id) }
+            catch is CancellationError where isShuttingDown { return }
         }
+        defer { if !isRunning(id) { homeAccess[id] = nil } }
         // Partial plaintext an unseal of this profile that did not finish left (R8): first, whatever
         // the launch then does, and before its archives are extracted again.
         AppEnvironment.removeUnsealLeftovers(vault: repository.root, of: id)
@@ -422,16 +427,17 @@ final class ProfileManager: ObservableObject {
             // long as a first launch does, since what it starts with stays; a lookup slower than
             // that leaves the remembered location, and the profile's process looks again and says
             // when the country changed.
-            var foundNow = false
+            var launchMeasurement: ProxyGeoLookup.Result?
             if stored.needsProxyLocation, stored.proxy == nil || (try? stored.proxy?.validate()) != nil {
                 let lookup = Task { await self.lookUpProxyLocation(stored, gateway: gateway) }
                 if let result = await Self.value(of: lookup, within: Self.firstLookupWait), result.location != nil {
                     proxyLookupFinished(result, for: id, name: summary.name, stored: stored)
                     stored = (try? repository.loadConfiguration(id, key: key)) ?? stored
-                    foundNow = true
+                    launchMeasurement = result
                 }
             }
-            try startInOwnProcess(id, summary: summary, stored: stored, forWarmUpOnly: !openingWindow, proxyLocationFound: foundNow, gateway: gateway)
+            guard !isShuttingDown else { return }
+            try await startInOwnProcess(id, summary: summary, stored: stored, forWarmUpOnly: !openingWindow, launchMeasurement: launchMeasurement, gateway: gateway)
             return
         }
         // Refuse a proxy that cannot be applied before decrypting anything: the profile must not
@@ -473,7 +479,9 @@ final class ProfileManager: ObservableObject {
             restored = try await webDataVault.prepareForLaunch(profileID: id, key: key)
             // What cookie recovery needs of the disk: before the store exists, and CFNetwork reads
             // (and rewrites) its cookie file.
-            if stored.keepsCookieSnapshots { storeState = CookieSnapshotKeeper.storeState(for: id, restored: restored) }
+            if stored.keepsCookieSnapshots {
+                storeState = await CookieSnapshotKeeper.storeState(for: id, restored: restored)
+            }
         }
         // The proxy's time zone and language should apply from the first page: the launch waits
         // a little for the lookup (briefly when a location is remembered for this proxy, which is
@@ -563,6 +571,21 @@ final class ProfileManager: ObservableObject {
             if !configuration.ephemeral { _ = try? await webDataVault.seal(profileID: id, key: key, activeStore: false) }
             throw error
         }
+        do {
+            let readable = try await repository.resumeLocalSession(for: id) { saved in
+                guard restored == .archive, storeState.state == .present, self.keepsOpenTabs(stored, of: id),
+                      let store = session.dataStore else { return }
+                try await LocalSessionCookies.resume(saved, in: store.httpCookieStore)
+            }
+            if !readable { onError?(L("cookies.session.restoreFailed")) }
+        } catch {
+            session.shutDown()
+            if !stored.ephemeral { _ = try? await webDataVault.seal(profileID: id, key: key) }
+            if let fileError = error as? CocoaError, [.fileReadNoPermission, .fileWriteNoPermission].contains(fileError.code) {
+                throw LaunchError.sessionAccess(summary.name)
+            }
+            throw error
+        }
         // Cookies the store lost, synced cookies, and cookies imported while the profile was
         // stopped: into its store before the first page loads.
         await prepareCookies(of: id, summary: summary, stored: stored, storeRestored: restored != .nothing,
@@ -592,6 +615,16 @@ final class ProfileManager: ObservableObject {
             SystemCameraFeed.shared.use(for: id)
         }
         // This launch's lookup (also one made only for the exit IP), else what was found before.
+        if SafariChromeHost.isHosting {
+            let userAgent = configuration.userAgent(hostSafariVersion: HostSafari.version)
+            let info = SafariConnectionInfo(proxy: stored.proxy, routing: configuration.webRTCRouting,
+                                           location: stored.rememberedProxyLocation, store: session.dataStore) {
+                await ProxyGeoLookup.lookUp(proxy: stored.proxy, gateway: gateway, userAgent: userAgent)
+            }
+            info.onLocationChange = { [weak session] location in session?.exitLocation = location }
+            if let found = lookup?.location { info.received(found, latency: lookup?.latency) }
+            session.safariConnection = info
+        }
         session.exitLocation = lookup?.location ?? stored.rememberedProxyLocation
         // In a per-profile child process, Safari's own chrome is the window and the profile's web
         // view is its content (SafariChromeHost); everywhere else, and on a macOS where that is
@@ -628,7 +661,7 @@ final class ProfileManager: ObservableObject {
     /// answer applies at its next launch. For a profile that does not follow its proxy, the user's
     /// own languages, as Safari uses them.
     private func startInOwnProcess(_ id: UUID, summary: ProfileSummary, stored: ProfileConfiguration,
-                                   forWarmUpOnly: Bool = false, proxyLocationFound: Bool = false, gateway: ProxyGateway? = nil) throws {
+                                   forWarmUpOnly: Bool = false, launchMeasurement: ProxyGeoLookup.Result? = nil, gateway: ProxyGateway? = nil) async throws {
         // LumenProfile, never the app's own executable: in a build with the network guard that one
         // carries the app's keychain, which every profile would then share (`ProfileExecutable`).
         let executable: URL
@@ -647,7 +680,12 @@ final class ProfileManager: ObservableObject {
         // Safari's own state has to be on disk before its frameworks read it, which happens while
         // the child builds its window — before the launch inside the child unseals the WebKit data.
         let key = try repository.profileKey(for: id)
-        try safariHomeVault.prepareForLaunch(profileID: id, key: key)
+        let grant = try repository.grant(for: id)
+        let preparation = try await safariHomeVault.prepareForLaunch(profileID: id, key: key)
+        guard !isShuttingDown else {
+            try await safariHomeVault.closeUnstartedHome(preparation, profileID: id, key: key)
+            return
+        }
         // The system camera's render config and its "active" flag live in the app group, which a
         // profile's own process is kept out of (`ProfileExecutable`, no app-group entitlement). So the
         // parent — which can reach it — writes the config and reads whether the extension is on, and
@@ -661,22 +699,30 @@ final class ProfileManager: ObservableObject {
         // page sees a stray "Lumen Camera" among its devices; one that uses it is told only whether
         // the device is listed now — else it gets no camera at once (`SystemCamera.activeForLaunch`).
         let systemCameraActive = SystemCamera.shared.activeForLaunch(usesSystemCamera: usesSystemCamera)
-        let child = try ProfileProcess.start(
-            profileID: id,
-            executable: executable,
-            vaultRoot: repository.root,
-            grant: repository.grant(for: id),
-            home: safariHomeVault.homeDirectory(for: id),
-            languages: languages,
-            locale: languages.first.map { $0.replacingOccurrences(of: "-", with: "_") },
-            timeZone: stored.timeZoneIdentifier ?? location?.timeZoneIdentifier,
-            forWarmUpOnly: forWarmUpOnly,
-            proxyLocationFound: proxyLocationFound,
-            preferences: BrowsingPreferences.current.forProfileProcess,
-            menusInAppLanguage: stored.menusInAppLanguage,
-            cameraAllowed: cameraAllowed(),
-            systemCameraActive: systemCameraActive,
-            routes: LocalRelays.routes(for: stored.proxy, owner: id), gateway: gateway)
+        let child: ProfileProcess
+        do {
+            homeAccess[id]?.handOffToChild()
+            child = try ProfileProcess.start(
+                profileID: id,
+                executable: executable,
+                vaultRoot: repository.root,
+                grant: grant,
+                home: safariHomeVault.homeDirectory(for: id),
+                languages: languages,
+                locale: languages.first.map { $0.replacingOccurrences(of: "-", with: "_") },
+                timeZone: stored.timeZoneIdentifier ?? location?.timeZoneIdentifier,
+                forWarmUpOnly: forWarmUpOnly,
+                proxyLocationFound: launchMeasurement?.location != nil,
+                preferences: BrowsingPreferences.current.forProfileProcess,
+                menusInAppLanguage: stored.menusInAppLanguage,
+                cameraAllowed: cameraAllowed(),
+                systemCameraActive: systemCameraActive,
+                routes: LocalRelays.routes(for: stored.proxy, owner: id), gateway: gateway)
+        } catch {
+            try homeAccess[id]?.reclaimHome(in: repository.directory(for: id))
+            try await safariHomeVault.closeUnstartedHome(preparation, profileID: id, key: key)
+            throw error
+        }
         // The process object is held by `children` and, until its exit has been handled, by its own
         // termination handler — never by what it calls: each of these held it, and it and its
         // pipes were never freed (`ProfileProcess.didExit`).
@@ -688,6 +734,9 @@ final class ProfileManager: ObservableObject {
             case .running(let hostsSafariChrome):
                 // A process stopped meanwhile says it too, as its launch returns into its quit.
                 guard self.children[id] === child else { break }
+                if hostsSafariChrome, let location = launchMeasurement?.location {
+                    child.send(.connectionMeasurement(location, latency: launchMeasurement?.latency))
+                }
                 self.windowsUp.insert(id)
                 self.resumeWindowWaiters(of: id, up: true)
                 self.onProfileRunning?(id, hostsSafariChrome)
@@ -769,6 +818,8 @@ final class ProfileManager: ObservableObject {
                 return
             }
             self.endCookieRequests(of: id)
+            let access = self.homeAccess.removeValue(forKey: id)
+            defer { withExtendedLifetime(access) {} }
             self.children[id] = nil
             self.endWebDriver(of: id)
             self.releaseWebRTC(of: id, pid: child.processIdentifier)
@@ -777,8 +828,9 @@ final class ProfileManager: ObservableObject {
             self.windowsUp.remove(id)
             self.resumeWindowWaiters(of: id, up: false)
             self.runningProfileIDs.remove(id)
-            // Sealing on its own (`.sealing`) ends with the process.
-            self.busyProfileIDs.remove(id)
+            // Keep the home reserved across the parent's seal, including after a crash where
+            // the child had no chance to announce that it was stopping.
+            self.busyProfileIDs.insert(id)
             // A warm-up cannot outlive the process it ran in; what it collected is still shown.
             if self.reportedWarmUp[id]?.isRunning == true { self.reportedWarmUp[id]?.phase = .stopped }
             // Nor a scenario's run.
@@ -788,7 +840,12 @@ final class ProfileManager: ObservableObject {
             // (the next launch takes it from there, as any crash residue).
             var sealed = true
             do {
-                try self.safariHomeVault.seal(profileID: id, key: key)
+                try access?.reclaimHome(in: self.repository.directory(for: id))
+                try await self.safariHomeVault.seal(profileID: id, key: key)
+            } catch let error as POSIXError where error.code == .EBUSY && status == ProfileProcess.homeUnavailableStatus {
+                // The helper already explained why it could not start. Let the actual writer
+                // finish before recovering its data.
+                self.sealHomeWhenFree(summary)
             } catch {
                 sealed = false
                 self.log.error("Could not seal Safari's home for \(id.uuidString, privacy: .public): \(error.logKind, privacy: .public) \(String(describing: error), privacy: .private)")
@@ -796,10 +853,11 @@ final class ProfileManager: ObservableObject {
             }
             // A stop asked for from here takes this handler away first, so this is a process that
             // ended on its own: said, not only logged.
-            if status != 0 {
+            if status != 0 && status != ProfileProcess.homeUnavailableStatus {
                 self.log.error("Profile \(id.uuidString, privacy: .public) exited with status \(status, privacy: .public)")
                 self.onError?(String(format: L(sealed ? "profile.crashed" : "profile.crashedUnsealed"), summary.name))
             }
+            self.busyProfileIDs.remove(id)
             self.onReturnToProfiles?()
             self.onChildExited?(id, status)
         }
@@ -1086,13 +1144,15 @@ final class ProfileManager: ObservableObject {
 
     /// A profile that keeps them — not an ephemeral one, nor one that keeps no history: what it
     /// left open is as much a record of where it went as its history.
-    private func keepsOpenTabs(_ configuration: ProfileConfiguration) -> Bool {
-        BrowsingPreferences.current.restoreTabs && !configuration.ephemeral && configuration.historyEnabled
+    private func keepsOpenTabs(_ configuration: ProfileConfiguration, of id: UUID) -> Bool {
+        guard !configuration.ephemeral, configuration.historyEnabled,
+              let summary = try? repository.summary(for: id) else { return false }
+        return BrowsingPreferences.current.restoresSession(createdAt: summary.createdAt)
     }
 
     /// The tabs a start opens again, when the settings ask and the profile keeps them.
     private func restorableTabs(of id: UUID, _ configuration: ProfileConfiguration) -> OpenTabs? {
-        guard keepsOpenTabs(configuration) else { return nil }
+        guard keepsOpenTabs(configuration, of: id) else { return nil }
         do {
             return try repository.openTabs(for: id)
         } catch {
@@ -1104,18 +1164,14 @@ final class ProfileManager: ObservableObject {
     /// What a stopping profile leaves open is kept for its next start; with the setting off, or a
     /// profile that keeps none, what was kept is forgotten. A run without a window of the user's (a
     /// warm-up) leaves what was kept as it was.
-    ///
-    /// `emptyForgets`: in Safari's window, where the person's windows are read as they stand
-    /// (`SafariTabs`), windows that held no page at the end — start pages alone — leave nothing
-    /// open: the tabs of the run before, closed since, are forgotten rather than opened again.
-    private func rememberOpenTabs(of id: UUID, _ tabs: OpenTabs?, configuration: ProfileConfiguration,
-                                  emptyForgets: Bool = false) {
+    /// An observed window with only a start page means the previous tabs have all been closed.
+    private func rememberOpenTabs(of id: UUID, _ tabs: OpenTabs?, configuration: ProfileConfiguration) {
         do {
-            if !keepsOpenTabs(configuration) {
+            if !keepsOpenTabs(configuration, of: id) {
                 try repository.removeOpenTabs(for: id)
             } else if let tabs, !tabs.windows.isEmpty {
                 try repository.saveOpenTabs(tabs, for: id)
-            } else if tabs != nil, emptyForgets {
+            } else if tabs != nil {
                 try repository.removeOpenTabs(for: id)
             }
         } catch {
@@ -1245,7 +1301,11 @@ final class ProfileManager: ObservableObject {
             return
         }
         proxyLookupFinished(result, for: id, name: name, stored: stored)
-        if running, let found = result.location { sessions[id]?.exitLocation = found; proxyLocationUnknown.remove(id) }
+        if running, let found = result.location {
+            if let info = sessions[id]?.safariConnection { info.received(found, latency: result.latency) }
+            else { sessions[id]?.exitLocation = found }
+            proxyLocationUnknown.remove(id)
+        }
         if running, stored.needsProxyLocation, stored.timeZoneIdentifier == nil,
            let zone = result.location?.timeZoneIdentifier, zone != runningZone {
             onError?(String(format: L("launch.proxyZoneChanged"), name, zone))
@@ -1562,6 +1622,8 @@ final class ProfileManager: ObservableObject {
             scenarioEnded(id, run.runID, .stopped(.profileStopped))
         }
         if let child = children.removeValue(forKey: id) {
+            let access = homeAccess.removeValue(forKey: id)
+            defer { withExtendedLifetime(access) {} }
             // Its exit is not heard from here on (`onExit` is taken away below): the WebDriver
             // calls and the cookie imports and exports still waiting for this process get their
             // answer now (the cookies' waited for their timer, and held the profile "busy" for a
@@ -1581,13 +1643,16 @@ final class ProfileManager: ObservableObject {
             await child.waitUntilExit(timeout: 30)
             // Its relay: only now, with nothing of the process left to send to its port.
             LocalRelays.stop(owner: id)
-            if let status = child.terminationStatus { onChildStopped?(id, status) }
+            defer { if let status = child.terminationStatus { onChildStopped?(id, status) } }
             if let key = try? repository.profileKey(for: id) {
-                try safariHomeVault.seal(profileID: id, key: key)
+                try access?.reclaimHome(in: repository.directory(for: id))
+                try await safariHomeVault.seal(profileID: id, key: key)
             }
             return
         }
         guard let session = sessions.removeValue(forKey: id) else { return }
+        let access = homeAccess.removeValue(forKey: id)
+        defer { withExtendedLifetime(access) {} }
         endWebDriver(of: id)
         // First of all, before anything waits: the robot must not act in a session going away
         // (a tab it opened now would get no store, proxy or scripts of the profile).
@@ -1603,12 +1668,18 @@ final class ProfileManager: ObservableObject {
         // Cookies set in the last moments (by a page, or imported) are written before the data is
         // sealed: CFNetwork would write them later, after the archive was made.
         if !ephemeral, let store = session.dataStore {
-            // A stop ends the profile's browsing session, as quitting Safari does: its session
-            // cookies go. WebKit's network process, which the profiles of this process share, hands
-            // them back at the profile's next launch while it keeps running for another profile
-            // (measured: CI run 436, macOS 27, `sessionCookieAfterStop`); with no other profile
-            // running they went with it.
-            await Self.deleteSessionCookies(in: store.httpCookieStore)
+            let sessionCookies = await store.httpCookieStore.allCookies().filter(\.isSessionOnly)
+            if !sessionCookies.isEmpty, keepsOpenTabs(session.configuration, of: id) {
+                do {
+                    try repository.saveSessionCookies(LocalSessionCookies.encode(sessionCookies), for: id)
+                } catch {
+                    onError?(L("cookies.session.saveFailed"))
+                    log.error("Could not keep local session cookies: \(error.logKind, privacy: .public)")
+                }
+            }
+            // The shared WebKit process may outlive this profile. Restore only from its
+            // own clean handoff next time, even when another profile keeps running.
+            for cookie in sessionCookies { await store.httpCookieStore.deleteCookie(cookie) }
             await CookieStoreImport.flush(store.httpCookieStore)
             // What this run changed, for sync (the settings as they are now: sync may have been
             // turned off while it ran).
@@ -1622,8 +1693,7 @@ final class ProfileManager: ObservableObject {
         cookieSnapshots.stopWatching(id)
         session.shutDown()
         LocalRelays.stop(owner: id)
-        rememberOpenTabs(of: id, session.lastOpenTabs, configuration: session.configuration,
-                         emptyForgets: SafariChromeHost.isHosting)
+        rememberOpenTabs(of: id, session.lastOpenTabs, configuration: session.configuration)
         // `session` is now the last reference; it is released when this scope ends, but its
         // data store reference was already dropped in shutDown().
         if !ephemeral, let key {
@@ -1632,13 +1702,6 @@ final class ProfileManager: ObservableObject {
             onSealed?(id, ProfileSealReport(forced: result.forced, attempts: result.attempts,
                                             seconds: Date().timeIntervalSince(started), pagesClosed: pagesClosedForQuit,
                                             archivePasses: result.archivePasses, archivePassesSkipped: result.archivePassesSkipped))
-        }
-    }
-
-    /// Deletes the store's session cookies (those without an expiry date).
-    private static func deleteSessionCookies(in store: WKHTTPCookieStore) async {
-        for cookie in await store.allCookies() where cookie.isSessionOnly {
-            await store.deleteCookie(cookie)
         }
     }
 
@@ -1733,12 +1796,24 @@ final class ProfileManager: ObservableObject {
     /// a server's answer. Its one caller is `AppModel.deleteProfile`, which the Delete confirmation
     /// of the Profiles window calls; `scripts/check_deletion_paths.py` fails CI on any other.
     func deleteBecauseThePersonAsked(_ id: UUID) async throws {
-        if sessions[id] != nil || children[id] != nil {
-            // WebKit must release the store first: remove(forIdentifier:) fails while it is in use.
-            try? await stop(id)
+        while isRunning(id) || busyProfileIDs.contains(id) {
+            if isRunning(id) {
+                // WebKit must release the store before removal.
+                try? await stop(id)
+            } else {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
         }
         busyProfileIDs.insert(id)
         defer { busyProfileIDs.remove(id) }
+        let access: SafariHomeAccess?
+        do { access = try await claimHome(of: id) }
+        catch let error as POSIXError where error.code == .ENOENT && !FileManager.default.fileExists(atPath: repository.directory(for: id).path) {
+            // A listed profile whose folder is gone still has an index entry and may have
+            // WebKit data. The person's Delete must be able to remove both.
+            access = nil
+        }
+        defer { withExtendedLifetime(access) {} }
         await webDataVault.deleteData(profileID: id)
         safariHomeVault.delete(profileID: id)
         warmUpRobots[id] = nil
@@ -2191,27 +2266,43 @@ final class ProfileManager: ObservableObject {
 
     // MARK: Crash recovery
 
-    /// A stopped profile's data, all of it sealed: WebKit data a crash left in plaintext is
-    /// archived again, and so is Safari's home of a profile whose own process did not get to
-    /// seal it. Nothing happens to a running profile, whose data is in use.
-    func sealLeftovers(of id: UUID) async throws {
-        guard !isRunning(id), !busyProfileIDs.contains(id) else { return }
+    /// Export a settled profile, including any data an interrupted run left on disk. Hold the
+    /// reservation until the export has read all its files.
+    func exportProfile(_ id: UUID, to url: URL, password: String) async throws -> ProfileTransfer.Manifest {
+        while isRunning(id) || busyProfileIDs.contains(id) {
+            guard !isShuttingDown else { throw CancellationError() }
+            if isRunning(id) { try await stop(id) }
+            else { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        guard !isShuttingDown else { throw CancellationError() }
+        busyProfileIDs.insert(id)
+        defer { busyProfileIDs.remove(id) }
+        let access = try await claimHome(of: id)
+        defer { withExtendedLifetime(access) {} }
         let key = try repository.profileKey(for: id)
         if !WebDataStoreVault.discoverDirectories(for: id).isEmpty {
             try await webDataVault.seal(profileID: id, key: key, activeStore: false)
         }
-        try safariHomeVault.seal(profileID: id, key: key)
+        try await safariHomeVault.seal(profileID: id, key: key)
+        return try await Task.detached(priority: .userInitiated) { [repository] in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            return try ProfileTransfer.export(id, from: repository, to: url, password: password)
+        }.value
     }
 
-    /// Returns true once no process holds the profile's home (`SafariHomeVault.isInUse`), false if
-    /// one still does after `seconds` or a Lock or Quit began meanwhile.
-    private func waitUntilHomeIsFree(of id: UUID, seconds: TimeInterval) async -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while safariHomeVault.isInUse(profileID: id) {
-            guard Date() < deadline, !isShuttingDown else { return false }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+    private func claimHome(of id: UUID) async throws -> SafariHomeAccess {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(30)
+        while !isShuttingDown {
+            try Task.checkCancellation()
+            if let access = try SafariHomeAccess.claim(repository.directory(for: id)) { return access }
+            guard clock.now < deadline else {
+                throw LaunchError.stillSealing(name: (try? repository.summary(for: id).name) ?? "")
+            }
+            try await clock.sleep(for: .milliseconds(200))
         }
-        return true
+        throw CancellationError()
     }
 
     /// A home still held by a profile's process that a crashed manager left behind is sealed once
@@ -2224,12 +2315,8 @@ final class ProfileManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard let self, !self.isShuttingDown,
                       self.sessions[summary.id] == nil, self.children[summary.id] == nil else { return }
-                guard !self.safariHomeVault.isInUse(profileID: summary.id) else { continue }
-                do {
-                    try self.safariHomeVault.seal(profileID: summary.id, key: self.repository.profileKey(for: summary.id))
-                } catch {
-                    self.onError?(String(format: L("recovery.homeNotSealed"), summary.name, error.localizedDescription))
-                }
+                guard !self.busyProfileIDs.contains(summary.id) else { continue }
+                if !(await self.recoverIfFree(summary)) { continue }
                 return
             }
         }
@@ -2239,34 +2326,42 @@ final class ProfileManager: ObservableObject {
     /// profile whose process ended without the manager sealing it (the manager itself crashed, or
     /// was killed, while the profile ran). Run after unlock.
     func recoverUnsealedProfiles() async {
-        for summary in repository.list() where sessions[summary.id] == nil && children[summary.id] == nil {
+        for summary in repository.list() where !isRunning(summary.id) && !busyProfileIDs.contains(summary.id) {
             guard !isShuttingDown else { break }
-            guard FileManager.default.fileExists(atPath: safariHomeVault.homeDirectory(for: summary.id).path) else { continue }
-            if safariHomeVault.isInUse(profileID: summary.id) {
-                sealHomeWhenFree(summary)
-                continue
-            }
-            log.notice("Re-sealing Safari's unencrypted home of \(summary.id.uuidString, privacy: .public)")
+            let folder = repository.directory(for: summary.id)
+            let hasHome = ["home", "home.noindex"].contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+            guard hasHome || !WebDataStoreVault.discoverDirectories(for: summary.id).isEmpty else { continue }
+            if !(await recoverIfFree(summary)) { sealHomeWhenFree(summary) }
+        }
+    }
+
+    /// Returns false only while another process owns the files. A filesystem error leaves
+    /// them in place and is reported once.
+    private func recoverIfFree(_ summary: ProfileSummary) async -> Bool {
+        let id = summary.id
+        do {
+            guard let access = try SafariHomeAccess.claim(repository.directory(for: id)) else { return false }
+            defer { withExtendedLifetime(access) {} }
+            busyProfileIDs.insert(id)
+            defer { busyProfileIDs.remove(id) }
+            let key = try repository.profileKey(for: id)
             do {
-                try safariHomeVault.seal(profileID: summary.id, key: repository.profileKey(for: summary.id))
+                try await safariHomeVault.seal(profileID: id, key: key)
             } catch {
                 onError?(String(format: L("recovery.homeNotSealed"), summary.name, error.localizedDescription))
             }
-        }
-        for summary in repository.list() where sessions[summary.id] == nil && children[summary.id] == nil {
-            guard !isShuttingDown else { break }
-            guard !WebDataStoreVault.discoverDirectories(for: summary.id).isEmpty else { continue }
-            log.notice("Re-sealing unencrypted WebKit data of \(summary.id.uuidString, privacy: .public)")
-            busyProfileIDs.insert(summary.id)
-            do {
-                // activeStore: false — the profile is not running in this process, so no live
-                // store uses these directories: archive and delete them without WebKit API.
-                try await webDataVault.seal(profileID: summary.id, key: repository.profileKey(for: summary.id),
-                                            activeStore: false)
-            } catch {
-                onError?(String(format: L("recovery.webDataNotSealed"), summary.name, error.localizedDescription))
+            if !WebDataStoreVault.discoverDirectories(for: id).isEmpty {
+                do {
+                    try await webDataVault.seal(profileID: id, key: key, activeStore: false)
+                } catch {
+                    onError?(String(format: L("recovery.webDataNotSealed"), summary.name, error.localizedDescription))
+                }
             }
-            busyProfileIDs.remove(summary.id)
+        } catch let error as POSIXError where error.code == .ENOENT {
+            // The profile was deleted while waiting for the previous owner.
+        } catch {
+            onError?(String(format: L("recovery.homeNotSealed"), summary.name, error.localizedDescription))
         }
+        return true
     }
 }

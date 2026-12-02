@@ -9,7 +9,7 @@ import SwiftUI
 struct NetworkGuardSettingsView: View {
     /// Shown as a section of Settings: the page alone, without the sheet's title and Done.
     var embedded = false
-    @ObservedObject private var networkGuard = NetworkGuard.shared
+    @ObservedObject var networkGuard = NetworkGuard.shared
     @Environment(\.dismiss) private var dismiss
     @State private var explaining = false
     @State private var showingHow = false
@@ -54,7 +54,7 @@ struct NetworkGuardSettingsView: View {
 
     private var rows: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingsCaption(L("guard.status"))
+            if networkGuard.installedState != .awaitingApproval { SettingsCaption(L("guard.status")) }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Circle()
@@ -73,15 +73,29 @@ struct NetworkGuardSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 17)
                 }
-                if networkGuard.installedState != .notInBuild {
+                if networkGuard.installedState == .awaitingApproval {
+                    NetworkGuardWalkthrough()
+                        .padding(.vertical, 5)
+                    HStack(spacing: 8) {
+                        NetworkGuardSettingsButton(networkGuard: networkGuard)
+                        Button(L("guard.refresh")) { networkGuard.checkAgain() }
+                            .buttonStyle(.lumenGhost)
+                            .disabled(networkGuard.checking || networkGuard.proving)
+                    }
+                } else if networkGuard.installedState != .notInBuild {
                     HStack(spacing: 8) {
                         if let action = primaryAction {
                             Button(action.title, action: action.run)
                                 .buttonStyle(.lumenSecondary)
                                 .disabled(networkGuard.checking)
                         }
-                        Button(L("guard.openSettings")) { networkGuard.openSystemSettings() }
-                            .buttonStyle(.lumenGhost)
+                        if networkGuard.installedState == .notInstalled {
+                            NetworkGuardExampleButton()
+                        }
+                        if networkGuard.installedState == .notAnswering || networkGuard.installedState == .off {
+                            Button(L("guard.openSettings")) { networkGuard.openSystemSettings() }
+                                .buttonStyle(.lumenGhost)
+                        }
                         Button(L("guard.refresh")) { networkGuard.checkAgain() }
                             .buttonStyle(.lumenGhost)
                             .disabled(networkGuard.checking || networkGuard.proving)
@@ -98,6 +112,13 @@ struct NetworkGuardSettingsView: View {
             // How it works: on demand (the owner: no paragraphs the person did not ask for).
             SettingsMoreButton(title: L("settings.webRTC.how"), expanded: $showingHow)
             if showingHow {
+                if [.ready, .unproven, .restartNeeded].contains(networkGuard.installedState) {
+                    HStack(spacing: 8) {
+                        NetworkGuardExampleButton()
+                        NetworkGuardSettingsButton(networkGuard: networkGuard)
+                    }
+                    .padding(.vertical, 8)
+                }
                 SettingRow(L("guard.how.relay.title"), detail: L("guard.how.relay"), effect: nil) { EmptyView() }
                 SettingRow(L("guard.how.guard.title"), detail: L("guard.how.guard"), effect: nil) { EmptyView() }
                 SettingRow(L("guard.how.limits.title"), detail: L("guard.how.limits"), effect: nil) { EmptyView() }
@@ -147,7 +168,7 @@ struct NetworkGuardSettingsView: View {
         switch networkGuard.installedState {
         case .notInBuild: return BuildKind.madeForRelease ? L("guard.notInBuild.release") : L("guard.notInBuild.development")
         case .notInstalled: return L("guard.todo.notInstalled")
-        case .awaitingApproval: return L("guard.todo.awaitingApproval")
+        case .awaitingApproval: return nil
         case .off: return L("guard.todo.off")
         case .notAnswering: return L("guard.todo.notAnswering")
         case .restartNeeded: return L("guard.problem.reboot")
@@ -165,5 +186,124 @@ struct NetworkGuardSettingsView: View {
         if let problem = networkGuard.problem { return problem == .reboot ? Theme.warning : Theme.danger }
         if networkGuard.proofFailed, networkGuard.installedState == .unproven { return Theme.danger }
         return networkGuard.installedState == .ready ? Theme.running : Theme.warning
+    }
+}
+
+/// Open the actual Settings category, then reread the extension when the person returns.
+struct NetworkGuardSettingsButton: View {
+    @ObservedObject var networkGuard: NetworkGuard
+    @State private var openedSettings = false
+
+    var body: some View {
+        Button {
+            openedSettings = true
+            networkGuard.openSystemSettings()
+        } label: {
+            Label(L("guard.openSettings"), systemImage: "arrow.up.forward.app")
+        }
+        .buttonStyle(.lumenPrimary)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard openedSettings else { return }
+            openedSettings = false
+            networkGuard.refresh()
+        }
+    }
+}
+
+struct NetworkGuardExampleButton: View {
+    @State private var showing = false
+
+    var body: some View {
+        Button(L("guard.guide.show")) { showing = true }
+            .buttonStyle(.lumenGhost)
+            .popover(isPresented: $showing) { NetworkGuardWalkthrough().frame(width: 390).padding(16) }
+    }
+}
+
+/// A walkthrough of the two macOS panels. Its switch changes only the example.
+struct NetworkGuardWalkthrough: View {
+    enum Step { case category, permission }
+    @State private var step: Step
+    @State private var enabled = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let blue = Color(red: 0.47, green: 0.73, blue: 1)
+
+    init(step: Step = .category) {
+        _step = State(initialValue: step)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(L("guard.guide.example")).font(.lumenRowTitle)
+                Spacer()
+                Text(L(step == .category ? "guard.guide.one" : "guard.guide.two"))
+                    .font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
+            }
+            VStack(spacing: 0) {
+                HStack(spacing: 7) {
+                    Image(systemName: "gearshape.fill").accessibilityHidden(true)
+                    Text(L(step == .category ? "guard.guide.pane" : "guard.guide.category"))
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(Theme.textSecondary).padding(.horizontal, 14).padding(.vertical, 10)
+                Divider()
+                HStack(spacing: 12) {
+                    if step == .category {
+                        Image(systemName: "network").font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color(red: 0.16, green: 0.40, blue: 0.65), in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityHidden(true)
+                        Text(L("guard.guide.category")).font(.lumenRowTitle)
+                    } else {
+                        if let icon = NSApp.applicationIconImage {
+                            Image(nsImage: icon).resizable().frame(width: 36, height: 36).accessibilityHidden(true)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: "Lumen").font(.lumenRowTitle)
+                            Text(verbatim: "Lumen network guard").font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if step == .category {
+                        Button { step = .permission } label: {
+                            Image(systemName: "info.circle").font(.system(size: 23, weight: .medium))
+                                .foregroundStyle(blue).frame(width: 44, height: 36)
+                                .background(blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(blue.opacity(0.7)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("guard.guide.info"))
+                        .accessibilityIdentifier("guard-example-info")
+                    } else {
+                        Toggle(L("guard.guide.toggle"), isOn: $enabled)
+                            .toggleStyle(.switch).labelsHidden().tint(.blue)
+                            .padding(6)
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(blue.opacity(0.7)))
+                            .accessibilityIdentifier("guard-example-switch")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 67)
+                .background(.white.opacity(0.055), in: Rectangle())
+            }
+            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.hairline))
+            Text(L(step == .category ? "guard.guide.click" : enabled ? "guard.guide.finish" : "guard.guide.turnOn"))
+                .font(.lumenBody).foregroundStyle(Theme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if step == .permission {
+                Button(L("guard.guide.back")) { step = .category; enabled = false }
+                    .buttonStyle(.plain).foregroundStyle(blue).font(.lumenSecondary)
+            }
+        }
+        .foregroundStyle(Theme.textPrimary)
+        .padding(16)
+        .background(Theme.raisedInset, in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Theme.hairline))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: step)
     }
 }

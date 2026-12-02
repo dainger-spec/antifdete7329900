@@ -287,7 +287,7 @@ enum ScaleCheck {
             errors = []
             let cpuBefore = cpuTicks()
             // Safari's home of each profile is restored before its process starts and sealed after
-            // it ends, on this process's main thread (`SafariHomeVault`): what that took for the group.
+            // it ends. Count the archive work for this group (`SafariHomeVault`).
             let homeRestoresBefore = SafariHomeVault.restores
             let homeSealsBefore = SafariHomeVault.seals
             let batchStart = Date()

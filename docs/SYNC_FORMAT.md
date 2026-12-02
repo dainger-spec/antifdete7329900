@@ -325,8 +325,7 @@ a cookie longer), and cookies once they expire.
   "deleted": [ { "key": { "name": "old", "domain": ".example.com", "path": "/" }, "deletedAt": "2026-10-27T09:30:12Z" } ] }
 ```
 
-Only **persistent** cookies are in it: session cookies end with the run that set them, on
-every device. An ephemeral profile has none, and a profile whose **Sync cookies with other
+Only **persistent** cookies are in it. Session cookies may resume locally when Restore tabs is enabled. An ephemeral profile has none, and a profile whose **Sync cookies with other
 devices** switch is off (on by default) keeps an empty document, so that turning it off
 empties the synced cookies on every device at the next sync (their cookie stores keep what
 they hold; sync stops changing them).

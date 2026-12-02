@@ -89,6 +89,12 @@ final class NetworkGuard: NSObject, ObservableObject {
     private var earlierCopyAwaitsRestart = false
     private var configurationObserver: NSObjectProtocol?
 
+    init(previewing state: NetworkGuardState) {
+        extensionIdentifier = nil
+        super.init()
+        installedState = state
+    }
+
     override init() {
         let identifier = Bundle.main.object(forInfoDictionaryKey: NetworkGuardNames.appInfoKey) as? String
         let bundled = identifier.map { Self.bundledURL(of: $0) }
@@ -185,7 +191,7 @@ final class NetworkGuard: NSObject, ObservableObject {
     }
 
     private func activate(installing: Bool) {
-        guard let identifier = extensionIdentifier else { return }
+        guard let identifier = extensionIdentifier, !pendingIsActivation else { return }
         let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: identifier, queue: .main)
         request.delegate = self
         pendingRequest = request
@@ -196,7 +202,7 @@ final class NetworkGuard: NSObject, ObservableObject {
     }
 
     func openSystemSettings() {
-        SystemOpen.openSystemSettingsForExtensions()
+        SystemOpen.openSystemSettingsForExtensions(network: true)
     }
 
     /// Loads the guard's filter configuration; with `install`, adds it (the "filter network content"
@@ -577,11 +583,15 @@ extension NetworkGuard: OSSystemExtensionRequestDelegate {
     }
 
     nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        MainActor.assumeIsolated { settle(.awaitingApproval) }
+        MainActor.assumeIsolated {
+            guard pendingRequest === request else { return }
+            settle(.awaitingApproval)
+        }
     }
 
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         MainActor.assumeIsolated {
+            guard pendingRequest === request else { return }
             pendingRequest = nil
             pendingIsActivation = false
             switch result {
@@ -602,6 +612,7 @@ extension NetworkGuard: OSSystemExtensionRequestDelegate {
 
     nonisolated func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         MainActor.assumeIsolated {
+            guard pendingRequest === request else { return }
             log.error("system extension request: \(error.logKind, privacy: .public) \(error.localizedDescription, privacy: .private)")
             let activation = pendingIsActivation
             pendingRequest = nil
@@ -626,6 +637,7 @@ extension NetworkGuard: OSSystemExtensionRequestDelegate {
 
     nonisolated func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
         MainActor.assumeIsolated {
+            guard pendingRequest === request else { return }
             pendingRequest = nil
             extensionProperties(properties)
         }

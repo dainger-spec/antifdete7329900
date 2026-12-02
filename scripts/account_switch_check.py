@@ -53,7 +53,7 @@ def run_phases(executable, out, vault, state, control):
     phase = 1
     while True:
         environment = dict(os.environ, PB_SELFTEST_ACCOUNT_SWITCH="1", PRIVACYBROWSER_VAULT_DIR=vault,
-                           PRIVACYBROWSER_LANG="en", PB_SWITCH_STATE=state, PB_SWITCH_PHASE=str(phase),
+                           PRIVACYBROWSER_LANG="en", PB_GEO_SERVICES_OFF="1", PB_SWITCH_STATE=state, PB_SWITCH_PHASE=str(phase),
                            PB_SWITCH_CONTROL="1" if control else "0")
         print(f"== phase {phase}", flush=True)
         try:
@@ -184,6 +184,8 @@ def main():
         found = [fields.get(key, "?") for key in ("cookie", "local", "idb")]
         report.append(f"- phase {step}, {profile}: expected {expected}, found {' / '.join(found)} "
                       f"(wrote {fields.get('next', '?')}, IndexedDB written: {fields.get('idbWritten', '?')})")
+        if fields.get("auth") != "ok":
+            failures.append(f"phase {step}, {profile}: the site received the wrong sign-in session")
         for key, value in zip(("cookie", "localStorage", "IndexedDB"), found):
             if value != str(expected):
                 failures.append(f"phase {step}, {profile}: the site's {key} says {value} visits, {expected} were made")

@@ -14,6 +14,47 @@ import Foundation
 /// Found at a launch, the run before did not stop cleanly (a crash, a kill, a forced quit), and the
 /// newest snapshot may be older than the store's last state (`CookieRecovery.RunEnd`).
 extension ProfileRepository {
+    // A single local handoff across a clean stop. Kept separately from recovery snapshots
+    // and the sync jar so a site logout cannot be undone by either.
+    private func sessionCookieFile(for id: UUID) throws -> EncryptedDocumentFile<Data> {
+        EncryptedDocumentFile(url: directory(for: id).appendingPathComponent("session-cookies.bin"),
+                              key: try profileKey(for: id).derive(info: "session-cookies", salt: id.rawBytes),
+                              aad: "session-cookies:v1:\(id.uuidString)")
+    }
+
+    public func saveSessionCookies(_ data: Data, for id: UUID) throws {
+        try sessionCookieFile(for: id).save(data)
+    }
+
+    /// Finish the handoff before the first page loads. An interrupted restore can retry, and
+    /// a damaged copy is kept aside. A newer format or a failure to disarm it stops the launch.
+    @MainActor
+    public func resumeLocalSession(for id: UUID, using restore: (Data) async throws -> Void) async throws -> Bool {
+        let file = try sessionCookieFile(for: id)
+        guard let url = file.url else { return true }
+        let sealed: Data
+        do { sealed = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return true }
+        // An I/O failure leaves a possibly healthy handoff at the original path for a retry.
+        let saved: Data
+        do {
+            saved = try file.decode(sealed)
+        } catch {
+            if case CoreError.newerFormat = error { throw error }
+            try SecureFile.moveAside(url, suffix: "unreadable")
+            return false
+        }
+        try Task.checkCancellation()
+        do { try await restore(saved) }
+        catch let error as CocoaError where error.code == .coderReadCorrupt || error.code == .coderInvalidValue {
+            try SecureFile.moveAside(url, suffix: "unreadable")
+            return false
+        }
+        try Task.checkCancellation()
+        try FileManager.default.removeItem(at: url)
+        return true
+    }
+
     func cookieSnapshotsURL(for id: UUID) -> URL { directory(for: id).appendingPathComponent("cookie-snapshots.bin") }
     func cookieRunMarkURL(for id: UUID) -> URL { directory(for: id).appendingPathComponent("cookies-running") }
 

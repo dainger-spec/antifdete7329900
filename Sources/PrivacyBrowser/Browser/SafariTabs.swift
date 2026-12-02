@@ -361,7 +361,7 @@ enum SafariTabs {
         isLeaving = false
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 5, repeats: true) { _ in
-            MainActor.assumeIsolated {
+            Task { @MainActor in
                 if NSApp.isActive { SafariTabs.note() }
             }
         }
@@ -369,7 +369,7 @@ enum SafariTabs {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         _ = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { SafariTabs.note() }
+            Task { @MainActor in SafariTabs.note() }
         }
     }
 

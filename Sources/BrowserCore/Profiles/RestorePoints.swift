@@ -74,7 +74,7 @@ extension ProfileRepository {
     /// (docs/COOKIE_RECOVERY.md): a point put back brings back its own, so that its next launch
     /// neither takes the point's cookies for a loss nor puts back the cookies of the state it replaced.
     public static let restorePointFiles = ["webdata.pbsa", "safarihome.pbsa", "history.bin", "cookies.bin",
-                                           "cookies-baseline.bin", "tabs.bin", "cookie-snapshots.bin", "cookies-running"]
+                                           "cookies-baseline.bin", "tabs.bin", "session-cookies.bin", "cookie-snapshots.bin", "cookies-running"]
     /// At most this many per profile: each holds the profile's whole website data.
     public static let maximumRestorePoints = 20
 

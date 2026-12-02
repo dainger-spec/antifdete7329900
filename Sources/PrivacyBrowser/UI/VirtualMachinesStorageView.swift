@@ -187,7 +187,7 @@ struct VMStorageView: View {
     }
 
     private var baseDetail: String {
-        guard let info = center.library.baseInfo(), !info.version.isEmpty else { return L("vm.storage.base.detail") }
+        guard let info = center.recordedBaseInfo, !info.version.isEmpty else { return L("vm.storage.base.detail") }
         return String(format: L("vm.storage.base.version"), info.version)
     }
 

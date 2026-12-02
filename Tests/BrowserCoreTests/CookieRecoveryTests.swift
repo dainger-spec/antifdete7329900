@@ -434,6 +434,47 @@ final class CookieSnapshotFileTests: XCTestCase {
         try repository.markCookieRunEnded(for: id) // twice: nothing to do
     }
 
+    @MainActor
+    func testTemporaryReadFailureLeavesLocalSessionForRetry() async throws {
+        let data = Data("fixture session".utf8)
+        try repository.saveSessionCookies(data, for: id)
+        let file = repository.directory(for: id).appendingPathComponent("session-cookies.bin")
+        let encrypted = try Data(contentsOf: file)
+        let manager = FileManager.default
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+        if manager.isReadableFile(atPath: file.path) { throw XCTSkip("This test account can read files with mode 000") }
+        do {
+            _ = try await repository.resumeLocalSession(for: id) { _ in XCTFail("An unreadable file was restored") }
+            XCTFail("A temporary read error should stop the launch")
+        } catch {}
+        XCTAssertFalse(manager.fileExists(atPath: file.appendingPathExtension("unreadable").path))
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(try Data(contentsOf: file), encrypted)
+        var resumed: Data?
+        let complete = try await repository.resumeLocalSession(for: id) { resumed = $0 }
+        XCTAssertTrue(complete)
+        XCTAssertEqual(resumed, data)
+        XCTAssertFalse(manager.fileExists(atPath: file.path))
+    }
+
+    @MainActor
+    func testInterruptedRestoreKeepsTheEncryptedSessionUntilItSucceeds() async throws {
+        let data = Data("another fixture".utf8)
+        try repository.saveSessionCookies(data, for: id)
+        let url = repository.directory(for: id).appendingPathComponent("session-cookies.bin")
+        let sealed = try Data(contentsOf: url)
+        do {
+            _ = try await repository.resumeLocalSession(for: id) { _ in throw CancellationError() }
+            XCTFail("Cancelled restore consumed the session")
+        } catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: url), sealed)
+        let complete = try await repository.resumeLocalSession(for: id) { XCTAssertEqual($0, data) }
+        XCTAssertTrue(complete)
+        let absent = try await repository.resumeLocalSession(for: id) { _ in XCTFail("Replayed after success") }
+        XCTAssertTrue(absent)
+    }
+
     func testTurnedOffNoSnapshotAndNoMarkIsKept() throws {
         try repository.addCookieSnapshot(snapshot("1"), for: id)
         try repository.markCookieRunStarted(for: id)

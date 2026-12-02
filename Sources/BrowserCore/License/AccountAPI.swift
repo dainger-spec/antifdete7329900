@@ -232,6 +232,8 @@ public struct AccountServerError: Error, Equatable, Sendable {
 
 /// Why a request did not do what was asked.
 public enum AccountFailure: Error, Equatable, Sendable {
+    /// Another local account operation is running, or the screen that owned this sign-in left.
+    case requestInProgress, signInEnded
     /// No answer of the server's: no network, TLS, a timeout, 5xx, 408, a body that is not the
     /// server's JSON (a captive portal's page) — `error.unreachable` (§3, §9.3).
     case unreachable

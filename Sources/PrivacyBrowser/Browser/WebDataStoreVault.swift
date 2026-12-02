@@ -67,7 +67,8 @@ final class WebDataStoreVault {
     /// Written by `forceSeal`, and by every seal before it deletes what it sealed (removed once all
     /// of it is gone): the archive is the profile's data, and WebKit directories found later are
     /// residue — written after a forced seal, or left by a deletion that stopped part-way — to be
-    /// discarded, never sealed over the archive (see `discardResidueAfterForcedSeal`).
+    /// discarded, never sealed over the archive. A multi-root restore reuses this marker,
+    /// recording the identities of its own directories until every rename succeeds.
     func forcedSealMarkerURL(for profileID: UUID) -> URL {
         repository.directory(for: profileID).appendingPathComponent("webdata.forced")
     }
@@ -217,7 +218,7 @@ final class WebDataStoreVault {
     @discardableResult
     func prepareForLaunch(profileID: UUID, key: SymmetricKey) async throws -> Restored {
         let layout = Self.layout
-        try discardResidueAfterForcedSeal(profileID: profileID)
+        try await discardArchivedResidue(profileID: profileID, key: key)
         let residue = layout.discoverDirectories(for: profileID)
         if !residue.isEmpty {
             // Leftover plaintext from a crash. It is newer than the archive (it was produced
@@ -227,8 +228,9 @@ final class WebDataStoreVault {
         }
         let archive = repository.webDataArchiveURL(for: profileID)
         guard FileManager.default.fileExists(atPath: archive.path) else { return .nothing }
+        let marker = forcedSealMarkerURL(for: profileID)
         _ = try await Task.detached(priority: .userInitiated) {
-            try EncryptedDirectoryArchive.unseal(from: archive, key: key) { label in
+            try EncryptedDirectoryArchive.unseal(from: archive, key: key, installationMarker: marker) { label in
                 try layout.destination(forLabel: label, profileID: profileID)
             }
         }.value
@@ -259,7 +261,7 @@ final class WebDataStoreVault {
         var result = SealResult()
         // Recovery after a forced seal: the directories are what WebKit wrote after that seal,
         // and the archive already holds the profile's data.
-        if !activeStore, try discardResidueAfterForcedSeal(profileID: profileID) {
+        if !activeStore, try await discardArchivedResidue(profileID: profileID, key: key) {
             result.attempts = 1
             return result
         }
@@ -427,20 +429,31 @@ final class WebDataStoreVault {
         !Self.discoverDirectories(for: profileID).isEmpty
     }
 
-    /// After a forced seal, the profile's WebKit directories hold only what WebKit wrote between
-    /// that seal and the process exit, and the archive holds the profile's data: deletes the
-    /// directories, then the marker. Returns false when there is no marker. Throws (keeping the
-    /// marker) when residue cannot be deleted, so it is never mistaken for the profile's data.
+    /// An empty marker is a completed seal. A restore records the directories it owns and
+    /// can remove only those copies. Keep the marker if recovery cannot finish.
     @discardableResult
-    func discardResidueAfterForcedSeal(profileID: UUID) throws -> Bool {
+    private func discardArchivedResidue(profileID: UUID, key: SymmetricKey) async throws -> Bool {
         let marker = forcedSealMarkerURL(for: profileID)
-        guard FileManager.default.fileExists(atPath: marker.path) else { return false }
-        for directory in Self.discoverDirectories(for: profileID) {
-            log.notice("Discarding WebKit data written after the forced seal of \(profileID.uuidString, privacy: .public): \(directory.path, privacy: .private)")
-            try FileManager.default.removeItem(at: directory)
-        }
-        try FileManager.default.removeItem(at: marker)
-        return true
+        let archive = repository.webDataArchiveURL(for: profileID)
+        let layout = Self.layout
+        return try await Task.detached(priority: .userInitiated) {
+            let record: Data
+            do { record = try Data(contentsOf: marker) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
+            if record.isEmpty {
+                let directories = layout.discoverDirectories(for: profileID)
+                if !directories.isEmpty {
+                    _ = try EncryptedDirectoryArchive.labels(in: archive, key: key)
+                    for directory in directories { try FileManager.default.removeItem(at: directory) }
+                }
+            } else {
+                try EncryptedDirectoryArchive.discardInterruptedInstallation(record: record, from: archive, key: key) { label in
+                    try layout.destination(forLabel: label, profileID: profileID)
+                }
+            }
+            try FileManager.default.removeItem(at: marker)
+            return true
+        }.value
     }
 
     // MARK: Delete

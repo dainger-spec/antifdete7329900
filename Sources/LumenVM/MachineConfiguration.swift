@@ -175,6 +175,8 @@ final class MachineInstaller {
     private let request: VMHelperRequest
     private var machine: VZVirtualMachine?
     private var installer: VZMacOSInstaller?
+    private var machineAccess: VMMachineAccess?
+    private var libraryAccess: VMMachineAccess?
     private var observation: NSKeyValueObservation?
     private var lastFraction = -1.0
 
@@ -188,6 +190,15 @@ final class MachineInstaller {
         }
         let imageURL = URL(fileURLWithPath: imagePath)
         let files = VMLibrary.MachineFiles(directory: URL(fileURLWithPath: directory, isDirectory: true))
+        do {
+            if let path = request.libraryDirectory { libraryAccess = try VMMachineAccess(directory: URL(fileURLWithPath: path), shared: true) }
+            try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+            machineAccess = try files.claim()
+            if let path = request.libraryDirectory, files.isComplete,
+               VMLibrary(root: URL(fileURLWithPath: path)).baseInfo() != nil {
+                throw VMFailure(.inUse, "The base was already installed by another Lumen process.")
+            }
+        } catch { HelperIO.fail(error) }
         VZMacOSRestoreImage.load(from: imageURL) { result in
             DispatchQueue.main.async {
                 switch result {
@@ -205,7 +216,6 @@ final class MachineInstaller {
             HelperIO.fail("This restore image's macOS cannot run in a virtual machine on this Mac.", kind: .notSupportedHere)
         }
         do {
-            try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
             // What an installation that stopped part-way left is not a system: made again.
             for url in [files.disk, files.auxiliaryStorage, files.hardwareModel, files.machineIdentifier] {
                 try? FileManager.default.removeItem(at: url)
@@ -242,7 +252,14 @@ final class MachineInstaller {
                         // The installation did not finish, whatever the framework's code for it.
                         HelperIO.fail((error as NSError).localizedDescription, kind: VMFailureKind.of(error) ?? .installation)
                     case .success:
-                        HelperIO.emit(VMHelperEvent(kind: .installed, image: MachineCatalog.restoreImage(image)))
+                        let restored = MachineCatalog.restoreImage(image)
+                        if let path = self.request.libraryDirectory {
+                            do {
+                                let library = VMLibrary(root: URL(fileURLWithPath: path))
+                                try library.saveBaseInfo(VMBaseInfo(stage: .installed, version: restored.version, build: restored.build))
+                            } catch { HelperIO.fail(error) }
+                        }
+                        HelperIO.emit(VMHelperEvent(kind: .installed, image: restored))
                         exit(0)
                     }
                 }

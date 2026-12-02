@@ -38,6 +38,12 @@ final class LicenseModel: ObservableObject {
 
     /// After an email and a password: the session, until this Mac is activated with it.
     private(set) var pendingSession: AccountSession?
+    private var pendingKey: AccountKey?
+    /// The screen that supplied the pending credential. The Profiles and Settings windows
+    /// can each show sign-in. A reply also belongs to one attempt within that screen.
+    private var signInFlow: UUID?
+    private var signInRevision = UUID()
+    private var activating = false
     /// The key of an account without an email: in memory from the sign-in until the vault keeps it
     /// (`AccountKeyVault`), and while the vault is unlocked; never anywhere else. Not kept ("don't
     /// remember the key", §10.1): only from the sign-in until its request is answered.
@@ -552,20 +558,23 @@ final class LicenseModel: ObservableObject {
     /// `POST /v1/auth/login` (§5.2). The session is kept for the activation that follows; the
     /// password goes no further than the request and the comparison of §10.1. `robotToken`: the robot
     /// check's, after the server asked for one (§5.5) — good for this one request.
-    func signIn(email: String, password: String, robotToken: String? = nil) async -> SignInResult {
+    func signIn(email: String, password: String, robotToken: String? = nil, flow: UUID? = nil) async -> SignInResult {
         guard let client else { return .failed(.unreachable) }
+        guard !isWorking else { return .failed(.requestInProgress) }
+        beginSignIn(flow)
+        let revision = signInRevision
         isWorking = true
         defer { isWorking = false }
-        switch await client.login(email: email.trimmingCharacters(in: .whitespacesAndNewlines), password: password, robotToken: robotToken) {
+        let result = await client.login(email: email.trimmingCharacters(in: .whitespacesAndNewlines), password: password, robotToken: robotToken)
+        guard revision == signInRevision, !Task.isCancelled else { return .failed(.signInEnded) }
+        switch result {
         case .success(.session(let session)):
             pendingSession = session
-            key = nil
             rememberForComparison(password)
             return .signedIn
         case .success(.code(let code)):
             // The password was right: §10.1's comparison holds it as for a session.
             pendingSession = nil
-            key = nil
             rememberForComparison(password)
             return .code(code)
         case .failure(let failure):
@@ -575,15 +584,19 @@ final class LicenseModel: ObservableObject {
 
     /// `POST /v1/auth/login/confirm`: the letter's code with the attempt's challenge (§5.2); its
     /// session kept for the activation.
-    func confirmLogin(email: String, code: String, challenge: ServerToken?) async -> AccountFailure? {
+    func confirmLogin(email: String, code: String, challenge: ServerToken?, flow: UUID? = nil) async -> AccountFailure? {
         guard let client else { return .unreachable }
+        guard flow == signInFlow else { return .signInEnded }
+        guard !isWorking else { return .requestInProgress }
+        let revision = signInRevision
         isWorking = true
         defer { isWorking = false }
         let digits = code.filter { !$0.isWhitespace }
-        switch await client.confirmLogin(email: email.trimmingCharacters(in: .whitespacesAndNewlines), code: digits, challenge: challenge) {
+        let result = await client.confirmLogin(email: email.trimmingCharacters(in: .whitespacesAndNewlines), code: digits, challenge: challenge)
+        guard revision == signInRevision, !Task.isCancelled else { return .signInEnded }
+        switch result {
         case .success(let session):
             pendingSession = session
-            key = nil
             return nil
         case .failure(let failure):
             return failure
@@ -591,22 +604,37 @@ final class LicenseModel: ObservableObject {
     }
 
     /// `POST /v1/auth/login/resend`: the same code once more, by the attempt's challenge (§5.2).
-    func resendLoginCode(_ code: LoginCode) async -> Result<LoginCode, AccountFailure> {
+    func resendLoginCode(_ code: LoginCode, flow: UUID? = nil) async -> Result<LoginCode, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
+        guard flow == signInFlow else { return .failure(.signInEnded) }
+        guard !isWorking else { return .failure(.requestInProgress) }
+        let revision = signInRevision
         guard let challenge = code.challenge else { return .failure(.server(AccountServerError(status: 400, code: "login_expired"))) }
         isWorking = true
         defer { isWorking = false }
-        return await client.resendLoginCode(challenge)
+        let result = await client.resendLoginCode(challenge)
+        guard revision == signInRevision, !Task.isCancelled else { return .failure(.signInEnded) }
+        return result
     }
 
     /// A key typed in: checked here before anything is sent, then kept in memory for the activation.
     /// `remember`: the vault keeps it after the activation (§10.1); false — forgotten right after it.
-    func useKey(_ key: AccountKey, remember: Bool = true) {
-        self.key = key
+    @discardableResult
+    func useKey(_ key: AccountKey, remember: Bool = true, flow: UUID? = nil) -> Bool {
+        guard !isWorking else { return false }
+        beginSignIn(flow)
+        pendingKey = key
         rememberTypedKey = remember
         keyEcho = AccountKeyEcho(key)
+        return true
+    }
+
+    private func beginSignIn(_ flow: UUID?) {
+        signInFlow = flow
+        signInRevision = UUID()
+        pendingKey = nil
         pendingSession = nil
-        passwordEcho = nil
+        forgetComparisons()
     }
 
     /// What the activation gave, for its screen.
@@ -619,18 +647,25 @@ final class LicenseModel: ObservableObject {
     /// `POST /v1/devices/activate` (§6.1) with the session or the key just given. On success the
     /// device and document are in `account.json`, its token in the Keychain; the key goes to the vault as soon
     /// as there is one (`vaultOpened`).
-    func activate(label: String, vault: UnlockedVault?) async -> Result<ActivationOutcome, AccountFailure> {
+    func activate(label: String, flow: UUID? = nil) async -> Result<ActivationOutcome, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
+        guard flow == signInFlow else { return .failure(.signInEnded) }
+        guard !isWorking else { return .failure(.requestInProgress) }
+        let revision = signInRevision
         let credential: AccountAPI.Credential
         if let session = pendingSession {
             credential = .session(session.token)
-        } else if let key {
-            credential = .key(key)
+        } else if let pendingKey {
+            credential = .key(pendingKey)
         } else {
             return .failure(.server(AccountServerError(status: 401, code: "unauthorized")))
         }
         isWorking = true
-        defer { isWorking = false }
+        activating = true
+        defer {
+            activating = false
+            isWorking = false
+        }
         let trimmed = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
         let count = profilesHere().count
         let result = await client.activate(credential, label: trimmed, profileCount: count, record: record,
@@ -650,33 +685,42 @@ final class LicenseModel: ObservableObject {
             if knownProfileCount != nil, knownProfileTokens != nil {
                 Task { [weak self] in await self?.refresh(because: .profiles) }
             }
-            if case .key = credential {
+            if case .key(let activatedKey) = credential {
                 record.rememberKey = rememberTypedKey ? nil : false
-                // Not remembered (§10.1): forgotten right after the request that needed it.
-                if !rememberTypedKey { key = nil }
+                key = rememberTypedKey ? activatedKey : nil
+            } else {
+                key = nil
             }
+            pendingKey = nil
+            signInFlow = nil
             floor = record.clock
             save()
             savedFloor = record.floorTime
             failures = 0
             nextRetry = nil
             pendingSession = nil
-            if let vault = vault ?? openVault { vaultOpened(vault) }
+            // The vault may have locked or changed while the server was answering.
+            if let openVault { vaultOpened(openVault) }
             recompute()
             if case .key = credential { onActivatedWithKey?() }
             return .success(ActivationOutcome(entitlement: activation.entitlement, trial: activation.trialStarted, clockSkew: activation.clockSkew))
         case .failure(let failure):
+            if revision != signInRevision { beginSignIn(nil) }
             if case .document(let check) = failure, check.meansAppOutdated { onAppOutdated?() }
             return .failure(failure)
         }
     }
 
     /// The person left the sign-in: nothing of it stays.
-    func cancelSignIn() {
-        pendingSession = nil
-        if !record.isSignedIn || record.signedInWith != .key || !record.keepsKey { key = nil }
-        passwordEcho = nil
-        keyEcho = nil
+    func cancelSignIn(flow: UUID? = nil) {
+        guard flow == signInFlow else { return }
+        if activating {
+            // The server may already have connected the Mac. Accept its confirmation even
+            // if the window closed. On failure the abandoned credentials are discarded.
+            signInRevision = UUID()
+        } else {
+            beginSignIn(nil)
+        }
     }
 
     // MARK: The vault
@@ -741,6 +785,7 @@ final class LicenseModel: ObservableObject {
     /// The vault was locked: the key is no longer held.
     func vaultLocked() {
         openVault = nil
+        if let signInFlow { cancelSignIn(flow: signInFlow) }
         // The number of profiles is known again when the vault opens; until then, the last one.
         knownProfileCount = nil
         if record.signedInWith == .key { key = nil }
@@ -831,8 +876,9 @@ final class LicenseModel: ObservableObject {
     /// goes from the vault (now, or at its next unlock while it is locked: `vaultOpened`), the
     /// profiles stay — except under the unlink cooldown: then nothing changes, and the account
     /// screen says until when (`signout.cooldown`).
-    func signOut(vault: UnlockedVault?) async -> LicenseClient.SignOut? {
+    func signOut() async -> LicenseClient.SignOut? {
         guard let client else { return nil }
+        guard !isWorking else { return nil }
         isWorking = true
         defer { isWorking = false }
         let leaving = record
@@ -844,9 +890,9 @@ final class LicenseModel: ObservableObject {
         }
         record = updated
         save()
-        if let vault = vault ?? openVault { removeKeptKey(from: vault) }
+        if let openVault { removeKeptKey(from: openVault) }
         key = nil
-        pendingSession = nil
+        beginSignIn(nil)
         // What this account's server was told and refused is not the next one's.
         sentProfileCount = nil
         sentProfileTokens = nil
@@ -912,6 +958,7 @@ final class LicenseModel: ObservableObject {
     func linkEmail(typedKey: AccountKey?, purchaseCode: PurchaseCode, email: String, password: String) async -> Result<AccountAPI.CodeSent, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
         guard let key = typedKey ?? key else { return .failure(Self.noKey) }
+        guard !isWorking else { return .failure(.requestInProgress) }
         isWorking = true
         defer { isWorking = false }
         let result = await client.linkEmail(key: key, purchaseCode: purchaseCode, email: email.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -926,6 +973,7 @@ final class LicenseModel: ObservableObject {
     func confirmEmail(typedKey: AccountKey?, email: String, code: String) async -> AccountFailure? {
         guard let client else { return .unreachable }
         guard let key = typedKey ?? key else { return Self.noKey }
+        guard !isWorking else { return .requestInProgress }
         isWorking = true
         defer { isWorking = false }
         switch await client.confirmEmail(key: key, email: email.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -960,6 +1008,7 @@ final class LicenseModel: ObservableObject {
     /// the license's list showed it; an activation sends only what the person typed (§1).
     func replaceKey(_ proof: AccountAPI.KeyReplacementProof, label: String) async -> Result<KeyReplacement, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
+        guard !isWorking else { return .failure(.requestInProgress) }
         isWorking = true
         defer { isWorking = false }
         let newKey: AccountKey
@@ -1025,13 +1074,15 @@ final class LicenseModel: ObservableObject {
 
     /// Unlinks another Mac while this one is being connected (`device_limit_reached`, §10.6): with
     /// the session or the key just given — this Mac has neither stored yet.
-    func unlinkDuringActivation(_ device: AccountDevice) async -> Result<Void, AccountFailure> {
+    func unlinkDuringActivation(_ device: AccountDevice, flow: UUID? = nil) async -> Result<Void, AccountFailure> {
         guard let client else { return .failure(.unreachable) }
+        guard flow == signInFlow else { return .failure(.signInEnded) }
+        guard !isWorking else { return .failure(.requestInProgress) }
         let credential: AccountAPI.Credential
         if let session = pendingSession {
             credential = .session(session.token)
-        } else if let key {
-            credential = .key(key)
+        } else if let pendingKey {
+            credential = .key(pendingKey)
         } else {
             return .failure(.server(AccountServerError(status: 401, code: "unauthorized")))
         }

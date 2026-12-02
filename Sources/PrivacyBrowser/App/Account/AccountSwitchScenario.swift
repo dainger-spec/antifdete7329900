@@ -181,7 +181,7 @@ enum AccountSwitchScenario {
                 try await signIn(model, server: server, account: account, email: email)
             case .signOut:
                 guard let model else { throw Failure("signing out before the vault was opened") }
-                let outcome = await model.license.signOut(vault: model.unlockedVaultForAccount)
+                let outcome = await model.license.signOut()
                 print("ACCOUNT-SWITCH signed out: \(String(describing: outcome)), mode \(String(describing: model.license.mode))")
                 // The control (`account_switch_check.py --control`): the loss the person saw, made here
                 // at the first sign-out — the check must fail on it.
@@ -239,7 +239,7 @@ enum AccountSwitchScenario {
         guard case .signedIn = await model.license.signIn(email: email, password: server.signInPassword) else {
             throw Failure("signing in as \(account) did not give a session")
         }
-        switch await model.license.activate(label: "", vault: model.unlockedVaultForAccount) {
+        switch await model.license.activate(label: "") {
         case .success:
             print("ACCOUNT-SWITCH signed in as account \(account), mode \(String(describing: model.license.mode))")
         case .failure(let failure):
@@ -259,7 +259,7 @@ enum AccountSwitchScenario {
             return false
         }
         let marker = UUID().uuidString.prefix(8).lowercased()
-        site.reports[String(marker)] = nil
+        site.expect(marker: marker, profile: id, visits: expected)
         let url = URL(string: "http://127.0.0.1:\(site.port)/switch?profile=\(marker)&step=\(step)")!
         model.manager?.openWindow(id, url: url)
         let deadline = Date().addingTimeInterval(45)
@@ -470,6 +470,13 @@ final class SwitchSite {
     private(set) var port: UInt16 = 0
     /// What each page reported, by the marker its address carried: `cookie=… local=… idb=…`.
     var reports: [String: String] = [:]
+    private var expectedVisit: (marker: String, profile: UUID, visits: Int)?
+    private var validSession = false
+
+    func expect(marker: String, profile: UUID, visits: Int) {
+        expectedVisit = (marker, profile, visits)
+        validSession = false
+    }
 
     func start(port wanted: UInt16) async -> Bool {
         let parameters = NWParameters.tcp
@@ -511,9 +518,11 @@ final class SwitchSite {
                 var data = buffer
                 if let chunk { data.append(chunk) }
                 if let end = data.range(of: Data("\r\n\r\n".utf8)) {
-                    let first = String(decoding: data[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                    let headers = String(decoding: data[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+                    let first = headers.first ?? ""
+                    let cookie = headers.first { $0.lowercased().hasPrefix("cookie:") }?.dropFirst(7) ?? ""
                     let parts = first.split(separator: " ")
-                    self.answer(parts.count >= 2 ? String(parts[1]) : "/", on: connection)
+                    self.answer(parts.count >= 2 ? String(parts[1]) : "/", cookie: String(cookie), on: connection)
                 } else if done || error != nil {
                     connection.cancel()
                 } else {
@@ -523,14 +532,27 @@ final class SwitchSite {
         }
     }
 
-    private func answer(_ target: String, on connection: NWConnection) {
+    private func answer(_ target: String, cookie: String, on connection: NWConnection) {
         var status = 404
         var type = "text/plain"
         var body = Data("not here".utf8)
+        var extraHeaders = ""
         if target.hasPrefix("/switch") {
             status = 200
             type = "text/html; charset=utf-8"
-            body = Data(Self.page.utf8)
+            let marker = URLComponents(string: target)?.queryItems?.first { $0.name == "profile" }?.value
+            if let visit = expectedVisit, marker == visit.marker {
+                let prefix = "pbswitch_session="
+                let sessions = cookie.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { $0.hasPrefix(prefix) }
+                validSession = visit.visits == 0 ? sessions.isEmpty : sessions == [prefix + "\(visit.profile.uuidString)-\(visit.visits)"]
+                extraHeaders = "Set-Cookie: \(prefix)\(visit.profile.uuidString)-\(visit.visits + 1); HttpOnly; SameSite=Strict; Path=/\r\n"
+                body = Data(Self.page.utf8)
+            } else {
+                // A previous visit's tab reopened with its profile. Reading it must not make
+                // another test visit or issue a new login cookie.
+                body = Data("<title>Previous visit</title>".utf8)
+            }
         } else if target.hasPrefix("/report?") {
             let query = String(target.dropFirst("/report?".count))
             var fields: [String: String] = [:]
@@ -538,13 +560,14 @@ final class SwitchSite {
                 let parts = pair.split(separator: "=", maxSplits: 1).map { String($0).removingPercentEncoding ?? String($0) }
                 if parts.count == 2 { fields[parts[0]] = parts[1].replacingOccurrences(of: " ", with: "_") }
             }
-            if let marker = fields["profile"] {
-                reports[marker] = ["cookie", "local", "idb", "next", "idbWritten"].map { "\($0)=\(fields[$0] ?? "?")" }.joined(separator: " ")
+            if let marker = fields["profile"], marker == expectedVisit?.marker {
+                fields["auth"] = validSession ? "ok" : "missing-or-wrong"
+                reports[marker] = ["cookie", "local", "idb", "next", "idbWritten", "auth"].map { "\($0)=\(fields[$0] ?? "?")" }.joined(separator: " ")
             }
             status = 204
             body = Data()
         }
-        var response = Data("HTTP/1.1 \(status) \(status < 300 ? "OK" : "Not Found")\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        var response = Data("HTTP/1.1 \(status) \(status < 300 ? "OK" : "Not Found")\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extraHeaders)Cache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
         response.append(body)
         connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
     }

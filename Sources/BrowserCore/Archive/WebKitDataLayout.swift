@@ -70,9 +70,10 @@ public struct WebKitDataLayout: Equatable, Sendable {
     /// Removes what an unseal of WebKit's data that never finished left in this layout's roots
     /// (`EncryptedDirectoryArchive.removeStagingLeftovers`): every profile's, or `profileID`'s.
     @discardableResult
-    public func removeUnsealLeftovers(of profileID: UUID? = nil) -> (removed: Int, failed: Int) {
+    public func removeUnsealLeftovers(of profileID: UUID? = nil,
+                                      remove: ((URL, String) throws -> Bool)? = nil) -> (removed: Int, failed: Int) {
         EncryptedDirectoryArchive.removeStagingLeftovers(below: searchRoots, depth: Self.searchDepth,
-                                                         destinationNamed: profileID?.uuidString)
+                                                         destinationNamed: profileID?.uuidString, remove: remove)
     }
 
     /// Archive root label of a discovered directory: its path relative to Library with

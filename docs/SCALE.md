@@ -174,12 +174,14 @@ run's report holds the figures. None is in "What it measured" above: nothing her
   those four seconds, and what is saved is what each archive costs, which grows with the
   profile's data — on the check's nearly empty profiles, next to nothing.
 
-One more figure is only measured, nothing changed for it: **Safari's home** of a profile is
-restored before its process starts and sealed after it ends on the app's main thread
-(`SafariHomeVault`), so the Profiles window waits that long at every start and stop. The report
-says what it took per group and in all (`homes`). On a nearly empty profile it is expected to be
-a few milliseconds; if a run shows otherwise, or a home grows with use, moving it off the main
-thread is the next step.
+The `homes` figures measure how long `SafariHomeVault` takes to restore and seal profiles.
+The manager extracts the archive in the background before starting the profile process.
+Locking Lumen during extraction keeps the original archive and removes the unused copy.
+After the process exits, the manager seals the home in the background. The profile stays
+busy until its files are secured. Export waits for that work before copying the profile.
+The manager holds an exclusive filesystem lock on the profile directory through the final
+seal. The Safari process holds `home.lock` until it exits, even if its manager quits
+unexpectedly. A restarted manager waits for that writer before launching or exporting.
 
 ## What the product holds today, and what gives out first
 

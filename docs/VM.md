@@ -540,13 +540,11 @@ What holds it together, in `MachineRunner` and `VMSavedState`:
   a full disk by name, anything else with the system's words. A state saved whose note could not
   be written is removed and said the same way. "Shut Down macOS" in the row's menu and in the
   window's is a real shutdown; "Start Anew…" gives a sleeping machine's state up, after a question.
-- **Closed while it wakes.** For the seconds a wake takes (the state read, then the machine
-  resumed) it can be neither paused nor saved. A close in that time — its window, the row's Close,
-  Lock, Quit, this Mac's logout or shutdown — is kept for when it is awake, and the machine is put
-  to sleep again then; it is not shut down, and its state is not removed for it. A state the
-  framework does not take leaves nothing to keep: the machine, which never ran, is then not
-  started. A wake that has not ended in 45 seconds is not waited for (the app gives a machine 75 on
-  Lock and Quit): the helper ends, and a state not yet taken stays for the next start.
+- **Closing during startup or wake.** The helper waits for the framework to finish starting
+  or restoring the machine before it pauses and saves it. An explicit “Shut Down macOS”
+  takes priority over another close request. If a restore fails while a close is pending,
+  the helper exits. The helper waits up to 45 seconds for startup when closing. A previously
+  saved state that the framework has yet to consume remains available for the next launch.
 - **What macOS takes only at a start.** A keyboard layout whose live activation is pending or a change to browser mode's menu bar takes effect
   on the next login (the status says `LUMEN_KEYBOARD_STATE=next`,
   `LUMEN_MENU_BAR_STATE=next`), and a machine put to sleep is woken, never started. So while one of
@@ -939,9 +937,15 @@ What is checked where:
   macOS then does with those commands.
 - `Tests/VMNetCoreTests` and `scripts/vmnet_interop.sh` (Linux): the network against the real
   Linux TCP stack.
-- CI compiles the helper and the app's side on macOS and starts the helper once. **No test runs a
-  machine**: CI's Macs are themselves virtual machines, and a guest cannot run a guest. The first
-  run of everything above the model is on a person's Mac — see the list below.
+- On a physical Apple Silicon Mac with an installed base, run
+  `python3 scripts/vm_close_check.py --app /path/to/Lumen.app --base /path/to/VirtualMachines/base`.
+  It clones a disposable guest, closes it during cold start and wake, and checks what boots next.
+  It also tests a shutdown followed by another close and the manager disconnecting during launch.
+  With the first helper running, a second launch of the same guest must report that it is in use.
+  The check verifies the original guest's clipboard, settings, scripts, wallpaper and next wake.
+  Each running helper holds its guest directory exclusively and shares a lock on the library until exit.
+  A new guest also shares a lock on the base while cloning. The helper takes these locks before changing guest files.
+- CI compiles the helper and starts its executable. Running the guest requires a physical Mac.
 
 ### First run on a Mac — what to look at
 

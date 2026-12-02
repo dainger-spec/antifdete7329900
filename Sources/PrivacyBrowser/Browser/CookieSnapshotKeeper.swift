@@ -67,8 +67,14 @@ final class CookieSnapshotKeeper {
     /// before its store exists — before CFNetwork reads its cookie file, and rewrites it. Only WebKit's
     /// own cookie file that does not hold together is damage (`BinaryCookiesFile`): one of a format not
     /// known here says nothing.
-    static func storeState(for id: UUID, restored: WebDataStoreVault.Restored) -> (state: CookieRecovery.StoreState, note: String) {
+    static func storeState(for id: UUID, restored: WebDataStoreVault.Restored) async -> (state: CookieRecovery.StoreState, note: String) {
         guard restored != .nothing else { return (.missing, "no website data") }
+        // Restored directories can contain thousands of unrelated cache entries. Finish inspecting
+        // them before WebKit opens the store, while the main actor keeps handling window events.
+        return await Task.detached(priority: .userInitiated) { inspectCookieFiles(of: id) }.value
+    }
+
+    private nonisolated static func inspectCookieFiles(of id: UUID) -> (state: CookieRecovery.StoreState, note: String) {
         var notes: [String] = []
         var damaged = false
         for file in cookieFiles(of: id) {
@@ -90,10 +96,10 @@ final class CookieSnapshotKeeper {
     }
 
     /// The profile's cookie files in WebKit's directories (`*.binarycookies`).
-    static func cookieFiles(of id: UUID) -> [URL] {
+    nonisolated static func cookieFiles(of id: UUID) -> [URL] {
         var found: [URL] = []
         for directory in WebDataStoreVault.discoverDirectories(for: id) {
-            guard let walk = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
+            guard let walk = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: []) else { continue }
             for case let url as URL in walk where url.pathExtension.lowercased() == "binarycookies" {
                 if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { found.append(url) }
             }

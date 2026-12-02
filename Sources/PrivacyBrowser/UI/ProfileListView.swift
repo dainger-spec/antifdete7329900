@@ -559,6 +559,8 @@ struct ProfileListView: View {
     private func rows(with proxyEntries: [ProxyListEntry]) -> [ProfileRowItem] {
         let listed = ProxyList.entriesByIdentity(proxyEntries)
         let exportOnly = model.license.exportOnlyTest()
+        let problems = Dictionary(model.proxyProblems.map { ($0.profileID, $0) }, uniquingKeysWith: { first, _ in first })
+        let waiting = Set(model.warmUps?.queue.waiting.map(\.profileID) ?? [])
         return model.profiles.map { profile in
             let running = model.isRunning(profile.id)
             let busy = model.isBusy(profile.id)
@@ -569,7 +571,7 @@ struct ProfileListView: View {
                 : busy ? (running ? .starting : .sealing) : (running ? .running : .stopped)
             let warmUp = model.manager?.warmUpStatus(of: profile.id)
             let warmth = model.warmUps?.warmth(of: profile.id)
-            let problem = model.proxyProblems.first { $0.profileID == profile.id }
+            let problem = problems[profile.id]
             // No details: its settings could not be read (`AppModel.refresh`) — not "Direct" (R1).
             var exit = ProfileExit.unreadable
             var exitNote: String?
@@ -599,7 +601,7 @@ struct ProfileListView: View {
                 } ?? "—",
                 lastUsed: profile.lastLaunchedAt,
                 warmUp: warmUp.flatMap { $0.isRunning ? $0 : nil },
-                warmUpQueued: model.warmUps?.isWaiting(profile.id) ?? false,
+                warmUpQueued: waiting.contains(profile.id),
                 launchQueued: !running && model.launchQueued.contains(profile.id),
                 warmedAt: warmth.flatMap { $0.isWarmed ? $0.date : nil },
                 neverWarmed: warmth == .never,

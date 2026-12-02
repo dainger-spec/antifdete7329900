@@ -53,12 +53,33 @@ enum AppEnvironment {
     /// profile's launch (its own); how many, said in the log. Returns how many were removed.
     @discardableResult
     static func removeUnsealLeftovers(vault: URL, of profileID: UUID? = nil) -> Int {
-        let webKit = WebDataStoreVault.layout.removeUnsealLeftovers(of: profileID)
         // Safari's home is extracted in the profile's own folder, next to where it goes.
         let profiles = vault.appendingPathComponent("profiles", isDirectory: true)
+        // A per-profile launch already owns its files. At app launch and unlock a different
+        // manager may still be extracting them. Acquire only for actual staging directories.
+        func remove(_ staged: URL, for id: UUID?) throws -> Bool {
+            var access: SafariHomeAccess?
+            if profileID == nil, let id {
+                let folder = profiles.appendingPathComponent(id.uuidString, isDirectory: true)
+                do {
+                    access = try SafariHomeAccess.claim(folder)
+                    guard access != nil else { return false }
+                } catch let error as POSIXError where error.code == .ENOENT && !FileManager.default.fileExists(atPath: folder.path) {
+                    // Staged WebKit data can outlive the profile directory.
+                }
+            }
+            defer { withExtendedLifetime(access) {} }
+            try FileManager.default.removeItem(at: staged)
+            return true
+        }
+        let webKit = WebDataStoreVault.layout.removeUnsealLeftovers(of: profileID) { staged, destination in
+            try remove(staged, for: UUID(uuidString: destination))
+        }
         let folders = profileID.map { [$0.uuidString] } ?? ((try? FileManager.default.contentsOfDirectory(atPath: profiles.path)) ?? [])
         let homes = EncryptedDirectoryArchive.removeStagingLeftovers(
-            below: folders.map { profiles.appendingPathComponent($0, isDirectory: true) }, depth: 0)
+            below: folders.map { profiles.appendingPathComponent($0, isDirectory: true) }, depth: 0) { staged, _ in
+                try remove(staged, for: UUID(uuidString: staged.deletingLastPathComponent().lastPathComponent))
+            }
         let removed = webKit.removed + homes.removed, failed = webKit.failed + homes.failed
         let log = Logger(subsystem: "PrivacyBrowser", category: "AppEnvironment")
         if removed > 0 {

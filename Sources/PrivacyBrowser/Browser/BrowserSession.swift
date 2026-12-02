@@ -32,6 +32,7 @@ final class BrowserSession {
     let passwordSettings: ProfilePasswordSettings
     let library: ProfileLibrary
     var onAllWindowsClosed: (() -> Void)?
+    var safariConnection: SafariConnectionInfo?
     /// The search engine the address bar searches with now: the profile's setting as it is saved,
     /// so a change made while the profile runs applies to the next search (ProfileManager reads
     /// it from the vault); the launch's own setting until it is given that.

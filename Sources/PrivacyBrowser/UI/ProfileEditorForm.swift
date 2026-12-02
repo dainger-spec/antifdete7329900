@@ -331,11 +331,9 @@ struct ProfileEditorForm: View {
                 TagEditor(tags: $draft.tags, suggestions: knownTags)
             }
             EditorField(L("editor.notes")) {
-                TextField(L("editor.notes"), text: $draft.notes, prompt: Text(verbatim: ""), axis: .vertical)
-                    .lineLimit(3...8)
-                    .lumenField(L("editor.notes.placeholder"), isEmpty: draft.notes.isEmpty, height: nil)
+                LumenNoteEditor(text: $draft.notes, label: L("editor.notes"), placeholder: L("editor.notes.placeholder"))
             }
-            if draft.trimmedNotes.count > ProfileConfiguration.maximumNotesLength {
+            if draft.notes.nonblankNote.count > ProfileConfiguration.maximumNotesLength {
                 EditorNote(ProfileDraft.noteLimitMessage, tone: .warning)
             }
             EditorNote(L("editor.labels.note"))

@@ -103,15 +103,17 @@ enum SystemOpen {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    /// System Settings where network extensions are allowed: on macOS 15+ General › Login Items &
-    /// Extensions, through the documented API; on macOS 14 Privacy & Security, through its URL.
-    static func openSystemSettingsForExtensions() {
-        guard admit(.systemSettings, "network extensions") else { return }
-        if let standIn, let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+    /// The category link also selects “By Category” when Settings was last grouped by app.
+    static func openSystemSettingsForExtensions(network: Bool = false) {
+        let pane = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        let target = network ? pane + "?extensionPointIdentifier=com.apple.system_extension.network_extension" : pane
+        guard let url = URL(string: target), admit(.systemSettings, target) else { return }
+        if let standIn {
             Task { _ = await standIn(.systemSettings, url) }
             return
         }
         if #available(macOS 15, *) {
+            if network, NSWorkspace.shared.open(url) { return }
             SMAppService.openSystemSettingsLoginItems()
             return
         }

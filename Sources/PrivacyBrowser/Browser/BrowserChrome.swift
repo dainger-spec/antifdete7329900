@@ -107,48 +107,57 @@ struct ProfileChipView: View {
     }
 }
 
-/// The same chip at the end of Safari's own toolbar (`SafariProfileMarker`): the profile's glyph,
-/// its name and where it exits, on the profile's own colour — the fill of its glyph in the
-/// Profiles window, the name in that colour's light tone, ringed with it. A window of ours is
-/// dark, and its chip a tint on it; Safari's toolbar is light or dark with the Mac, so here the
-/// chip brings its own ground and reads the same on either. Two profiles side by side are two
-/// colours and two names. A long name is cut: the toolbar keeps its room for Safari's own.
+/// A profile's identity and connection in Safari's toolbar. The avatar is the one in the profile list.
 struct SafariProfileMarkerView: View {
     @ObservedObject var model: BrowserChromeModel
 
+    var compact = false
+    var showsDisclosure = false
+    var expanded = false
+
     /// The widest the chip gets, and its height: well inside Safari's toolbar (52 pt).
-    static let maximumWidth: CGFloat = 200
-    static let height: CGFloat = 22
+    static let maximumWidth: CGFloat = 190
+    static let height: CGFloat = 28
 
     var body: some View {
-        let colors = ProfileAvatar.colors(for: model.profileID, style: model.avatar)
-        let tone = Color(hex: colors.text)
-        HStack(spacing: 5) {
-            ProfileAvatar(name: model.profileName, id: model.profileID, size: 16, style: model.avatar)
-            Text(model.profileName)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(tone)
-                .lineLimit(1)
-                .truncationMode(.tail)
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        HStack(spacing: 6) {
+            ProfileAvatar(name: model.profileName, id: model.profileID, size: 20, style: model.avatar)
+                .fixedSize()
+            if !compact {
+                Text(verbatim: model.profileName)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(-1)
+            }
             if case let .proxy(_, code) = model.exit {
-                Rectangle().fill(tone.opacity(0.35)).frame(width: 1, height: 12)
                 if let code {
-                    CountryFlag(code: code, size: 12)
+                    CountryFlag(code: code, size: 14)
+                        .fixedSize()
                 } else {
                     Image(systemName: "network")
                         .font(.system(size: 10))
-                        .foregroundStyle(tone)
+                        .foregroundStyle(Theme.textSecondary)
                 }
             }
+            if showsDisclosure && !compact {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(expanded ? Theme.textPrimary : Theme.textSecondary)
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                    .fixedSize()
+            }
         }
-        .padding(.leading, 3)
-        .padding(.trailing, 8)
+        .padding(.leading, 5)
+        .padding(.trailing, compact ? 5 : 9)
         .frame(height: Self.height)
-        .background(RoundedRectangle(cornerRadius: ProfileWindowTheme.controlRadius, style: .continuous).fill(Color(hex: colors.fill)))
-        .overlay(RoundedRectangle(cornerRadius: ProfileWindowTheme.controlRadius, style: .continuous)
-            .strokeBorder(tone.opacity(0.45), lineWidth: 1))
         .frame(maxWidth: Self.maximumWidth)
         .fixedSize()
+        .background(shape.fill(expanded ? Theme.controlHover : Theme.controlFill))
+        .overlay(shape.strokeBorder(expanded ? Theme.strongBorder : .clear, lineWidth: 1))
         .help(model.summary)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(model.summary))

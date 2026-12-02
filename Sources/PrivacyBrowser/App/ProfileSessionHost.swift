@@ -20,6 +20,7 @@ enum ProfileSessionHost {
     private static let log = Logger(subsystem: "PrivacyBrowser", category: "ProfileSession")
     private static var delegate: Delegate?
     private static var gateway: ProxyGateway?
+    private static var homeLock: FileHandle?
 
     private static var startupBegan: TimeInterval?
 
@@ -75,6 +76,22 @@ enum ProfileSessionHost {
             FileHandle.standardError.write(Data("--profile-session was granted another profile\n".utf8))
             exit(2)
         }
+        do {
+            let folder = AppEnvironment.vaultDirectory.appendingPathComponent("profiles/\(profileID.uuidString)", isDirectory: true)
+            guard let held = try SafariHomeAccess.claimHome(in: folder) else {
+                send(.error(String(format: L("profile.home.busy"), grant.summary.name)))
+                exit(ProfileProcess.homeUnavailableStatus)
+            }
+            homeLock = held
+            // A manager that died before the handoff has released the directory. Its late
+            // helper must not start writing a home another manager may have prepared since.
+            if let index = arguments.firstIndex(of: "--manager-pid") {
+                guard arguments.indices.contains(index + 1), Int32(arguments[index + 1]) == getppid() else { exit(0) }
+            }
+        } catch {
+            send(.error(error.localizedDescription))
+            exit(ProfileProcess.homeUnavailableStatus)
+        }
         // The route to the relay the manager runs for the profile's proxy — a share link's, an
         // OpenVPN connection (`LocalRelays`, `ProxyRoutes`) — right after the grant: this process
         // reaches the link's server or the VPN through it alone, and without it not at all.
@@ -109,10 +126,8 @@ enum ProfileSessionHost {
             log.error("Could not open the vault or hold \(profileID.uuidString, privacy: .public) to its proxy: \(String(describing: error), privacy: .private)")
             exit(3)
         }
-        // While this process runs, its home is in use: a manager started meanwhile (after a crash
-        // of the one that started this) must not seal it from under it.
+        // Its home lock is already held, including while Safari loads its preferences.
         if let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] {
-            SafariHomeVault.holdWhileRunning(home: URL(fileURLWithPath: home, isDirectory: true))
             // What Safari's chrome saves as its preferences is the profile's, in its home.
             SafariDefaults.keepInProfileHome(home)
         }
@@ -299,6 +314,9 @@ enum ProfileSessionHost {
                     for command in waiting { self.handle(command) }
                 } catch {
                     ProfileSessionHost.log.error("Launching \(self.profileID.uuidString, privacy: .public) failed: \(String(describing: error), privacy: .private)")
+                    if !self.isQuitting, !(error is CancellationError) {
+                        ProfileSessionHost.send(.error(errorText(error)))
+                    }
                     NSApp.terminate(nil)
                 }
             }
@@ -414,6 +432,8 @@ enum ProfileSessionHost {
                 Task { @MainActor in
                     ProfileSessionHost.send(.networkReport(await ProfileNetworkGuard.report(probe: probe)))
                 }
+            case .connectionMeasurement(let location, let latency):
+                manager?.session(for: profileID)?.safariConnection?.received(location, latency: latency)
             case .preferences(let preferences):
                 BrowsingPreferences.current = preferences
                 HostedDownloads.nameFolderForSafari(preferences)

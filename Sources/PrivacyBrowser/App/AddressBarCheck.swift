@@ -142,7 +142,7 @@ enum AddressBarCheck {
                 // An old engine choice and an interrupted history write, in this check's vault only.
                 let vault = SafariHomeVault(repository: repository)
                 let key = try repository.profileKey(for: profile.id)
-                try vault.prepareForLaunch(profileID: profile.id, key: key)
+                try await vault.prepareForLaunch(profileID: profile.id, key: key)
                 let home = vault.homeDirectory(for: profile.id)
                 let prefs = URL(fileURLWithPath: SafariDefaults.domain(inHome: home.path) + ".plist")
                 try FileManager.default.createDirectory(at: prefs.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -151,7 +151,7 @@ enum AddressBarCheck {
                 let history = home.appendingPathComponent("Library/Safari/History.db")
                 try FileManager.default.createDirectory(at: history.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data("incomplete history".utf8).write(to: history)
-                try vault.seal(profileID: profile.id, key: key)
+                try await vault.seal(profileID: profile.id, key: key)
             }
         } catch {
             return ["could not make a profile: \(error)"]

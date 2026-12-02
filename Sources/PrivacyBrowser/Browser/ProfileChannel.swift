@@ -19,6 +19,7 @@ enum ProfileCommand: Codable {
     case stop
     /// Bring the profile's windows forward.
     case activate
+    case connectionMeasurement(ProxyLocation, latency: Double?)
     /// Another window of the same profile.
     case openWindow
     /// Another window of the same profile, on `url`.

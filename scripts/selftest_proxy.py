@@ -135,6 +135,7 @@ import html
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -745,8 +746,28 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
         answer_json["ip"] = params.get("ip", answer_json["ip"])
         answer_json["timezone"] = params.get("tz", answer_json["timezone"])
         answer_json["country"] = params.get("country", answer_json["country"])
-        time.sleep(min(float(params.get("delay", "0")), 30))
+        delay = min(float(params.get("delay", "0")), 30)
         body, content_type = json.dumps(answer_json).encode(), "application/json"
+        hold = params.get("hold")
+        if hold in ("headers", "body"):
+            if hold == "body":
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body[:1])
+            ready, _, _ = select.select([conn], [], [], delay)
+            if ready:
+                try:
+                    closed = not conn.recv(1)
+                except ConnectionResetError:
+                    closed = True
+                if closed:
+                    message = f"client closed while waiting for {hold}: {path}"
+                    note(via, message)
+                    print(f"[selftest-proxy] {message}", flush=True)
+                return
+            if hold == "body":
+                conn.sendall(body[1:])
+                return
+        else:
+            time.sleep(delay)
         if params.get("envelope") == "padded":
             # A valid JSON document with optional whitespace, sent without a length header.
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
@@ -817,6 +838,26 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
             body = json.dumps({"targets": entries, "reports": LEAK_REPORTS.get(run, []), "canary": canary,
                                "canaryTotal": len(CANARY)}).encode()
         content_type = "application/json"
+    elif plain_path.startswith("/pb-site-session/"):
+        content_type = "text/html; charset=utf-8"
+        extra_headers = "Cache-Control: no-store\r\n"
+        route = plain_path.rsplit("/", 1)[-1]
+        received = {part.strip() for part in header(request, "Cookie").split(";")}
+        if route == "signin":
+            extra_headers += "Set-Cookie: test_login=local-fixture; HttpOnly; SameSite=Strict; Path=/pb-site-session/\r\n"
+            body = b"Signed in"
+        elif route == "rotate" and "test_login=local-fixture" in received:
+            extra_headers += "Set-Cookie: test_login=local-rotated; HttpOnly; SameSite=Strict; Path=/pb-site-session/\r\n"
+            body = b"Session rotated"
+        elif route == "signout":
+            extra_headers += "Set-Cookie: test_login=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/pb-site-session/\r\n"
+            body = b"Signed out"
+        else:
+            if "test_login=local-rotated" in received:
+                body = b"Current session"
+            else:
+                body = b"Account open" if "test_login=local-fixture" in received else b"Signed out"
+        body = b"<!doctype html><title>Fixture - " + body + b"</title><body>" + body + b"</body>"
     elif plain_path == "/pb-cookies":
         cookie = next((line.split(":", 1)[1].strip() for line in request.split("\r\n")[1:]
                        if line.lower().startswith("cookie:")), "")

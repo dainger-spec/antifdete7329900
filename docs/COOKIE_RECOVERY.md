@@ -13,6 +13,19 @@ Code: `CookieRecovery`, `CookieSnapshot`, `CookieSnapshots`, `BinaryCookiesFile`
 disk, in the process that runs the profile), `CookieRecoveryNotice` (the notice in the profile's
 window), `CookieSnapshotsView` (the restore by hand), `ProfileManager.prepareCookies` and `stop`.
 
+With **Restore tabs** enabled, a clean stop also keeps session cookies on the same Mac for the
+next launch of that profile. This one-use file, `session-cookies.bin`, is encrypted with the
+profile's own derived key. Lumen consumes it before opening a page. A site logout or an expired
+login stays effective. Temporary profiles and profiles without history do not create this file.
+Cookie recovery, sync, and profile exports do not include it.
+
+If one saved cookie has properties this Mac cannot read, Lumen restores the other valid
+cookies and reports that some sign-ins may need attention. A cookie already in the store
+keeps its current value. Lumen keeps the original encrypted file with an `.unreadable`
+suffix and excludes that copy from subsequent launches.
+If the file is temporarily inaccessible or the launch is interrupted during restoration,
+the next launch can retry with the original encrypted data.
+
 ## What is kept, and where
 
 | | |
@@ -155,6 +168,11 @@ end with the run. A profile made ephemeral loses its snapshots at the save.
 
 ## What is verified where
 
+- The macOS self-test group `local cookie handoff` checks independent records, partition
+  scopes and the one-use encrypted copy. `Safari site session` uses the loopback site in
+  `scripts/selftest_proxy.py` to rotate an HttpOnly login, close a tab and the last window,
+  reopen the profile, then sign out and reopen again. It also retries a temporarily
+  inaccessible file on a Mac account that enforces its owner permissions.
 - **Linux and macOS** (`swift test`): `CookieRecoveryTests` — when a snapshot is taken (first,
   unchanged, expired, periodic, clean stop, Lumen's change, mass removal, clock set back), when a launch
   puts back and what (missing, damaged, clean end, unclean end with a sign-out or a far-fewer store, the
