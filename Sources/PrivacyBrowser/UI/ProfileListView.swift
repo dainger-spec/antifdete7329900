@@ -2043,7 +2043,7 @@ private struct SyncStatusButton: View {
 /// One profile (the design's `row`): a checkbox (under the pointer, or while some are selected),
 /// its letters with the running dot, its name and tags; where it exits; how sites see it; its
 /// state; and, under the pointer or selected, Launch or Stop and the ⋯ menu.
-private struct ProfileRow: View {
+struct ProfileRow: View {
     @Environment(\.tagColors) private var tagColors
     let row: ProfileRowItem
     let columns: ProfileColumns
@@ -2081,17 +2081,15 @@ private struct ProfileRow: View {
         }
         .padding(.horizontal, ProfileColumns.rowPadding)
         .frame(height: height)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(isSelected ? Theme.rowSelected : (hovered ? Theme.rowHover : Color.clear)))
-        // A selected row is lit: a hairline round it, in the tone of a field's edge.
+        .background(alignment: .leading) {
+            ZStack(alignment: .leading) {
+                (isSelected ? Theme.rowSelected : (hovered ? Theme.rowHover : Color.clear))
+                if let code = backdropCountry { CountryBackdrop(code: code) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .strokeBorder(isSelected ? Theme.hairline : Color.clear, lineWidth: 1))
-        .background(alignment: .leading) {
-            if let code = backdropCountry {
-                CountryBackdrop(code: code)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Theme.divider).frame(height: 1)
                 .padding(.leading, ProfileColumns.rowPadding + ProfileColumns.nameInset - 18)
@@ -2143,11 +2141,8 @@ private struct ProfileRow: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// The country whose flag is behind the row: where its proxy exits, once known (a profile
-    /// without a proxy keeps the plain row, as "Direct" says).
     private var backdropCountry: String? {
-        guard countryBackdrop, case let .proxy(_, code) = row.exit, let code, !code.isEmpty else { return nil }
-        return code
+        countryBackdrop ? row.exitCountryCode : nil
     }
 
     private var nameCell: some View {

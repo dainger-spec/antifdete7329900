@@ -2212,7 +2212,7 @@
 "settings.appearance.animations" = "Interface animations";
 "settings.appearance.animations.detail" = "Off: only colour and opacity change. The same under Reduce Motion in macOS.";
 "settings.appearance.countryBackdrop" = "Country behind each profile";
-"settings.appearance.countryBackdrop.detail" = "The proxy’s country flag behind the profile’s row.";
+"settings.appearance.countryBackdrop.detail" = "Show the exit country’s flag behind the profile row when the country is known.";
 "settings.appearance.countryBackdrop.sample1" = "Shop Berlin";
 "settings.appearance.countryBackdrop.sample2" = "Ads New York";
 "settings.security.subtitle" = "The master password and locking.";

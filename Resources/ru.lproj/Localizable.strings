@@ -2212,7 +2212,7 @@
 "settings.appearance.animations" = "Анимации интерфейса";
 "settings.appearance.animations.detail" = "Выключены — только цвет и прозрачность. Так же при «Уменьшить движение» в macOS.";
 "settings.appearance.countryBackdrop" = "Страна за профилем";
-"settings.appearance.countryBackdrop.detail" = "Флаг страны прокси в фоне строки профиля.";
+"settings.appearance.countryBackdrop.detail" = "Показывать флаг страны выхода на фоне строки профиля, если страна известна.";
 "settings.appearance.countryBackdrop.sample1" = "Магазин Берлин";
 "settings.appearance.countryBackdrop.sample2" = "Реклама Нью-Йорк";
 "settings.security.subtitle" = "Мастер-пароль и блокировка.";

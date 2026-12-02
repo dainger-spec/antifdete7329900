@@ -303,6 +303,9 @@ enum UISnapshots {
         }
         NSApp.activate(ignoringOtherApps: true)
         // The update's windows alone, for a quick look (a scratch run of CI): PB_SNAPSHOTS_ONLY=updates.
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "country-backdrops" {
+            return countryBackdrops(into: folder)
+        }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "updates" { return await updateWindows(into: folder) }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-tools" { return await guestToolsNotice(into: folder) }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-onboarding" {
@@ -972,9 +975,64 @@ enum UISnapshots {
         problems += await Shot(name: "design-system", size: CGSize(width: 1240, height: 980), titled: false) {
             DesignSystemSheet()
         }.capture(into: folder)
+        problems += countryBackdrops(into: folder)
         problems += await Shot(name: "flags", size: CGSize(width: 900, height: 620), titled: false) {
             FlagSheet()
         }.capture(into: folder)
+        return problems
+    }
+
+    /// Compare the actual list rows with the switch off and on. Plain rows above and
+    /// below Singapore catch the oversized emoji, including in the compact layout.
+    private static func countryBackdrops(into folder: URL) -> Int {
+        let exits: [(ProfileExit, String?)] = [
+            (.direct, "DE"), (.direct, nil), (.proxy(endpoint: "proxy.example", countryCode: "SG"), nil),
+            (.unreadable, nil), (.direct, "EE"), (.proxy(endpoint: "proxy.example", countryCode: "NL"), nil),
+            (.proxy(endpoint: "proxy.example", countryCode: nil), nil)
+        ]
+        let rows = exits.enumerated().map { index, item in
+            ProfileRowItem(id: UUID(), name: "Profile \(index + 1)", activity: .stopped, exit: item.0,
+                           ephemeral: false, appearsAs: "Safari", lastUsed: nil, directCountry: item.1)
+        }
+        var problems = 0
+        for density in AppearancePreferences.Density.allCases {
+            let height = Int(density.rowHeight)
+            func render(enabled: Bool) -> NSBitmapImageRep? {
+                let view = VStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        ProfileRow(row: row, columns: ProfileColumns(contentWidth: 960), actions: ProfileActions(),
+                                   isSelected: row.id == rows[4].id, height: density.rowHeight, countryBackdrop: enabled)
+                    }
+                }
+                .frame(width: 960)
+                .background(Theme.backdrop)
+                return ImageRenderer(content: view).cgImage.map(NSBitmapImageRep.init(cgImage:))
+            }
+            guard let on = render(enabled: true), let off = render(enabled: false),
+                  on.pixelsHigh == rows.count * height, off.pixelsHigh == on.pixelsHigh else {
+                print("FAIL country backdrops: unexpected row heights")
+                return 1
+            }
+            let url = folder.appendingPathComponent("country-backdrops-\(density.rawValue).png")
+            guard let png = on.representation(using: .png, properties: [:]) else { return 1 }
+            do { try png.write(to: url) }
+            catch { print("FAIL country backdrops: \(error)"); return 1 }
+            for (index, row) in rows.enumerated() {
+                // Empty space between the short name and the next column, clear of text and shadows.
+                let ys = (index * height + 2)..<((index + 1) * height - 2)
+                let changed = ys.filter { y in
+                    guard let a = on.colorAt(x: 174, y: y), let b = off.colorAt(x: 174, y: y) else { return false }
+                    return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+                               abs(a.blueComponent - b.blueComponent)) > 0.025
+                }.count
+                let expectsFlag = row.exitCountryCode != nil
+                if expectsFlag ? changed < height / 3 : changed != 0 {
+                    print("FAIL country backdrops: \(density.rawValue), row \(index + 1), \(changed) pixels changed")
+                    problems += 1
+                }
+            }
+        }
+        if problems == 0 { print("PASS country backdrops: known exits, selected row and plain neighbours in both densities") }
         return problems
     }
 
