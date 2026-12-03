@@ -180,3 +180,212 @@ extension View {
         modifier(SheetRoomProvider())
     }
 }
+
+// MARK: - Profile, machine and connection editors
+
+private struct EditorSurfaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var isLumenEditor: Bool {
+        get { self[EditorSurfaceKey.self] }
+        set { self[EditorSurfaceKey.self] = newValue }
+    }
+}
+
+extension View {
+    func editorSurface() -> some View {
+        background(Theme.backdrop)
+            .modifier(EditorChoiceHost())
+            .environment(\.isLumenEditor, true)
+    }
+}
+
+/// Reuse the main window's navigation rows. Scrolling the index on a short screen
+/// must never move the fields, so it has its own reader and separate row identifiers.
+struct EditorSidebar<Item: Hashable, Icon: View, Actions: View>: View {
+    let name: String
+    let detail: String
+    let items: [Item]
+    let selected: Item
+    let title: (Item) -> String
+    let symbol: (Item) -> String
+    let select: (Item) -> Void
+    @ViewBuilder let icon: () -> Icon
+    @ViewBuilder let actions: () -> Actions
+
+    private struct RowID: Hashable { let item: Item }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 11) {
+                icon().accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .help(name)
+                    Text(detail)
+                        .font(.lumenSecondary)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 86)
+            Theme.divider.frame(height: 1).padding(.horizontal, 16)
+            ScrollViewReader { index in
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(items, id: \.self) { item in
+                            SidebarItem(symbol: symbol(item), title: title(item), count: nil,
+                                        selected: selected == item) { select(item) }
+                                .id(RowID(item: item))
+                        }
+                    }
+                    .padding(10)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: selected, initial: true) { index.scrollTo(RowID(item: selected)) }
+            }
+            actions()
+        }
+        .lumenFrost()
+        .overlay(alignment: .trailing) { Theme.divider.frame(width: 1) }
+    }
+}
+
+private struct EditorPositions: PreferenceKey {
+    struct Value: Equatable {
+        var height: CGFloat = 0
+        var sections: [String: CGRect] = [:]
+    }
+
+    static var defaultValue: Value { Value() }
+
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.height = max(value.height, next.height)
+        value.sections.merge(next.sections, uniquingKeysWith: { _, new in new })
+    }
+}
+
+extension View {
+    func editorAnchor(_ id: String) -> some View {
+        padding(.top, 20)
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: EditorPositions.self, value: .init(
+                    sections: [id: geometry.frame(in: .named("editorScroll"))]))
+            })
+            .id(id)
+    }
+
+    func trackEditorSection(_ update: @escaping (String) -> Void) -> some View {
+        coordinateSpace(name: "editorScroll")
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: EditorPositions.self, value: .init(height: geometry.size.height))
+            })
+            .onPreferenceChange(EditorPositions.self) { positions in
+                let sections = positions.sections.sorted { $0.value.minY < $1.value.minY }
+                guard let current = sections.last(where: { $0.value.minY <= positions.height * 0.20 }) else { return }
+                // A short final section can reach the bottom before its heading reaches the top.
+                if let last = sections.last, last.value.maxY <= positions.height, current.value.minY < -32 {
+                    update(last.key)
+                } else {
+                    update(current.key)
+                }
+            }
+    }
+
+    func editorInput(active: Bool = false, error: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        let edge = error ? Theme.danger : (active ? Theme.edgeStrong : Theme.strongBorder)
+        return background(shape.fill(Theme.editorField))
+            .overlay(shape.strokeBorder(edge, lineWidth: 1).allowsHitTesting(false))
+            .shadow(color: active ? Theme.rim.opacity(0.07) : .clear, radius: 8)
+    }
+}
+
+struct EditorHeader: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .lumenHeadingTitle()
+                .foregroundStyle(Theme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Text(subtitle)
+                .font(.lumenSecondary)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 26)
+        .padding(.top, 22)
+        .padding(.bottom, 12)
+    }
+}
+
+struct EditorSectionTitle: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Theme.hairline.frame(height: 1).accessibilityHidden(true)
+        }
+    }
+}
+
+/// Size short connection sheets to their fields. Keep the actions visible when space runs out.
+struct ConnectionEditorFields<Content: View>: View {
+    let error: String?
+    @ViewBuilder let content: () -> Content
+    @State private var height: CGFloat?
+    @Namespace private var end
+
+    var body: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16, content: content)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height = $0 }
+                    .id(end)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealHeight: height, maxHeight: height)
+            .onChange(of: error) {
+                if error != nil { scroll.scrollTo(end, anchor: .bottom) }
+            }
+        }
+    }
+}
+
+struct EditorSwatch: View {
+    let tint: Color
+    let selected: Bool
+    var automatic = false
+
+    var body: some View {
+        Circle().fill(tint.opacity(0.83))
+            .padding(4)
+            .overlay {
+                if automatic || selected {
+                    Image(systemName: automatic ? "sparkles" : "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.backdrop)
+                }
+            }
+            .overlay(Circle().strokeBorder(selected ? Theme.rim : .clear, lineWidth: 1.5))
+            .frame(width: 26, height: 26)
+            .contentShape(Circle())
+    }
+}

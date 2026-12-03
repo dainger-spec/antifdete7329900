@@ -177,6 +177,9 @@ final class BrowserSession {
     /// here, which is why this is a method of the session and not a copy loop somewhere else.
     func applyProfile(to webConfiguration: WKWebViewConfiguration) {
         webConfiguration.websiteDataStore = dataStore ?? ProfileNetworkGuard.closedStore
+        if configuration.checkPrivateRelayAtLaunch {
+            PrivateRelay.request(in: webConfiguration.defaultWebpagePreferences)
+        }
         // Safari's chrome brings its own controller where it has one; where not, ours (`webPageNamespace`).
         giveWebPageNamespace(to: webConfiguration)
         applyPrivacyPreferences(to: webConfiguration.preferences)
@@ -345,6 +348,9 @@ final class BrowserSession {
 
     func makeWebViewConfiguration() -> WKWebViewConfiguration {
         let webConfiguration = WKWebViewConfiguration()
+        if configuration.checkPrivateRelayAtLaunch {
+            PrivateRelay.request(in: webConfiguration.defaultWebpagePreferences)
+        }
         giveWebPageNamespace(to: webConfiguration)
         // Never the default store: it has no proxy (a session that is shutting down has no store).
         webConfiguration.websiteDataStore = dataStore ?? ProfileNetworkGuard.closedStore

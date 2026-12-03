@@ -150,8 +150,10 @@ enum SafariProfileMarker {
         private let panel = NSPopover()
         private var panelWork: Task<Void, Never>?
         private var resizeObserver: NSObjectProtocol?
+        private weak var browserWindow: NSWindow?
 
         init(model: BrowserChromeModel, info: SafariConnectionInfo?, window: NSWindow) {
+            browserWindow = window
             self.model = model
             self.info = info
             compact = window.frame.width < 720
@@ -219,8 +221,10 @@ enum SafariProfileMarker {
 
         @objc private func togglePanel() {
             if panel.isShown { panel.performClose(nil); return }
-            guard let info, host.window != nil else { return }
-            let content = SafariConnectionPanel(info: info, profile: model, refresh: { [weak self] in
+            guard let info, host.window != nil, let window = browserWindow else { return }
+            let content = SafariConnectionPanel(info: info, profile: model, page: { [weak window] in
+                window.flatMap { SafariChromeHost.frontPage(in: $0) }
+            }, refresh: { [weak self] in
                 guard let self, !info.checking else { return }
                 self.panelWork?.cancel()
                 self.panelWork = Task { await info.refresh() }

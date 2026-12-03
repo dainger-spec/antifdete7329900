@@ -1134,8 +1134,7 @@ struct VMEditorView: View {
             .scrollContentBackground(.hidden)
             .padding(6)
             .frame(height: height)
-            .background(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).fill(Theme.field))
-            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .editorInput()
             .overlay(alignment: .topLeading) {
                 if text.wrappedValue.isEmpty {
                     Text(verbatim: placeholder)
@@ -1157,63 +1156,119 @@ struct VMEditorView: View {
         VMGuestTools.mustBeInstalledAgain(center.recordedBaseInfo?.toolsVersion)
     }
 
+    private enum Section: String, CaseIterable {
+        case machine, network, region, device, system, start
+
+        var title: String {
+            switch self {
+            case .machine: return L("vm.editor.section.machine")
+            case .network: return L("vm.editor.section.network")
+            case .region: return L("vm.editor.section.region")
+            case .device: return L("vm.editor.section.device")
+            case .system: return L("vm.editor.section.system")
+            case .start: return L("vm.editor.section.start")
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .machine: return "desktopcomputer"
+            case .network: return "network"
+            case .region: return "globe"
+            case .device: return "cpu"
+            case .system: return "gearshape"
+            case .start: return "power"
+            }
+        }
+    }
+
+    @State private var visibleSection = Section.machine
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: draft.isNew ? L("vm.editor.title.new") : String(format: L("vm.editor.title"), draft.profile.name),
-                        subtitle: L("vm.editor.subtitle"))
-            ScrollViewReader { scroller in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
-                    if let likeName = draft.likeName {
-                        // Made like another machine: what it is, and what it is not.
-                        note(String(format: L("vm.editor.duplicate.note"), likeName))
+            ScrollViewReader { scroll in
+                HStack(spacing: 0) {
+                    EditorSidebar(name: name.isEmpty ? L("vm.editor.name") : name, detail: preview.display.name,
+                                  items: Section.allCases, selected: visibleSection,
+                                  title: { $0.title }, symbol: { $0.symbol }, select: { part in
+                                      withAnimation(Theme.appearAnimation) { scroll.scrollTo(part.rawValue, anchor: .top) }
+                                  }, icon: { VMGlyph(profile: preview, size: 42) }, actions: { EmptyView() })
+                        .frame(width: 192)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(Section.allCases, id: \.self) { part in
+                                section(part).editorAnchor(part.rawValue)
+                            }
+                            if center.isRunning(draft.profile.id) {
+                                note(L("vm.editor.nextStart"), warns: true)
+                            }
+                            if let error {
+                                Label(error, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.lumenSecondary)
+                                    .foregroundStyle(Theme.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .id(Self.errorID)
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 20)
                     }
-                    section(L("vm.editor.section.machine")) { machineFields }
-                    section(L("vm.editor.section.network")) { networkFields }
-                    section(L("vm.editor.section.region")) { localeFields }
-                    section(L("vm.editor.section.device")) { deviceFields }
-                    section(L("vm.editor.section.system")) { systemFields }
-                    section(L("vm.editor.section.start")) { startFields }
-                    if center.isRunning(draft.profile.id) {
-                        note(L("vm.editor.nextStart"), warns: true)
+                    .trackEditorSection { id in
+                        if let part = Section(rawValue: id), part != visibleSection { visibleSection = part }
                     }
-                    if let error {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.lumenSecondary)
-                            .foregroundStyle(Theme.danger)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .id(Self.errorID)
+                    .onChange(of: failures) { _, _ in
+                        withAnimation(Theme.appearAnimation) { scroll.scrollTo(Self.errorID, anchor: .bottom) }
+                        if let error { AccessibilityNotification.Announcement(error).post() }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 18)
             }
-            .onChange(of: failures) { _, _ in
-                withAnimation(Theme.appearAnimation) { scroller.scrollTo(Self.errorID, anchor: .bottom) }
-                if let error { AccessibilityNotification.Announcement(error).post() }
-            }
-            }
-            .frame(minHeight: 360, maxHeight: 620)
+            .frame(minHeight: 360, maxHeight: 626)
             SheetFooter {
                 Button(L("common.cancel")) { dismiss() }
                     .buttonStyle(LumenButtonStyle(kind: .ghost, height: Theme.buttonHeight))
-                    .keyboardShortcut(.cancelAction)
+                    .editorShortcut(.cancelAction)
                 Button(draft.isNew ? L("vm.editor.create") : L("common.save"), action: save)
                     .buttonStyle(.lumenPrimary)
-                    .keyboardShortcut(.defaultAction)
+                    .editorShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .sheetFrame(width: 580)
-        .background(Theme.raised)
+        .sheetFrame(width: 760, height: 686)
+        .editorSurface()
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title).lumenCaps()
-            content()
+    private func section(_ part: Section) -> some View {
+        VStack(alignment: .leading, spacing: 15) {
+            if part != .machine { EditorSectionTitle(title: part.title) }
+            switch part {
+            case .machine:
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(draft.isNew ? L("vm.editor.title.new") : String(format: L("vm.editor.title"), draft.profile.name))
+                        .lumenHeadingTitle()
+                        .foregroundStyle(Theme.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(L("vm.editor.subtitle"))
+                        .font(.lumenSecondary)
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let likeName = draft.likeName { note(String(format: L("vm.editor.duplicate.note"), likeName)) }
+                machineFields
+            case .network: networkFields
+            case .region: localeFields
+            case .device: deviceFields
+            case .system: systemFields
+            case .start: startFields
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var preview: VMProfile {
+        var profile = draft.profile
+        profile.colorIndex = colorIndex
+        profile.displayID = displayID
+        return profile
     }
 
     // MARK: The machine
@@ -1230,11 +1285,7 @@ struct VMEditorView: View {
                     Button {
                         colorIndex = index
                     } label: {
-                        Circle()
-                            .fill(Color(hex: colors.text))
-                            .frame(width: 18, height: 18)
-                            .overlay(Circle().strokeBorder(Color.white, lineWidth: colorIndex == index ? 2 : 0).padding(-3))
-                            .frame(width: 26, height: 26)
+                        EditorSwatch(tint: Color(hex: colors.text), selected: colorIndex == index)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(String(format: L("editor.avatar.color"), index + 1))
@@ -1269,19 +1320,19 @@ struct VMEditorView: View {
         }
     }
 
+    private var proxyOptions: [(value: String, title: String)] {
+        var options = [("", L("vm.editor.proxy.none"))]
+        if proxyChoice == "current", let proxy = draft.profile.proxy {
+            options.append(("current", "\(proxy.host):\(proxy.port)"))
+        }
+        return options + proxies.map { ($0.id.uuidString, Self.title(of: $0)) }
+    }
+
     private var proxyField: some View {
         EditorField(L("vm.editor.proxy")) {
-            Picker(L("vm.editor.proxy"), selection: $proxyChoice) {
-                Text(L("vm.editor.proxy.none")).tag("")
-                if proxyChoice == "current", let proxy = draft.profile.proxy {
-                    Text(verbatim: "\(proxy.host):\(proxy.port)").tag("current")
-                }
-                ForEach(proxies) { entry in
-                    Text(verbatim: Self.title(of: entry)).tag(entry.id.uuidString)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
+            EditorChoice(label: L("vm.editor.proxy"), selection: $proxyChoice,
+                         symbol: { $0.isEmpty ? "arrow.right" : "network" },
+                         options: proxyOptions)
             note(proxyChoice.isEmpty ? L("vm.editor.proxy.direct.note") : L("vm.editor.proxy.note"), warns: proxyChoice.isEmpty)
             note(udpNote)
             if proxies.isEmpty {
@@ -1328,31 +1379,21 @@ struct VMEditorView: View {
         }
         if setsLocaleByHand {
             EditorField(L("editor.tz")) {
-                Picker(L("editor.tz"), selection: $timeZone) {
-                    ForEach(ProfileEditorForm.timeZones, id: \.self) { Text(verbatim: $0).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
+                EditorChoice(label: L("editor.tz"), selection: $timeZone,
+                             symbol: { _ in "clock" },
+                             options: ProfileEditorForm.timeZones.map { ($0, $0) })
             }
             EditorField(L("editor.language")) {
-                Picker(L("editor.language"), selection: $language) {
-                    Text(L("vm.editor.language.base")).tag("")
-                    ForEach(ProfileEditorForm.languageChoices(including: language), id: \.self) { tag in
-                        Text(verbatim: ProfileEditorForm.languageName(tag)).tag(tag)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+                EditorChoice(label: L("editor.language"), selection: $language,
+                             symbol: { $0.isEmpty ? "desktopcomputer" : "globe" },
+                             options: [("", L("vm.editor.language.base"))]
+                                 + ProfileEditorForm.languageChoices(including: language).map { ($0, ProfileEditorForm.languageName($0)) })
             }
             EditorField(L("vm.editor.region")) {
-                Picker(L("vm.editor.region"), selection: $regionCode) {
-                    Text(L("vm.editor.region.language")).tag("")
-                    ForEach(Self.regions, id: \.code) { region in
-                        Text(verbatim: region.name).tag(region.code)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+                EditorChoice(label: L("vm.editor.region"), selection: $regionCode,
+                             symbol: { $0.isEmpty ? "globe" : "mappin.and.ellipse" },
+                             options: [("", L("vm.editor.region.language"))]
+                                 + Self.regions.map { ($0.code, $0.name) })
                 .disabled(language.isEmpty)
                 note(L("vm.editor.region.note"))
             }
@@ -1374,16 +1415,11 @@ struct VMEditorView: View {
             note(L("vm.editor.weekday.note"))
         }
         EditorField(L("vm.editor.keyboard")) {
-            Picker(L("vm.editor.keyboard"), selection: $keyboard) {
-                Text(L("vm.editor.asBase")).tag("")
-                Text(L("vm.editor.keyboard.auto")).tag(VMKeyboardLayout.automatic)
-                Divider()
-                ForEach(VMKeyboardLayout.allCases, id: \.rawValue) { layout in
-                    Text(L("vm.editor.keyboard.\(layout.rawValue)")).tag(layout.rawValue)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
+            EditorChoice(label: L("vm.editor.keyboard"), selection: $keyboard,
+                         symbol: { $0.isEmpty ? "desktopcomputer" : "keyboard" },
+                         options: [("", L("vm.editor.asBase")), (VMKeyboardLayout.automatic, L("vm.editor.keyboard.auto"))]
+                             + VMKeyboardLayout.allCases.map { ($0.rawValue, L("vm.editor.keyboard.\($0.rawValue)")) },
+                             dividerBefore: VMKeyboardLayout.allCases.first?.rawValue)
             note(L("vm.editor.keyboard.note"))
         }
     }
@@ -1393,13 +1429,11 @@ struct VMEditorView: View {
     @ViewBuilder
     private var deviceFields: some View {
         EditorField(L("vm.editor.display")) {
-            Picker(L("vm.editor.display"), selection: $displayID) {
-                ForEach(VMDisplay.presets) { display in
-                    Text(verbatim: "\(display.name) — \(display.pointsWide) × \(display.pointsHigh)").tag(display.id)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
+            EditorChoice(label: L("vm.editor.display"), selection: $displayID,
+                         symbol: { $0.hasPrefix("macbook") ? "laptopcomputer" : "display" },
+                         options: VMDisplay.presets.map {
+                             ($0.id, "\($0.name) — \($0.pointsWide) × \($0.pointsHigh)")
+                         }, detailSeparator: " — ", groupBySymbol: true)
             note(L("vm.editor.display.note"))
         }
         EditorField(L("vm.editor.memory")) {
@@ -1439,14 +1473,10 @@ struct VMEditorView: View {
             note(L("vm.editor.appearance.note"))
         }
         EditorField(L("vm.editor.accent")) {
-            Picker(L("vm.editor.accent"), selection: $accent) {
-                Text(L("vm.editor.asBase")).tag("")
-                ForEach(VMAccent.allCases, id: \.rawValue) { value in
-                    Text(L("vm.editor.accent.\(value.rawValue)")).tag(value.rawValue)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
+            EditorChoice(label: L("vm.editor.accent"), selection: $accent,
+                         symbol: { $0.isEmpty ? "desktopcomputer" : "paintpalette" },
+                         options: [("", L("vm.editor.asBase"))]
+                             + VMAccent.allCases.map { ($0.rawValue, L("vm.editor.accent.\($0.rawValue)")) })
             note(L("vm.editor.accent.note"))
         }
         EditorField(L("vm.editor.computerName")) {

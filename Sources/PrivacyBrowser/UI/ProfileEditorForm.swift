@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// The profile editor's body: a header with the profile's glyph and where it exits, one screen of
-/// every setting in parts — an index of them on the left jumps to one — and a footer with Cancel
+/// every setting in parts — an index on the left jumps to one — and a footer with Cancel
 /// and Save. Pure presentation over a `ProfileDraft` binding, so it can be rendered with sample
 /// data (`--render-ui-snapshots`).
 struct ProfileEditorForm: View {
@@ -37,16 +37,6 @@ struct ProfileEditorForm: View {
             case .privacy: return "hand.raised"
             case .data: return "externaldrive"
             }
-        }
-
-        /// The widest single word of the labels, in the index's font (medium, as the selected label
-        /// is): what a line of the index must hold.
-        static var widestWord: CGFloat {
-            let font = NSFont.systemFont(ofSize: 13, weight: .medium)
-            return allCases
-                .flatMap { L($0.titleKey).split(whereSeparator: \.isWhitespace) }
-                .map { ceil((String($0) as NSString).size(withAttributes: [.font: font]).width) }
-                .max() ?? 0
         }
     }
 
@@ -104,100 +94,71 @@ struct ProfileEditorForm: View {
     /// What sites see of the profile as it is saved (an existing profile; nil for a new one).
     var onWhatSitesSee: (() -> Void)?
 
-    /// The index is at least as wide as its longest word, so that a label wraps between its words
-    /// and never inside one ("Конфиденциаль|ность"); the editor is wider by as much, so that the
-    /// form keeps its width.
-    static let indexWidth: CGFloat = max(172, Topic.widestWord + 2 + indexChrome)
-    static let size = CGSize(width: 760 + indexWidth - 172, height: 660)
-    /// Around a label in the index: the index's margins and the row's, the symbol, and the row's gaps
-    /// on either side of the label.
-    private static let indexChrome: CGFloat = 2 * 10 + 2 * 8 + 16 + 2 * 8
+    static let size = CGSize(width: 822, height: 686)
+    @State private var visibleTopic: Topic?
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Rectangle().fill(Theme.divider).frame(height: 1)
-            ScrollViewReader { scroller in
+            ScrollViewReader { scroll in
                 HStack(spacing: 0) {
-                    index(scroller)
-                    Rectangle().fill(Theme.divider).frame(width: 1)
+                    EditorSidebar(name: draft.name.isEmpty ? L("editor.name") : draft.name,
+                                  detail: ProfileRowItem.appearsAs(DeviceGenerations.resolved(id: draft.deviceGenerationID),
+                                                                   safariVersion: draft.safariVersion, hostSafariVersion: HostSafari.version),
+                                  items: Topic.allCases, selected: visibleTopic ?? topic,
+                                  title: { L($0.titleKey) }, symbol: { $0.symbol }, select: { part in
+                                      withAnimation(Theme.appearAnimation) { scroll.scrollTo(part.id, anchor: .top) }
+                                  }, icon: {
+                                      ProfileAvatar(name: draft.name.isEmpty ? "?" : draft.name, id: avatarID,
+                                                    size: 42, style: draft.avatarStyle)
+                                  }, actions: {
+                                      if let onWhatSitesSee {
+                                          Button(action: onWhatSitesSee) {
+                                              Label(L("profiles.row.whatSitesSee"), systemImage: "eye")
+                                          }
+                                          .buttonStyle(.lumenGhost)
+                                          .help(L("editor.whatSitesSee.help"))
+                                          .padding(10)
+                                      }
+                                  })
+                        .frame(width: 232)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 30) {
+                        VStack(alignment: .leading, spacing: 16) {
                             ForEach(Topic.allCases) { part in
-                                section(part).id(part)
+                                VStack(alignment: .leading, spacing: 16) {
+                                    if part == .profile { header } else { EditorSectionTitle(title: L(part.titleKey)) }
+                                    sectionContent(part)
+                                }
+                                .editorAnchor(part.id)
                             }
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.top, 18)
+                        .padding(.horizontal, 26)
                         .padding(.bottom, 28)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .onAppear {
-                        guard topic != .profile else { return }
-                        DispatchQueue.main.async { scroller.scrollTo(topic, anchor: .top) }
+                    .trackEditorSection { id in
+                        guard let part = Topic(rawValue: id), visibleTopic != part else { return }
+                        // The initial geometry can arrive before the requested section is scrolled into view.
+                        if visibleTopic == nil && part == .profile && topic != .profile { return }
+                        visibleTopic = part
+                        if topic != part { topic = part }
                     }
-                    // Moved to a part from outside the index (Save refused for the system camera).
+                    .onAppear {
+                        let initial = topic
+                        guard initial != .profile else { return }
+                        DispatchQueue.main.async { scroll.scrollTo(initial.id, anchor: .top) }
+                    }
                     .onChange(of: topic) {
-                        withAnimation(Theme.appearAnimation) { scroller.scrollTo(topic, anchor: .top) }
+                        // Validation can request a section. Scrolling itself must never start a second jump.
+                        guard topic != visibleTopic else { return }
+                        withAnimation(Theme.appearAnimation) { scroll.scrollTo(topic.id, anchor: .top) }
                     }
                 }
             }
             footer
         }
         .sheetFrame(width: Self.size.width, height: Self.size.height)
-        .background(Theme.raised)
+        .editorSurface()
         .tint(Theme.accentFill)
-    }
-
-    // MARK: The index and the parts
-
-    private func index(_ scroller: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Topic.allCases) { part in
-                let selected = topic == part
-                Button {
-                    topic = part
-                    withAnimation(Theme.appearAnimation) { scroller.scrollTo(part, anchor: .top) }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: part.symbol)
-                            .font(.system(size: 12))
-                            .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                            .frame(width: 16)
-                        // Two lines rather than cut ("Location and L…"), between words: the index
-                        // is as wide as its longest word (`indexWidth`).
-                        Text(L(part.titleKey))
-                            .font(.system(size: 13, weight: selected ? .medium : .regular))
-                            .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .frame(minHeight: 30)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(selected ? Theme.rowSelected : .clear))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 14)
-        .frame(width: Self.indexWidth)
-        .frame(maxHeight: .infinity, alignment: .top)
-    }
-
-    private func section(_ part: Topic) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(L(part.titleKey))
-                .lumenCaps()
-                .accessibilityAddTraits(.isHeader)
-            sectionContent(part)
-        }
     }
 
     @ViewBuilder
@@ -216,32 +177,14 @@ struct ProfileEditorForm: View {
 
     // MARK: Header and footer
 
-    /// The design's header: the profile's letters, what this is ("Edit profile", "New profile") in
-    /// capitals, its name, where it exits and how it appears; What sites see at the right.
     private var header: some View {
-        HStack(alignment: .center, spacing: 14) {
-            ProfileAvatar(name: draft.name.isEmpty ? "?" : draft.name, id: avatarID, size: 40, style: draft.avatarStyle)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(isNew ? L("editor.title.new") : L("editor.title.edit"))
-                    .lumenCaps()
-                Text(draft.name.isEmpty ? (isNew ? L("editor.title.new") : L("editor.title.edit")) : draft.name)
-                    .lumenHeadingTitle()
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                subtitle
-            }
-            Spacer(minLength: 0)
-            if let onWhatSitesSee {
-                Button(action: onWhatSitesSee) {
-                    Label(L("profiles.row.whatSitesSee"), systemImage: "eye")
-                }
-                .buttonStyle(.lumenGhost)
-                .help(L("editor.whatSitesSee.help"))
-            }
+        VStack(alignment: .leading, spacing: 5) {
+            Text(isNew ? L("editor.title.new") : L("editor.title.edit"))
+                .lumenHeadingTitle()
+                .foregroundStyle(Theme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            subtitle
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 22)
-        .padding(.bottom, 18)
     }
 
     @ViewBuilder
@@ -259,10 +202,6 @@ struct ProfileEditorForm: View {
                 Image(systemName: "arrow.right").font(.system(size: 10, weight: .medium))
                 Text(L("editor.subtitle.direct"))
             }
-            // How sites see it: "Mac · Safari 26".
-            Text(verbatim: "·").foregroundStyle(Theme.textTertiary)
-            Text(ProfileRowItem.appearsAs(DeviceGenerations.resolved(id: draft.deviceGenerationID),
-                                          safariVersion: draft.safariVersion, hostSafariVersion: HostSafari.version))
         }
         .font(.lumenSecondary)
         .foregroundStyle(Theme.textSecondary)
@@ -300,11 +239,11 @@ struct ProfileEditorForm: View {
                 Spacer(minLength: 12)
                 Button(L("common.cancel"), action: onCancel)
                     .buttonStyle(.lumenGhost)
-                    .keyboardShortcut(.cancelAction)
+                    .editorShortcut(.cancelAction)
                 // What the button does: a new profile is created, an existing one saved.
                 Button(L(isNew ? "editor.create" : "common.save"), action: onSave)
                     .buttonStyle(.lumenPrimary)
-                    .keyboardShortcut(.defaultAction)
+                    .editorShortcut(.defaultAction)
                     .disabled(checkingProxy || isSaving || saveRefused)
             }
             .padding(.horizontal, 24)
@@ -316,7 +255,7 @@ struct ProfileEditorForm: View {
     // MARK: Profile
 
     private var profile: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 15) {
             if !keptVersions.isEmpty {
                 keptVersionsPart
                 EditorDivider()
@@ -332,25 +271,24 @@ struct ProfileEditorForm: View {
             }
             EditorField(L("editor.notes")) {
                 LumenNoteEditor(text: $draft.notes, label: L("editor.notes"), placeholder: L("editor.notes.placeholder"))
-            }
-            if draft.notes.nonblankNote.count > ProfileConfiguration.maximumNotesLength {
-                EditorNote(ProfileDraft.noteLimitMessage, tone: .warning)
-            }
-            EditorNote(L("editor.labels.note"))
-            EditorDivider()
-            EditorField(L("editor.startURL")) {
-                TextField(L("editor.startURL"), text: $draft.startURL, prompt: Text(verbatim: ""))
-                    .lumenField(draft.searchEngine.defaultStartURL?.absoluteString ?? "https://example.com", isEmpty: draft.startURL.isEmpty)
-            }
-            EditorRow(L("editor.search")) {
-                Picker(L("editor.search"), selection: $draft.searchEngine) {
-                    ForEach(SearchEngine.allCases, id: \.self) { Text(verbatim: $0.name).tag($0) }
+                if draft.notes.nonblankNote.count > ProfileConfiguration.maximumNotesLength {
+                    EditorNote(ProfileDraft.noteLimitMessage, tone: .warning)
                 }
-                .labelsHidden()
-                .fixedSize()
+                EditorNote(L("editor.labels.note"))
             }
-            EditorNote(L("editor.search.note"))
-            EditorDivider()
+            HStack(alignment: .top, spacing: 18) {
+                EditorField(L("editor.startURL")) {
+                    TextField(L("editor.startURL"), text: $draft.startURL, prompt: Text(verbatim: ""))
+                        .lumenField(draft.searchEngine.defaultStartURL?.absoluteString ?? "https://example.com", isEmpty: draft.startURL.isEmpty)
+                }
+                EditorField(L("editor.search")) {
+                    EditorChoice(label: L("editor.search"), selection: $draft.searchEngine,
+                                 symbol: { _ in "magnifyingglass" },
+                                 options: SearchEngine.allCases.map { ($0, $0.name) })
+                    EditorNote(L("editor.search.note"))
+                }
+                .frame(width: 226)
+            }
             EditorToggle(L("editor.ephemeral.title"), detail: L("editor.ephemeral.detail"), isOn: $draft.ephemeral)
         }
     }
@@ -452,15 +390,11 @@ struct ProfileEditorForm: View {
     private var safariVersionChoice: some View {
         let versions = SafariVersions.recent
             + (draft.safariVersion.map { SafariVersions.recent.contains($0) ? [] : [$0] } ?? [])
-        EditorRow(L("editor.safari.version")) {
-            Picker(L("editor.safari.version"), selection: $draft.safariVersion) {
-                Text(String(format: L("editor.safari.auto"), HostSafari.version)).tag(String?.none)
-                ForEach(versions, id: \.self) { version in
-                    Text(Self.versionName(version)).tag(String?.some(version))
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
+        EditorField(L("editor.safari.version")) {
+            EditorChoice(label: L("editor.safari.version"), selection: $draft.safariVersion,
+                         symbol: { $0 == nil ? "wand.and.stars" : "safari" },
+                         options: [(nil, String(format: L("editor.safari.auto"), HostSafari.version))]
+                             + versions.map { (Optional($0), Self.versionName($0)) })
         }
         EditorNote(String(format: L("editor.safari.honest"), HostSafari.version))
         if let named = draft.safariVersion {
@@ -543,6 +477,14 @@ struct ProfileEditorForm: View {
             switch draft.proxyMode {
             case .direct:
                 EditorNote(L("editor.proxy.none.note"))
+            case .privateRelay:
+                EditorRow(L("connection.privateRelay")) {
+                    Button(L("editor.privateRelay.settings")) { SystemOpen.openICloudSettings() }
+                        .buttonStyle(.lumenSecondary)
+                        .accessibilityIdentifier("LumenOpenICloudSettings")
+                }
+                EditorNote(L("editor.privateRelay.note"))
+                EditorNote(L("editor.privateRelay.scope"), tone: .warning)
             case .saved:
                 savedProxyChoice
             case .new:
@@ -564,15 +506,22 @@ struct ProfileEditorForm: View {
                              isOn: $draft.warnOnProxyIPChange)
             }
             EditorDivider()
-            EditorRow(L("editor.webrtc")) {
-                Picker(L("editor.webrtc"), selection: $draft.webRTC) {
-                    Text(L("editor.webrtc.automatic")).tag(WebRTCMode.automatic)
-                    Text(L("editor.webrtc.disabled")).tag(WebRTCMode.disabled)
-                    Text(L("editor.webrtc.relay")).tag(WebRTCMode.relayOnly)
-                    Text(L("editor.webrtc.unrestricted")).tag(WebRTCMode.unrestricted)
-                }
-                .labelsHidden()
-                .fixedSize()
+            EditorField(L("editor.webrtc")) {
+                EditorChoice(label: L("editor.webrtc"), selection: $draft.webRTC,
+                             symbol: { value in
+                                 switch value {
+                                 case .automatic: return "wand.and.stars"
+                                 case .disabled: return "nosign"
+                                 case .relayOnly: return "arrow.triangle.branch"
+                                 case .unrestricted: return "globe"
+                                 }
+                             },
+                             options: [
+                                 (.automatic, L("editor.webrtc.automatic")),
+                                 (.disabled, L("editor.webrtc.disabled")),
+                                 (.relayOnly, L("editor.webrtc.relay")),
+                                 (.unrestricted, L("editor.webrtc.unrestricted")),
+                             ])
             }
             // What it comes to now, for this profile: its proxy's type, the network guard.
             EditorNote(Self.webRTCOutlookText(webRTCOutlook), tone: Self.webRTCOutlookWarns(webRTCOutlook) ? .warning : .plain)
@@ -581,7 +530,7 @@ struct ProfileEditorForm: View {
                     .buttonStyle(.link)
                     .foregroundStyle(Theme.accent)
             }
-            EditorNote(L("editor.network.footer"))
+            if draft.hasProxy { EditorNote(L("editor.network.footer")) }
         }
     }
 
@@ -589,16 +538,19 @@ struct ProfileEditorForm: View {
 
     private var windowPart: some View {
         VStack(alignment: .leading, spacing: 14) {
-            EditorRow(L("editor.window.size")) {
-                Picker(L("editor.window.size"), selection: $draft.windowChoice) {
-                    Text(L("editor.window.app")).tag(ProfileDraft.WindowChoice.app)
-                    ForEach(MacScreen.allCases, id: \.self) { screen in
-                        Text(Self.presetName(screen)).tag(ProfileDraft.WindowChoice.mac(screen))
-                    }
-                    Text(L("editor.window.custom")).tag(ProfileDraft.WindowChoice.custom)
-                }
-                .labelsHidden()
-                .fixedSize()
+            EditorField(L("editor.window.size")) {
+                EditorChoice(label: L("editor.window.size"), selection: $draft.windowChoice,
+                             symbol: { value in
+                                 switch value {
+                                 case .app: return "display"
+                                 case .mac: return "laptopcomputer"
+                                 case .custom: return "slider.horizontal.3"
+                                 }
+                             },
+                             options: [(.app, L("editor.window.app"))]
+                                 + MacScreen.allCases.map { (.mac($0), Self.presetName($0)) }
+                                 + [(.custom, L("editor.window.custom"))],
+                             detailSeparator: " — ", groupBySymbol: true)
             }
             if draft.windowChoice == .custom {
                 HStack(spacing: 8) {
@@ -650,18 +602,16 @@ struct ProfileEditorForm: View {
 
     private var location: some View {
         VStack(alignment: .leading, spacing: 14) {
-            EditorRow(L("editor.geo")) {
+            EditorField(L("editor.geo")) {
                 HStack(spacing: 8) {
                     if draft.geoMode == .fixed {
                         Button(L("editor.geo.reset")) { draft.resetGeolocation() }
                             .buttonStyle(.lumenGhost)
                             .help(L("editor.geo.reset.help"))
                     }
-                    Picker(L("editor.geo"), selection: $draft.geoMode) {
-                        ForEach(ProfileDraft.GeoMode.allCases) { Text(L($0.labelKey)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    EditorChoice(label: L("editor.geo"), selection: $draft.geoMode,
+                                 symbol: { $0 == .deny ? "location.slash" : "mappin.and.ellipse" },
+                                 options: ProfileDraft.GeoMode.allCases.map { ($0, L($0.labelKey)) })
                 }
             }
             if draft.geoMode == .fixed {
@@ -700,24 +650,22 @@ struct ProfileEditorForm: View {
         }
         switch draft.localeMode {
         case .connection:
-            EditorNote(L(draft.hasProxy ? "editor.locale.connection.proxy" : "editor.locale.connection.direct"))
-        case .manual:
-            EditorRow(L("editor.tz")) {
-                Picker(L("editor.tz"), selection: $draft.timeZone) {
-                    ForEach(ProfileEditorForm.timeZones, id: \.self) { Text(verbatim: $0).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
+            if draft.proxyMode == .privateRelay {
+                EditorNote(L("editor.privateRelay.locale"))
+            } else {
+                EditorNote(L(draft.hasProxy ? "editor.locale.connection.proxy" : "editor.locale.connection.direct"))
             }
-            EditorRow(L("editor.language")) {
-                Picker(L("editor.language"), selection: $draft.language) {
-                    Text(L("editor.language.thisMac")).tag("")
-                    ForEach(Self.languageChoices(including: draft.language), id: \.self) { tag in
-                        Text(verbatim: Self.languageName(tag)).tag(tag)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+        case .manual:
+            EditorField(L("editor.tz")) {
+                EditorChoice(label: L("editor.tz"), selection: $draft.timeZone,
+                             symbol: { _ in "clock" },
+                             options: ProfileEditorForm.timeZones.map { ($0, $0) })
+            }
+            EditorField(L("editor.language")) {
+                EditorChoice(label: L("editor.language"), selection: $draft.language,
+                             symbol: { $0.isEmpty ? "desktopcomputer" : "globe" },
+                             options: [("", L("editor.language.thisMac"))]
+                                 + Self.languageChoices(including: draft.language).map { ($0, Self.languageName($0)) })
             }
         case .random:
             HStack(spacing: 10) {
@@ -784,7 +732,7 @@ struct ProfileEditorForm: View {
 
     private var privacy: some View {
         VStack(alignment: .leading, spacing: 14) {
-            EditorRow(L("editor.local")) {
+            EditorField(L("editor.local")) {
                 LumenSegmented(selection: $draft.localRequests,
                                options: [(value: LocalRequests.protected, title: L("editor.local.protected")),
                                          (value: LocalRequests.allowed, title: L("editor.local.allowed"))])
@@ -807,14 +755,20 @@ struct ProfileEditorForm: View {
     private var camera: some View {
         if cameraAllowed {
             VStack(alignment: .leading, spacing: 14) {
-                EditorRow(L("editor.camera.mode")) {
-                    Picker(L("editor.camera.mode"), selection: $draft.camera.mode) {
-                        Text(L("editor.camera.mode.off")).tag(CameraSubstitution.Mode.off)
-                        Text(L("editor.camera.mode.block")).tag(CameraSubstitution.Mode.block)
-                        Text(L("editor.camera.mode.substitute")).tag(CameraSubstitution.Mode.substitute)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                EditorField(L("editor.camera.mode")) {
+                    EditorChoice(label: L("editor.camera.mode"), selection: $draft.camera.mode,
+                                 symbol: { value in
+                                     switch value {
+                                     case .off: return "camera"
+                                     case .block: return "nosign"
+                                     case .substitute: return "photo.on.rectangle"
+                                     }
+                                 },
+                                 options: [
+                                     (.off, L("editor.camera.mode.off")),
+                                     (.block, L("editor.camera.mode.block")),
+                                     (.substitute, L("editor.camera.mode.substitute")),
+                                 ])
                 }
                 switch draft.camera.mode {
                 case .off:
@@ -858,13 +812,13 @@ struct ProfileEditorForm: View {
                     .fixedSize()
             }
             EditorNote(L("editor.camera.plan.requirement"))
-            EditorRow(L("editor.camera.delivery")) {
-                Picker(L("editor.camera.delivery"), selection: $draft.camera.delivery) {
-                    Text(L("editor.camera.delivery.shim")).tag(CameraSubstitution.Delivery.jsShim)
-                    Text(L("editor.camera.delivery.system")).tag(CameraSubstitution.Delivery.systemCamera)
-                }
-                .labelsHidden()
-                .fixedSize()
+            EditorField(L("editor.camera.delivery")) {
+                EditorChoice(label: L("editor.camera.delivery"), selection: $draft.camera.delivery,
+                             symbol: { $0 == .systemCamera ? "desktopcomputer" : "safari" },
+                             options: [
+                                 (.jsShim, L("editor.camera.delivery.shim")),
+                                 (.systemCamera, L("editor.camera.delivery.system")),
+                             ])
             }
             cameraSourceControls
             cameraDeviceControls
@@ -937,15 +891,22 @@ struct ProfileEditorForm: View {
 
     @ViewBuilder
     private var cameraSourceControls: some View {
-        EditorRow(L("editor.camera.source")) {
-            Picker(L("editor.camera.source"), selection: $draft.camera.source) {
-                Text(L("editor.camera.source.color")).tag(CameraSubstitution.Source.color)
-                Text(L("editor.camera.source.bars")).tag(CameraSubstitution.Source.bars)
-                Text(L("editor.camera.source.image")).tag(CameraSubstitution.Source.image)
-                Text(L("editor.camera.source.video")).tag(CameraSubstitution.Source.video)
-            }
-            .labelsHidden()
-            .fixedSize()
+        EditorField(L("editor.camera.source")) {
+            EditorChoice(label: L("editor.camera.source"), selection: $draft.camera.source,
+                         symbol: { value in
+                             switch value {
+                             case .color: return "paintpalette"
+                             case .bars: return "chart.bar"
+                             case .image: return "photo"
+                             case .video: return "film"
+                             }
+                         },
+                         options: [
+                             (.color, L("editor.camera.source.color")),
+                             (.bars, L("editor.camera.source.bars")),
+                             (.image, L("editor.camera.source.image")),
+                             (.video, L("editor.camera.source.video")),
+                         ])
         }
         if draft.camera.source == .image {
             cameraMediaRow(name: draft.cameraImageName, hasData: draft.camera.imageData != nil,
@@ -962,7 +923,7 @@ struct ProfileEditorForm: View {
             EditorNote(String(format: L("editor.camera.media.tooLargeToSync"), CameraSubstitution.maxMediaBytes / (1024 * 1024)),
                        tone: .warning)
         }
-        EditorRow(L("editor.camera.color")) {
+        EditorField(L("editor.camera.color")) {
             ColorPicker(L("editor.camera.color"), selection: cameraColor, supportsOpacity: false)
                 .labelsHidden()
                 .fixedSize()
@@ -972,14 +933,20 @@ struct ProfileEditorForm: View {
         if draft.camera.delivery == .jsShim {
             cameraSizeFields
         }
-        EditorRow(L("editor.camera.fit")) {
-            Picker(L("editor.camera.fit"), selection: $draft.camera.fit) {
-                Text(L("editor.camera.fit.cover")).tag(CameraSubstitution.Fit.cover)
-                Text(L("editor.camera.fit.contain")).tag(CameraSubstitution.Fit.contain)
-                Text(L("editor.camera.fit.stretch")).tag(CameraSubstitution.Fit.stretch)
-            }
-            .labelsHidden()
-            .fixedSize()
+        EditorField(L("editor.camera.fit")) {
+            EditorChoice(label: L("editor.camera.fit"), selection: $draft.camera.fit,
+                         symbol: { value in
+                             switch value {
+                             case .cover: return "crop"
+                             case .contain: return "rectangle.inset.filled"
+                             case .stretch: return "arrow.left.and.right"
+                             }
+                         },
+                         options: [
+                             (.cover, L("editor.camera.fit.cover")),
+                             (.contain, L("editor.camera.fit.contain")),
+                             (.stretch, L("editor.camera.fit.stretch")),
+                         ])
         }
     }
 
@@ -1010,14 +977,20 @@ struct ProfileEditorForm: View {
         // with the system camera the page asks macOS, and they are as in Safari.
         let shim = draft.camera.delivery == .jsShim
         if shim {
-            EditorRow(L("editor.camera.facing")) {
-                Picker(L("editor.camera.facing"), selection: $draft.camera.facing) {
-                    Text(L("editor.camera.facing.user")).tag(CameraSubstitution.Facing.user)
-                    Text(L("editor.camera.facing.environment")).tag(CameraSubstitution.Facing.environment)
-                    Text(L("editor.camera.facing.unset")).tag(CameraSubstitution.Facing.unset)
-                }
-                .labelsHidden()
-                .fixedSize()
+            EditorField(L("editor.camera.facing")) {
+                EditorChoice(label: L("editor.camera.facing"), selection: $draft.camera.facing,
+                             symbol: { value in
+                                 switch value {
+                                 case .user: return "person"
+                                 case .environment: return "mountain.2"
+                                 case .unset: return "minus.circle"
+                                 }
+                             },
+                             options: [
+                                 (.user, L("editor.camera.facing.user")),
+                                 (.environment, L("editor.camera.facing.environment")),
+                                 (.unset, L("editor.camera.facing.unset")),
+                             ])
             }
         }
         EditorToggle(L("editor.camera.mirror"), isOn: $draft.camera.mirror)
@@ -1033,14 +1006,20 @@ struct ProfileEditorForm: View {
         }
         EditorNote(L("editor.camera.label.note"))
         if shim {
-            EditorRow(L("editor.camera.audio")) {
-                Picker(L("editor.camera.audio"), selection: $draft.camera.audio) {
-                    Text(L("editor.camera.audio.real")).tag(CameraSubstitution.Audio.real)
-                    Text(L("editor.camera.audio.silent")).tag(CameraSubstitution.Audio.silent)
-                    Text(L("editor.camera.audio.off")).tag(CameraSubstitution.Audio.off)
-                }
-                .labelsHidden()
-                .fixedSize()
+            EditorField(L("editor.camera.audio")) {
+                EditorChoice(label: L("editor.camera.audio"), selection: $draft.camera.audio,
+                             symbol: { value in
+                                 switch value {
+                                 case .real: return "mic"
+                                 case .silent: return "speaker.slash"
+                                 case .off: return "mic.slash"
+                                 }
+                             },
+                             options: [
+                                 (.real, L("editor.camera.audio.real")),
+                                 (.silent, L("editor.camera.audio.silent")),
+                                 (.off, L("editor.camera.audio.off")),
+                             ])
             }
             EditorToggle(L("editor.camera.screenShare"), detail: L("editor.camera.screenShare.detail"),
                          isOn: $draft.camera.alsoScreenShare)
@@ -1268,12 +1247,10 @@ struct ProfileEditorForm: View {
             EditorGroupTitle(L("editor.section.history"))
             EditorToggle(L("editor.history.record"), isOn: $draft.historyEnabled)
             if draft.historyEnabled {
-                EditorRow(L("editor.history.keep")) {
-                    Picker(L("editor.history.keep"), selection: $draft.historyRetentionDays) {
-                        ForEach(ProfileDraft.retentionChoices, id: \.days) { Text(L($0.labelKey)).tag($0.days) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                EditorField(L("editor.history.keep")) {
+                    EditorChoice(label: L("editor.history.keep"), selection: $draft.historyRetentionDays,
+                                 symbol: { _ in "clock.arrow.circlepath" },
+                                 options: ProfileDraft.retentionChoices.map { ($0.days, L($0.labelKey)) })
                 }
             }
             EditorNote(L("editor.history.footer"))
@@ -1301,7 +1278,7 @@ private struct AvatarChoice: View {
     @State private var picking = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 5) {
             swatch(nil)
             ForEach(0..<ProfileAvatarStyle.colorCount, id: \.self) { index in swatch(index) }
             Spacer(minLength: 16)
@@ -1344,17 +1321,7 @@ private struct AvatarChoice: View {
         return Button {
             draft.avatarColor = index
         } label: {
-            ZStack {
-                Circle().fill(Color(hex: colors.fill))
-                if index == nil {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Color(hex: colors.text))
-                }
-            }
-            .frame(width: 22, height: 22)
-            .overlay(Circle().strokeBorder(selected ? Theme.accent : Theme.hairline, lineWidth: selected ? 2 : 1))
-            .contentShape(Circle())
+            EditorSwatch(tint: Color(hex: colors.text), selected: selected, automatic: index == nil)
         }
         .buttonStyle(.plain)
         .help(label)
@@ -1660,7 +1627,7 @@ private struct ProxyLocationCard: View {
 
 // MARK: - Rows
 
-/// A labelled field: the label (12 / medium, secondary) above its control.
+/// A field's caption stays above its control in every editor.
 struct EditorField<Content: View>: View {
     let label: String
     let content: Content
@@ -1675,7 +1642,7 @@ struct EditorField<Content: View>: View {
             Text(label)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(true)
             content
         }
@@ -1690,6 +1657,7 @@ struct EditorToggle: View {
     var detail: String?
     @Binding var isOn: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isLumenEditor) private var inEditor
 
     init(_ title: String, detail: String? = nil, isOn: Binding<Bool>) {
         self.title = title
@@ -1702,11 +1670,11 @@ struct EditorToggle: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.lumenLabel)
-                    .foregroundStyle(isEnabled ? Theme.textPrimary : Theme.textDisabled)
+                    .foregroundStyle(isEnabled ? Theme.textPrimary : (inEditor ? Theme.textTertiary : Theme.textDisabled))
                 if let detail {
                     Text(detail)
                         .font(.lumenSecondary)
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(!isEnabled && inEditor ? Theme.textTertiary : Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -1717,7 +1685,7 @@ struct EditorToggle: View {
     }
 }
 
-/// A setting with a control (a menu) on the right.
+/// A caption that also stays visible to VoiceOver for read-only values and actions.
 private struct EditorRow<Control: View>: View {
     let title: String
     let control: Control
@@ -1728,11 +1696,10 @@ private struct EditorRow<Control: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title)
-                .font(.lumenLabel)
-                .foregroundStyle(Theme.textPrimary)
-            Spacer(minLength: 12)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.rim)
             control
         }
     }

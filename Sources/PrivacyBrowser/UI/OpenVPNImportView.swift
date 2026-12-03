@@ -39,9 +39,9 @@ struct OpenVPNImportView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: L(entry == nil ? "openvpn.import.title" : "openvpn.edit.title"),
-                        subtitle: L("openvpn.import.explanation"))
-            VStack(alignment: .leading, spacing: 14) {
+            EditorHeader(title: L(entry == nil ? "openvpn.import.title" : "openvpn.edit.title"),
+                         subtitle: L("openvpn.import.explanation"))
+            ConnectionEditorFields(error: error) {
                 EditorField(L("openvpn.import.file")) {
                     HStack(spacing: 10) {
                         Text(fileName ?? configuration.map(serverLine) ?? L("openvpn.import.file.none"))
@@ -107,8 +107,6 @@ struct OpenVPNImportView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 18)
             SheetFooter {
                 Button(L("common.cancel")) { dismiss() }
                     .buttonStyle(LumenButtonStyle(kind: .ghost, height: Theme.buttonHeight))
@@ -120,7 +118,7 @@ struct OpenVPNImportView: View {
             }
         }
         .sheetFrame(width: 560)
-        .background(Theme.raised)
+        .editorSurface()
         .overlay {
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.accent.opacity(0.6), lineWidth: 2)

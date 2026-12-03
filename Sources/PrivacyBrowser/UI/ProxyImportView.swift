@@ -32,33 +32,30 @@ struct ProxyImportView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: L("proxies.import.title"), subtitle: L("proxies.import.explanation"))
+            EditorHeader(title: L("proxies.import.title"), subtitle: L("proxies.import.explanation"))
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Text(L("proxies.import.kind"))
-                        .font(.lumenLabel)
-                        .foregroundStyle(Theme.textPrimary)
-                    LumenSegmented(selection: $kind,
-                                   options: [(value: ProxySettings.Kind?.none, title: L("proxies.import.kind.auto")),
-                                             (value: ProxySettings.Kind?.some(.socks5), title: "SOCKS5"), // l10n: not text
-                                             (value: ProxySettings.Kind?.some(.httpConnect), title: "HTTP")]) // l10n: not text
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel(L("proxies.import.kind"))
-                    .help(L("proxies.import.kind.help"))
-                    .disabled(added != nil)
-                    Spacer(minLength: 12)
-                    Button { choosingFile = true } label: { Label(L("proxies.import.chooseFile"), systemImage: "doc") }
-                        .buttonStyle(.lumenSecondary)
+                EditorField(L("proxies.import.kind")) {
+                    HStack(spacing: 10) {
+                        LumenSegmented(selection: $kind,
+                                       options: [(value: ProxySettings.Kind?.none, title: L("proxies.import.kind.auto")),
+                                                 (value: ProxySettings.Kind?.some(.socks5), title: "SOCKS5"), // l10n: not text
+                                                 (value: ProxySettings.Kind?.some(.httpConnect), title: "HTTP")]) // l10n: not text
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel(L("proxies.import.kind"))
+                        .help(L("proxies.import.kind.help"))
                         .disabled(added != nil)
+                        Spacer(minLength: 12)
+                        Button { choosingFile = true } label: { Label(L("proxies.import.chooseFile"), systemImage: "doc") }
+                            .buttonStyle(.lumenSecondary)
+                            .disabled(added != nil)
+                    }
                 }
                 TextEditor(text: $text)
                     .font(.system(size: 12, design: .monospaced))
                     .scrollContentBackground(.hidden)
                     .padding(6)
                     .frame(height: 170)
-                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).fill(Theme.field))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-                        .strokeBorder(Theme.fieldBorder, lineWidth: 1))
+                    .editorInput()
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
                             Text(verbatim: Self.example)
@@ -81,7 +78,7 @@ struct ProxyImportView: View {
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 16)
+            .padding(.vertical, 16)
             .frame(maxHeight: .infinity, alignment: .top)
             SheetFooter {
                 Button(L(added == nil ? "common.cancel" : "common.done")) { dismiss() }
@@ -96,7 +93,7 @@ struct ProxyImportView: View {
             }
         }
         .sheetFrame(width: 680, height: 600)
-        .background(Theme.raised)
+        .editorSurface()
         // Re-read a moment after the last keystroke: a list of thousands of lines is not taken
         // apart again on every key.
         .task(id: Input(text: text, kind: kind)) {

@@ -11,7 +11,7 @@ struct ProfileDraft: Equatable {
         var labelKey: String { self == .deny ? "editor.geo.deny" : "editor.geo.fixed" }
     }
 
-    /// How the profile reaches the network: three buttons, not menus in menus.
+    /// The connection choice in the profile editor.
     enum ProxyMode: String, CaseIterable, Identifiable {
         /// Directly.
         case direct
@@ -19,6 +19,8 @@ struct ProfileDraft: Equatable {
         case saved
         /// Through a proxy typed or pasted here.
         case new
+        /// Ask WebKit for Private Relay and check the route before opening tabs.
+        case privateRelay
         var id: String { rawValue }
 
         var labelKey: String {
@@ -26,6 +28,7 @@ struct ProfileDraft: Equatable {
             case .direct: return "editor.proxy.mode.none"
             case .saved: return "editor.proxy.mode.saved"
             case .new: return "editor.proxy.mode.new"
+            case .privateRelay: return "editor.proxy.mode.privateRelay"
             }
         }
     }
@@ -172,6 +175,7 @@ struct ProfileDraft: Equatable {
     init(name: String, configuration c: ProfileConfiguration, savedProxies: [ProxyListEntry] = []) {
         self.name = name
         startURL = c.startURL?.absoluteString ?? ""
+        if c.checkPrivateRelayAtLaunch { proxyMode = .privateRelay }
         deviceGenerationID = c.deviceGenerationID ?? DeviceGenerations.defaultID
         customUserAgent = c.userAgent != nil
         userAgent = c.userAgent ?? ""
@@ -248,7 +252,7 @@ struct ProfileDraft: Equatable {
         return self != baseline
     }
 
-    var hasProxy: Bool { proxyMode != .direct }
+    var hasProxy: Bool { proxyMode == .saved || proxyMode == .new }
 
     /// Reads what was pasted as a cookie export, as Import Cookies reads a file.
     mutating func readCookieText() {
@@ -371,7 +375,7 @@ struct ProfileDraft: Equatable {
     /// The proxy the profile is to use, when it is chosen and its type is known.
     var chosenProxy: ProxySettings? {
         switch proxyMode {
-        case .direct: return nil
+        case .direct, .privateRelay: return nil
         case .saved: return savedProxy?.usableProxy
         case .new: return proxyLine.proxy
         }
@@ -401,7 +405,7 @@ struct ProfileDraft: Equatable {
     func makeProxy() throws -> ProxySettings? {
         var proxy: ProxySettings
         switch proxyMode {
-        case .direct:
+        case .direct, .privateRelay:
             return nil
         case .saved:
             guard let entry = savedProxy else { throw DraftProblem(L("editor.proxy.error.noneChosen")) }
@@ -437,7 +441,7 @@ struct ProfileDraft: Equatable {
     var proxyPlace: String? {
         let check: ProxyCheckResult?
         switch proxyMode {
-        case .direct: return nil
+        case .direct, .privateRelay: return nil
         case .saved: check = savedProxy?.lastCheck
         case .new: check = proxyLine.currentCheck?.result
         }
@@ -473,6 +477,7 @@ struct ProfileDraft: Equatable {
             configuration.userAgent = userAgent.trimmingCharacters(in: .whitespaces)
         }
         configuration.proxy = try makeProxy()
+        configuration.checkPrivateRelayAtLaunch = proxyMode == .privateRelay
         if geoMode == .fixed {
             // "55,75": a decimal comma, as it is written in Russian, reads as a point. Finite numbers
             // only; the accuracy held to what the picker shows (5–500 m), so the map and the page agree.
@@ -841,7 +846,7 @@ struct ProfileEditorView: View {
     private func checkProxy() {
         guard !checking else { return }
         switch draft.proxyMode {
-        case .direct:
+        case .direct, .privateRelay:
             return
         case .saved:
             guard let entry = draft.savedProxy else { return }

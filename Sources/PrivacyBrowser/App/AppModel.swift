@@ -2321,6 +2321,7 @@ final class AppModel: ObservableObject {
 /// What the Profiles list shows about a profile beyond its summary, read from its encrypted
 /// configuration when the list refreshes (one small decryption per profile).
 struct ProfileDetails: Equatable {
+    var checksPrivateRelay: Bool
     /// "host:port" of its proxy; nil when it connects directly.
     var proxyEndpoint: String?
     /// Which proxy of the list it uses (`ProxyList.identity(of:)`): the Proxies section counts them.
@@ -2364,7 +2365,8 @@ struct ProfileDetails: Equatable {
     var followsProxyLocation: Bool
 
     init(_ configuration: ProfileConfiguration) {
-        followsProxyLocation = configuration.matchProxyLocation
+        checksPrivateRelay = configuration.checkPrivateRelayAtLaunch
+        followsProxyLocation = configuration.needsProxyLocation
         proxyEndpoint = configuration.proxy.map { "\($0.host):\($0.port)" }
         proxyIdentity = configuration.proxy.map(ProxyList.identity(of:))
         exitCountryCode = configuration.rememberedProxyLocation?.countryCode

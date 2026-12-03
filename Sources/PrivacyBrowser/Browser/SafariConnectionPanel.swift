@@ -10,6 +10,7 @@ import WebKit
 final class SafariConnectionInfo: ObservableObject {
     let endpoint: String?
     let webRTC: String
+    let checksPrivateRelay: Bool
     @Published private(set) var location: ProxyLocation?
     @Published private(set) var milliseconds: Int?
     @Published private(set) var checking = false
@@ -21,7 +22,9 @@ final class SafariConnectionInfo: ObservableObject {
     private let check: () async -> ProxyGeoLookup.Result
 
     init(proxy: ProxySettings?, routing: WebRTCRouting, location: ProxyLocation?, store: WKWebsiteDataStore?,
+         checksPrivateRelay: Bool = false,
          check: @escaping () async -> ProxyGeoLookup.Result) {
+        self.checksPrivateRelay = checksPrivateRelay
         endpoint = proxy?.displayAddress
         self.location = location
         self.store = store
@@ -50,7 +53,13 @@ final class SafariConnectionInfo: ObservableObject {
         let result = await check()
         guard !Task.isCancelled else { return }
         if let found = result.location { received(found, latency: result.latency) }
-        else { lastCheckFailed = true }
+        else {
+            lastCheckFailed = true
+            if checksPrivateRelay {
+                location = nil
+                milliseconds = nil
+            }
+        }
         await readTraffic()
     }
 
@@ -128,6 +137,7 @@ struct ProfileTraffic: Equatable, Sendable {
 struct SafariConnectionPanel: View {
     @ObservedObject var info: SafariConnectionInfo
     let profile: BrowserChromeModel
+    let page: @MainActor () -> WKWebView?
     let refresh: () -> Void
 
     var body: some View {
@@ -174,9 +184,25 @@ struct SafariConnectionPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.raisedInset))
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
-                fact(L("connection.route"), info.endpoint ?? L("vm.bar.direct"))
+                fact(L("connection.route"), info.endpoint ?? L("connection.noProxy"))
                 fact("WebRTC", info.webRTC)
                 fact(L("connection.response"), info.milliseconds.map { String(format: L("vm.bar.ping"), $0) } ?? L("connection.noData"))
+            }
+            // Only while the popover is visible. Re-read this window's tab after navigation,
+            // even if the profile's IP and traffic have not changed. No network probe.
+            VStack(alignment: .leading, spacing: 4) {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    HStack {
+                        Text(L("connection.privateRelay")).font(.lumenSecondary)
+                        Spacer(minLength: 6)
+                        Text(verbatim: PagePrivateRelay.read(page()).label).font(.lumenSecondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("LumenPagePrivateRelay")
+                }
+                Text(L("connection.privateRelay.scope"))
+                    .font(.caption).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let traffic = info.traffic {
                 Rectangle().fill(Theme.hairline).frame(height: 1)
@@ -196,7 +222,8 @@ struct SafariConnectionPanel: View {
                 }.font(.caption).foregroundStyle(Theme.textSecondary).help(L("connection.trafficHelp"))
             }
             if info.lastCheckFailed {
-                Text(L("connection.checkFailed")).font(.caption).foregroundStyle(Theme.warning)
+                Text(L(info.checksPrivateRelay ? "privateRelay.refreshFailed" : "connection.checkFailed"))
+                    .font(.caption).foregroundStyle(Theme.warning)
             }
         }
         .padding(16)

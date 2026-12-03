@@ -124,13 +124,14 @@ struct LumenSwitchStyle: ToggleStyle {
 private struct LumenSwitch: View {
     let configuration: ToggleStyleConfiguration
     let showsLabel: Bool
+    @Environment(\.isLumenEditor) private var inEditor
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
             if showsLabel {
-                configuration.label
+                configuration.label.opacity(isEnabled || inEditor ? 1 : 0.4)
             }
             Button {
                 configuration.isOn.toggle()
@@ -145,9 +146,9 @@ private struct LumenSwitch: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .opacity(isEnabled ? 1 : 0.4)
             .animation(Motion.isReduced(reduceMotion) ? nil : Motion.toggle, value: configuration.isOn)
         }
-        .opacity(isEnabled ? 1 : 0.4)
         .accessibilityRepresentation {
             Toggle(isOn: configuration.$isOn) { configuration.label }
         }

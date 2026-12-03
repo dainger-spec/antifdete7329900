@@ -38,7 +38,7 @@
 "changepw.sync.title" = "Master password changed on this Mac only";
 "changepw.repeat" = "Repeat new password";
 "changepw.title" = "Change master password";
-"chip.direct" = "%@ — direct connection";
+"chip.direct" = "%@ — no profile proxy";
 "chip.exits" = "%1$@ — exits in %2$@ through the proxy %3$@";
 "chip.proxy" = "%1$@ — through the proxy %2$@";
 "common.add" = "Add";
@@ -386,6 +386,8 @@
 "editor.notes.limit" = "Shorten the note to %ld characters to save the profile.";
 "editor.labels.note" = "Only you see these — sites never do.";
 "editor.location.footer" = "A site with advanced checks can notice the substitution.";
+"editor.choice.search" = "Search";
+"editor.choice.empty" = "No matches";
 "editor.search" = "Search engine";
 "editor.search.note" = "Used by the address bar and warm-up.";
 "editor.subtitle.direct" = "Connects directly";
@@ -1805,7 +1807,7 @@
 
 /* One proxy, one line (the profile editor, the list's Add and Edit) */
 "proxyLine.field" = "Proxy";
-"proxyLine.example" = "IP:port:user:password, socks5://…, vless://…, trojan://…, ss://…";
+"proxyLine.example" = "IP:port:user:password or a link";
 "proxyLine.check" = "Check";
 "proxyLine.check.help" = "Asks the proxy itself, step by step — its name, a connection, the SOCKS5 and HTTP handshakes, the login, a tunnel — then makes a request through it to see where it exits. Nothing goes around the proxy.";
 "proxyLine.checking" = "Checking: name, connection, handshake, login, tunnel…";
@@ -1820,7 +1822,17 @@
 "editor.proxy.mode.none" = "No Proxy";
 "editor.proxy.mode.saved" = "From the List";
 "editor.proxy.mode.new" = "New";
-"editor.proxy.none.note" = "The profile goes online from this Mac's address.";
+"editor.proxy.none.note" = "This profile uses the Mac’s connection without a separate proxy.";
+"editor.privateRelay.settings" = "iCloud Settings…";
+"editor.proxy.mode.privateRelay" = "iPR";
+"editor.privateRelay.locale" = "With the Private Relay check enabled, Lumen uses this Mac’s language and time zone. You can also choose them manually.";
+"profiles.exit.relayCheck" = "iPR check";
+"privateRelay.refreshFailed" = "Could not verify the connection through Private Relay. Sites may see your IP.";
+"editor.privateRelay.scope" = "Lumen requests Private Relay and opens tabs only if WebKit confirms it for a request to lumenbrowser.io. The check service and other sites may see your usual IP.";
+"privateRelay.error.unsupported" = "Launch stopped. This version of WebKit could not configure or verify Private Relay. To open the profile without the check, turn it off under Connection.";
+"privateRelay.error.unconfirmed" = "Tabs stayed closed. WebKit could not confirm Private Relay for the HTTPS request. Check Private Relay in iCloud+ and its availability on this network. Even with Private Relay on, macOS may send Lumen requests directly.";
+"privateRelay.error.unreachable" = "Launch stopped. Lumen could not check Private Relay at lumenbrowser.io. Check your connection and try again.";
+"editor.privateRelay.note" = "Turn on Private Relay in iCloud+ on this Mac. It requires a supported region. In a window with the Safari interface, click the avatar beside the address bar to check the current page.";
 "editor.proxy.new.note" = "Paste the proxy as it is — the check finds its type.";
 "editor.proxy.saved.empty" = "The proxy list is empty. Add proxies under ⋯ → Proxies…, or paste one under New.";
 "editor.proxy.saved.noneKnown" = "Check the proxies in Proxies first.";
@@ -3125,9 +3137,15 @@
 "vm.row.direct" = "This Mac's connection";
 "connection.title" = "Connection";
 "connection.refresh" = "Refresh connection details";
-"connection.exitIP" = "Exit IP";
+"connection.exitIP" = "Exit IP during the check";
 "connection.noData" = "Unavailable";
-"connection.route" = "Route";
+"connection.route" = "Profile proxy";
+"connection.noProxy" = "None";
+"connection.privateRelay" = "iCloud Private Relay";
+"connection.privateRelay.loading" = "Loading…";
+"connection.privateRelay.unconfirmed" = "Unconfirmed";
+"connection.privateRelay.reported" = "Confirmed";
+"connection.privateRelay.scope" = "WebKit reports how the page itself loaded. Other requests, including the IP check, may take a different route.";
 "connection.response" = "Service response";
 "connection.sent" = "Sent";
 "connection.received" = "Received";

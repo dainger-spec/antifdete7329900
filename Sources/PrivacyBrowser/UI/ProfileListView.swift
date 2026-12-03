@@ -614,6 +614,7 @@ struct ProfileListView: View {
                 },
                 exportOnly: exportOnly(profile.id),
                 directCountry: details?.proxyEndpoint == nil ? details?.exitCountryCode : nil,
+                checksPrivateRelay: details?.checksPrivateRelay ?? false,
                 proxyFailed: proxyFailed)
         }
     }
@@ -770,6 +771,7 @@ struct ProfileRowItem: Identifiable {
     /// A profile with no proxy: the country its own connection exits in, once a launch looked it up
     /// (the lead, 7 November: a direct connection is an exit like a proxy's).
     var directCountry: String?
+    var checksPrivateRelay = false
     /// Its proxy did not answer — at its last launch (`problem`), or at the proxy list's last check
     /// of that proxy: the sidebar's "Proxy not working" gathers such profiles.
     var proxyFailed = false
@@ -790,6 +792,7 @@ struct ProfileRowItem: Identifiable {
     var exitSearchTexts: [String] {
         switch exit {
         case .direct:
+            if checksPrivateRelay { return [L("connection.privateRelay"), L("profiles.exit.relayCheck"), "iPR"] }
             return [L("profiles.exit.direct")] + (directCountry.map { [CountryNames.name(for: $0)] } ?? [])
         case let .proxy(endpoint, code):
             return [endpoint] + (code.map { [CountryNames.name(for: $0)] } ?? [])
@@ -1919,7 +1922,7 @@ private struct ProfilesSidebar: View {
 
 /// One of the sidebar's items (the design's `nav`): `t2`, white under the pointer and when chosen
 /// (on 6.5 % white); its count at the end, in red with a dot when it is an alert.
-private struct SidebarItem: View {
+struct SidebarItem: View {
     let symbol: String
     /// A tag's colour: its dot in place of the symbol.
     var dot: Int?
@@ -1949,15 +1952,17 @@ private struct SidebarItem: View {
                     .foregroundStyle(selected || hovered ? Theme.textPrimary : Theme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                HStack(spacing: 6) {
-                    if alert {
-                        Circle().fill(Theme.danger).frame(width: 5, height: 5)
-                    }
-                    if let count {
-                        Text(verbatim: "\(count)")
-                            .font(.lumenSecondary)
-                            .foregroundStyle(alert ? Theme.danger : Theme.textTertiary)
-                            .monospacedDigit()
+                if alert || count != nil {
+                    HStack(spacing: 6) {
+                        if alert {
+                            Circle().fill(Theme.danger).frame(width: 5, height: 5)
+                        }
+                        if let count {
+                            Text(verbatim: "\(count)")
+                                .font(.lumenSecondary)
+                                .foregroundStyle(alert ? Theme.danger : Theme.textTertiary)
+                                .monospacedDigit()
+                        }
                     }
                 }
             }
@@ -2200,7 +2205,8 @@ struct ProfileRow: View {
 
     private var exitCell: some View {
         HStack(spacing: 6) {
-            ExitLabel(exit: row.exit, note: row.exitNote, directCountry: row.directCountry, signOnly: columns.compact)
+            ExitLabel(exit: row.exit, note: row.exitNote, directCountry: row.directCountry,
+                      checksPrivateRelay: row.checksPrivateRelay, signOnly: columns.compact)
             if row.exitUnconfirmed {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
@@ -2525,6 +2531,7 @@ struct ExitLabel: View {
     var note: String?
     /// With no proxy: the country the profile's own connection exits in, when a launch found it.
     var directCountry: String?
+    var checksPrivateRelay = false
     /// The list beside the inspector: where there is no country to say in two letters — no proxy,
     /// a proxy whose country is unknown, settings that cannot be read — the sign alone, with its
     /// words on hover and for VoiceOver.
@@ -2533,6 +2540,15 @@ struct ExitLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             switch exit {
+            case .direct where checksPrivateRelay:
+                Image(systemName: "icloud")
+                    .frame(width: flagSize)
+                    .accessibilityLabel(L("profiles.exit.relayCheck"))
+                    .help(L("editor.privateRelay.scope"))
+                if !signOnly {
+                    Text(L("profiles.exit.relayCheck")).font(.lumenBody)
+                        .help(L("editor.privateRelay.scope"))
+                }
             case .direct where directCountry != nil:
                 let code = directCountry ?? ""
                 if showsFlag {

@@ -26,6 +26,7 @@ extension ProfileConfiguration {
     public func assigning(_ proxy: ProxySettings, check: ProxyCheckResult? = nil, at time: Date = Date()) -> ProfileConfiguration {
         var edited = self
         edited.proxy = proxy
+        edited.checkPrivateRelayAtLaunch = false
         var saved = edited.savingEdit(over: self, at: time)
         if self.proxy.map(ProxyLocation.endpoint(of:)) != ProxyLocation.endpoint(of: proxy) {
             saved.lastProxyLocation = check?.location(for: proxy)

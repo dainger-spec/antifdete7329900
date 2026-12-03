@@ -908,9 +908,9 @@ struct ProxyEditView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: L(entry == nil ? "proxies.add.title" : "proxies.edit.title"),
-                        subtitle: L(entry == nil ? "proxies.add.explanation" : "proxies.edit.explanation"))
-            VStack(alignment: .leading, spacing: 14) {
+            EditorHeader(title: L(entry == nil ? "proxies.add.title" : "proxies.edit.title"),
+                         subtitle: L(entry == nil ? "proxies.add.explanation" : "proxies.edit.explanation"))
+            ConnectionEditorFields(error: error) {
                 EditorField(L("proxies.edit.name")) {
                     TextField(L("proxies.edit.name"), text: $label, prompt: Text(verbatim: ""))
                         .lumenField(entry?.address ?? L("proxies.edit.name.placeholder"), isEmpty: label.isEmpty)
@@ -925,6 +925,7 @@ struct ProxyEditView: View {
                 // Mobile proxies: the provider's link that gives the modem a new IP. Not for a share
                 // link: no provider's modem is behind one.
                 if !isShareLink {
+                    Theme.hairline.frame(height: 1)
                     ipChangeFields
                 }
                 if profileCount > 0 {
@@ -939,8 +940,6 @@ struct ProxyEditView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 18)
             SheetFooter {
                 Button(L("common.cancel")) { dismiss() }
                     .buttonStyle(LumenButtonStyle(kind: .ghost, height: Theme.buttonHeight))
@@ -952,7 +951,7 @@ struct ProxyEditView: View {
             }
         }
         .sheetFrame(width: 560)
-        .background(Theme.raised)
+        .editorSurface()
         .overlay {
             if dropTargeted && onOpenVPN != nil {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.accent.opacity(0.6), lineWidth: 2)
@@ -1013,9 +1012,7 @@ struct ProxyEditView: View {
             .fixedSize()
             .layoutPriority(1)
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.raisedInset))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
+        .padding(.vertical, 2)
     }
 
     /// Check: the proxy the line names, on its own; what it finds goes to the list with Save.

@@ -479,6 +479,12 @@ enum WindowProbe {
             guard await waitForPanel(shown: false) else { break }
             repetitions += 1
         }
+        // The fixture page came from the local HTTP proxy. Its ordinary proxy must
+        // never count as Private Relay, including when WebKit lacks the getter.
+        let relay = PagePrivateRelay.read(page)
+        guard relay == .unconfirmed || relay == .unavailable else {
+            return (false, "unexpected Private Relay state on local proxy fixture: \(relay)", image)
+        }
         let good = buttonFits && fits && announcedOpen && closed && repetitions == 3 && compact == (width < 720) && !before.hasPrefix("error") && before == open && open == after && page.url == url
         return (good, "window \(Int(window.frame.width)), chip \(Int(chip.frame.width)), button fits \(buttonFits), panel fits \(fits), closed \(closed), repeats \(repetitions), same page geometry \(before == open && open == after)", image)
     }

@@ -21,6 +21,9 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
     /// NATIVE (macOS 14+): `WKWebsiteDataStore.proxyConfigurations`.
     public var proxy: ProxySettings?
 
+    /// Ask WebKit for Private Relay and require a relayed HTTPS check before opening tabs.
+    public var checkPrivateRelayAtLaunch = false
+
     /// APPROXIMATION: JavaScript override of `navigator.geolocation`.
     public var geolocation: GeolocationSetting
 
@@ -333,14 +336,15 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
 
     /// The profile runs in its proxy's time zone (`matchProxyLocation`).
     /// With no proxy too: a direct connection's exit is looked up as a proxy's is (the lead, 7 November).
-    public var needsProxyLocation: Bool { matchProxyLocation }
+    public var needsProxyLocation: Bool { matchProxyLocation && !checkPrivateRelayAtLaunch }
 
     /// Launching asks a geolocation service through the proxy: for its time zone, or for its exit
     /// IP (`warnOnProxyIPChange`). The same request also finds a proxy that wants credentials.
-    public var needsProxyLookup: Bool { matchProxyLocation || (proxy != nil && warnOnProxyIPChange) }
+    public var needsProxyLookup: Bool { needsProxyLocation || (proxy != nil && warnOnProxyIPChange) }
 
     /// The location remembered for the current proxy, if any.
     public var rememberedProxyLocation: ProxyLocation? {
+        guard !checkPrivateRelayAtLaunch else { return nil }
         guard let cached = lastProxyLocation, cached.proxyEndpoint == ProxyLocation.exitEndpoint(of: proxy) else { return nil }
         return cached
     }
@@ -409,7 +413,7 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case startURL, userAgent, proxy, geolocation, timeZoneIdentifier, webRTCPolicy, webRTCAutomatic, ephemeral,
+        case startURL, userAgent, proxy, checkPrivateRelayAtLaunch, geolocation, timeZoneIdentifier, webRTCPolicy, webRTCAutomatic, ephemeral,
              safeBrowsingEnabled, historyEnabled, historyRetentionDays, deviceGenerationID,
              matchProxyLocation, lastProxyLocation, warnOnProxyIPChange, passwordAutoFill, passwordNeverSaveSites,
              syncCookies, cookieRecovery, settingsModifiedAt, searchEngine, tags, notes, avatar, windowSize, safariVersion,
@@ -424,7 +428,11 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
     /// (`ProxySettings.Kind.xray`), which a version from before links cannot decode. Such a version
     /// refuses the whole file as a newer version's rather than take it for damaged, start the profile
     /// without it, or write it back. 1 otherwise, written as before (no key).
-    public var format: Int { proxy?.localRelay != nil ? 2 : 1 }
+    /// Format 3 keeps older clients from silently opening tabs without the requested check.
+    public var format: Int {
+        if checkPrivateRelayAtLaunch { return 3 }
+        return proxy?.localRelay != nil ? 2 : 1
+    }
 
     /// Tolerant decoding: fields added in later versions fall back to their defaults, so
     /// configurations written by older builds keep decrypting and decoding.
@@ -434,6 +442,7 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
         startURL = try c.decodeIfPresent(URL.self, forKey: .startURL)
         userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
         proxy = try c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
+        checkPrivateRelayAtLaunch = try c.decodeIfPresent(Bool.self, forKey: .checkPrivateRelayAtLaunch) ?? false
         geolocation = try c.decodeIfPresent(GeolocationSetting.self, forKey: .geolocation) ?? defaults.geolocation
         timeZoneIdentifier = try c.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
         webRTCPolicy = try c.decodeIfPresent(WebRTCPolicy.self, forKey: .webRTCPolicy) ?? defaults.webRTCPolicy
@@ -488,6 +497,7 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
         try c.encodeIfPresent(startURL, forKey: .startURL)
         try c.encodeIfPresent(userAgent, forKey: .userAgent)
         try c.encodeIfPresent(proxy, forKey: .proxy)
+        if checkPrivateRelayAtLaunch { try c.encode(true, forKey: .checkPrivateRelayAtLaunch) }
         try c.encode(geolocation, forKey: .geolocation)
         try c.encodeIfPresent(timeZoneIdentifier, forKey: .timeZoneIdentifier)
         try c.encode(webRTCPolicy, forKey: .webRTCPolicy)
@@ -548,6 +558,9 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
         }
         if let historyRetentionDays, !(1...3650).contains(historyRetentionDays) {
             throw CoreError.invalidConfiguration("history retention must be 1–3650 days")
+        }
+        guard !checkPrivateRelayAtLaunch || proxy == nil else {
+            throw CoreError.invalidConfiguration("Private Relay requires a profile without a proxy")
         }
         try proxy?.validate()
         try geolocation.validate()

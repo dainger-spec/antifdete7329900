@@ -572,6 +572,13 @@ final class ProfileManager: ObservableObject {
             throw error
         }
         do {
+            if stored.checkPrivateRelayAtLaunch {
+                // The network guard assigns this store to every WebKit view in the child.
+                // Keep the session out of the running list until the check succeeds.
+                ProfileNetworkGuard.register(session: session)
+                lookup = try await PrivateRelay.check(session: session)
+                guard !isShuttingDown else { throw CancellationError() }
+            }
             let readable = try await repository.resumeLocalSession(for: id) { saved in
                 guard restored == .archive, storeState.state == .present, self.keepsOpenTabs(stored, of: id),
                       let store = session.dataStore else { return }
@@ -618,8 +625,13 @@ final class ProfileManager: ObservableObject {
         if SafariChromeHost.isHosting {
             let userAgent = configuration.userAgent(hostSafariVersion: HostSafari.version)
             let info = SafariConnectionInfo(proxy: stored.proxy, routing: configuration.webRTCRouting,
-                                           location: stored.rememberedProxyLocation, store: session.dataStore) {
-                await ProxyGeoLookup.lookUp(proxy: stored.proxy, gateway: gateway, userAgent: userAgent)
+                                           location: stored.rememberedProxyLocation, store: session.dataStore,
+                                           checksPrivateRelay: stored.checkPrivateRelayAtLaunch) { [weak session] in
+                if stored.checkPrivateRelayAtLaunch {
+                    guard let session else { return ProxyGeoLookup.Result() }
+                    return (try? await PrivateRelay.check(session: session)) ?? ProxyGeoLookup.Result()
+                }
+                return await ProxyGeoLookup.lookUp(proxy: stored.proxy, gateway: gateway, userAgent: userAgent)
             }
             info.onLocationChange = { [weak session] location in session?.exitLocation = location }
             if let found = lookup?.location { info.received(found, latency: lookup?.latency) }

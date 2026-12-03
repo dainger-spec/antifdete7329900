@@ -29,6 +29,7 @@ enum Theme {
     static let raisedInset = Color(hex: 0x17181D)
     /// Text fields.
     static let field = Color(hex: 0x0D0E11)
+    static let editorField = Color(hex: 0x111215)
     /// A profile's letters' circle.
     static let avatarFill = Color(hex: 0x141519)
 
@@ -424,11 +425,14 @@ private struct LumenField: ViewModifier {
     var masked: String?
     var error = false
     @FocusState private var focused: Bool
+    @Environment(\.isLumenEditor) private var inEditor
     @Environment(\.colorSchemeContrast) private var contrast
+
+    private var surface: Color { inEditor ? Theme.editorField : Theme.field }
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        content
+        let field = content
             .textFieldStyle(.plain)
             .font(.lumenBody)
             .foregroundStyle(Theme.textPrimary)
@@ -458,7 +462,7 @@ private struct LumenField: ViewModifier {
                         .truncationMode(.middle)
                         .padding(.horizontal, 10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .background(Theme.field)
+                        .background(surface)
                         .padding(.horizontal, 1)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -467,12 +471,18 @@ private struct LumenField: ViewModifier {
             .padding(.vertical, height == nil ? 7 : 0)
             .frame(height: height)
             .frame(minHeight: height == nil ? 32 : nil)
-            .background(shape.fill(Theme.field))
-            .overlay(shape.strokeBorder(edge, lineWidth: 1))
-            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius + 3, style: .continuous)
-                .stroke(ring, lineWidth: 3)
-                .padding(-3))
-            .animation(Theme.hoverAnimation, value: focused)
+        if inEditor {
+            field.editorInput(active: focused, error: error)
+                .animation(Theme.hoverAnimation, value: focused)
+        } else {
+            field
+                .background(shape.fill(surface))
+                .overlay(shape.strokeBorder(edge, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius + 3, style: .continuous)
+                    .stroke(ring, lineWidth: 3)
+                    .padding(-3))
+                .animation(Theme.hoverAnimation, value: focused)
+        }
     }
 
     private var edge: Color {

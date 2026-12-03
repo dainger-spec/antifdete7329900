@@ -22,9 +22,7 @@ final class FormatPolicyTests: XCTestCase {
     var key: SymmetricKey!
 
     let newer = Data(#"{"format": 2, "somethingNew": true}"#.utf8)
-    /// For the files at format 2.
-    let newerThan2 = Data(#"{"format": 3, "somethingNew": true}"#.utf8)
-    /// For the files at format 3 (saved passwords, since a login can hold a one-time code).
+    /// For the files at format 3.
     let newerThan3 = Data(#"{"format": 4, "somethingNew": true}"#.utf8)
     let cookie = ImportedCookie(name: "sid", value: "v", domain: "a.example", hostOnly: true)
 
@@ -268,22 +266,40 @@ final class FormatPolicyTests: XCTestCase {
         try assertRefused("index.bin", keeps: url) { try repository.replaceIndex(incoming) }
     }
 
-    /// `config.bin` is at format 2 since a profile's proxy can be reached through a relay the app
-    /// runs: an OpenVPN connection or a share link's (`ProfileConfiguration.format`).
+    func testPrivateRelayRequiresANewReaderOnlyWhileEnabled() throws {
+        var configuration = try repository.loadConfiguration(id)
+        XCTAssertFalse(configuration.checkPrivateRelayAtLaunch)
+        configuration.checkPrivateRelayAtLaunch = true
+        try repository.saveConfiguration(configuration, for: id)
+        XCTAssertTrue(try repository.loadConfiguration(id).checkPrivateRelayAtLaunch)
+        let data = try JSONCoding.encoder.encode(configuration)
+        XCTAssertThrowsError(try DocumentFormat.check(data, supported: 2, what: "config.bin"))
+        let documents = ProfileTransfer.Documents(passwords: [], history: nil, bookmarks: nil, warmUpPlan: nil)
+        XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 5)
+        let proxy = ProxySettings(kind: .httpConnect, host: "proxy.example", port: 8080)
+        XCTAssertFalse(configuration.assigning(proxy).checkPrivateRelayAtLaunch)
+        configuration.proxy = proxy
+        XCTAssertThrowsError(try configuration.validate())
+        configuration.proxy = nil
+        configuration.checkPrivateRelayAtLaunch = false
+        XCTAssertEqual(configuration.format, 1)
+        XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 2)
+    }
+
     func testSettingsOfANewerVersion() throws {
         let url = repository.configURL(for: id)
-        try SecureFile.write(AEAD.seal(newerThan2, key: key, aad: ProfileRepository.configAAD(id)), to: url)
-        try assertRefused("config.bin", keeps: url, supported: 2) { _ = try repository.loadConfiguration(id, key: key) }
-        try assertRefused("config.bin", keeps: url, supported: 2) { _ = try repository.loadConfiguration(id) }
-        try assertRefused("config.bin", keeps: url, supported: 2) { try repository.saveConfiguration(ProfileConfiguration(), for: id) }
+        try SecureFile.write(AEAD.seal(newerThan3, key: key, aad: ProfileRepository.configAAD(id)), to: url)
+        try assertRefused("config.bin", keeps: url, supported: 3) { _ = try repository.loadConfiguration(id, key: key) }
+        try assertRefused("config.bin", keeps: url, supported: 3) { _ = try repository.loadConfiguration(id) }
+        try assertRefused("config.bin", keeps: url, supported: 3) { try repository.saveConfiguration(ProfileConfiguration(), for: id) }
     }
 
     /// R4: the settings' decoder takes what it knows from any JSON and defaults the rest, so a newer
     /// version's settings would be read as this version's — and written back without what that
     /// version added. The format is what stops it.
     func testATolerantReaderIsWhyTheFormatIsChecked() {
-        XCTAssertNoThrow(try JSONCoding.decoder.decode(ProfileConfiguration.self, from: newerThan2))
-        XCTAssertThrowsError(try ProfileRepository.decodeConfiguration(newerThan2))
+        XCTAssertNoThrow(try JSONCoding.decoder.decode(ProfileConfiguration.self, from: newerThan3))
+        XCTAssertThrowsError(try ProfileRepository.decodeConfiguration(newerThan3))
     }
 
     func testPasswordsOfANewerVersion() throws {
@@ -411,7 +427,7 @@ final class FormatPolicyTests: XCTestCase {
         let length = bytes[start..<start + 4].reduce(0) { ($0 << 8) | Int($1) }
         var header = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(bytes[start + 4..<start + 4 + length])) as? [String: Any])
         XCTAssertEqual(header["format"] as? Int, 2)
-        header["format"] = 5
+        header["format"] = 6
         let patched = try JSONSerialization.data(withJSONObject: header)
         var rewritten = Data(bytes.prefix(start))
         withUnsafeBytes(of: UInt32(patched.count).bigEndian) { rewritten.append(contentsOf: $0) }
@@ -420,8 +436,8 @@ final class FormatPolicyTests: XCTestCase {
         try rewritten.write(to: file)
 
         let profiles = repository.list().count
-        try assertRefused("Newer.pbprofile", keeps: file, supported: 4) { _ = try ProfileTransfer.manifest(of: file, password: "pw") }
-        try assertRefused("Newer.pbprofile", keeps: file, supported: 4) { _ = try ProfileTransfer.importProfile(from: file, password: "pw", into: repository) }
+        try assertRefused("Newer.pbprofile", keeps: file, supported: 5) { _ = try ProfileTransfer.manifest(of: file, password: "pw") }
+        try assertRefused("Newer.pbprofile", keeps: file, supported: 5) { _ = try ProfileTransfer.importProfile(from: file, password: "pw", into: repository) }
         XCTAssertEqual(repository.list().count, profiles)
     }
 

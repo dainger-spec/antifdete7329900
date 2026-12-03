@@ -192,7 +192,7 @@ final class XrayLinkProxyTests: XCTestCase {
         XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 2)
         configuration.proxy = try ProxySettings(shareLink: Self.reality)
         XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 4)
-        XCTAssertEqual(ProfileTransfer.format, 4)
+        XCTAssertGreaterThanOrEqual(ProfileTransfer.format, 4)
     }
 
     /// A profile on a link travels in its export as its proxy's password does: sealed, and back whole.

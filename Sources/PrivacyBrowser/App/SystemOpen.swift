@@ -23,7 +23,7 @@ enum SystemOpen {
         case website
         /// A folder of the app's own in the Finder (the vault's, a kept deleted profile's).
         case revealInFinder
-        /// System Settings, where network extensions are allowed (the network guard).
+        /// System Settings for network extensions or the Mac's iCloud settings.
         case systemSettings
         /// The update's installer (this app's own helper).
         case updateInstaller
@@ -122,6 +122,19 @@ enum SystemOpen {
             if let url = URL(string: candidate), NSWorkspace.shared.open(url) { return }
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+    }
+
+    /// Only the profile editor opens this fixed destination. No profile data leaves Lumen.
+    static func openICloudSettings() {
+        let target = "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings?iCloud"
+        guard let url = URL(string: target), admit(.systemSettings, target) else { return }
+        if let standIn {
+            Task { _ = await standIn(.systemSettings, url) }
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+        }
     }
 
     /// System Settings at Notifications, where this app's are turned on and off.

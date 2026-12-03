@@ -38,7 +38,7 @@
 "changepw.sync.title" = "Мастер-пароль сменён только на этом Mac";
 "changepw.repeat" = "Повторите новый пароль";
 "changepw.title" = "Сменить мастер-пароль";
-"chip.direct" = "%@ — прямое подключение";
+"chip.direct" = "%@ — без прокси профиля";
 "chip.exits" = "%1$@ — выход в сеть: %2$@, через прокси %3$@";
 "chip.proxy" = "%1$@ — через прокси %2$@";
 "common.add" = "Добавить";
@@ -386,6 +386,8 @@
 "editor.notes.limit" = "Сократите заметку до %ld символов, чтобы сохранить профиль.";
 "editor.labels.note" = "Видны только вам — сайты их не видят.";
 "editor.location.footer" = "Сайт со сложными проверками может заметить подмену.";
+"editor.choice.search" = "Поиск";
+"editor.choice.empty" = "Ничего не найдено";
 "editor.search" = "Поисковик";
 "editor.search.note" = "Для адресной строки и прогрева.";
 "editor.subtitle.direct" = "Подключается напрямую";
@@ -1805,7 +1807,7 @@
 
 /* One proxy, one line (the profile editor, the list's Add and Edit) */
 "proxyLine.field" = "Прокси";
-"proxyLine.example" = "IP:порт:логин:пароль, socks5://…, vless://…, trojan://…, ss://…";
+"proxyLine.example" = "IP:порт:логин:пароль или ссылка";
 "proxyLine.check" = "Проверить";
 "proxyLine.check.help" = "Спрашивает сам прокси по шагам — имя, соединение, рукопожатия SOCKS5 и HTTP, вход, туннель, — а затем делает запрос через него, чтобы узнать, где он выходит в сеть. Ничего не идёт в обход прокси.";
 "proxyLine.checking" = "Проверяю: имя, соединение, рукопожатие, вход, туннель…";
@@ -1820,7 +1822,17 @@
 "editor.proxy.mode.none" = "Без прокси";
 "editor.proxy.mode.saved" = "Из списка";
 "editor.proxy.mode.new" = "Новый";
-"editor.proxy.none.note" = "Профиль выходит в сеть с адреса этого Mac.";
+"editor.proxy.none.note" = "Профиль использует подключение Mac без отдельного прокси.";
+"editor.privateRelay.settings" = "Настройки iCloud…";
+"editor.proxy.mode.privateRelay" = "iPR";
+"editor.privateRelay.locale" = "При проверке Private Relay Lumen использует язык и часовой пояс Mac. Чтобы задать другие, выберите их вручную.";
+"profiles.exit.relayCheck" = "Проверка iPR";
+"privateRelay.refreshFailed" = "Проверить соединение через Private Relay не удалось. Сайт может видеть ваш IP.";
+"editor.privateRelay.scope" = "Lumen запросит Private Relay и откроет вкладки, только если WebKit подтвердит его для запроса к lumenbrowser.io. Сервис проверки и другие сайты могут увидеть ваш обычный IP.";
+"privateRelay.error.unsupported" = "Запуск остановлен. Эта версия WebKit не смогла настроить или проверить Private Relay. В разделе «Соединение» можно выбрать другой режим.";
+"privateRelay.error.unconfirmed" = "Вкладки не открыты. WebKit не подтвердил Private Relay для HTTPS-запроса. Проверьте «Частный узел» в iCloud+ и доступность в вашей сети. Даже при включённом узле macOS может отправлять запросы Lumen напрямую.";
+"privateRelay.error.unreachable" = "Запуск остановлен. Не удалось проверить Private Relay на lumenbrowser.io. Проверьте соединение и повторите попытку.";
+"editor.privateRelay.note" = "Включите «Частный узел» в iCloud+ на Mac. Нужен поддерживаемый регион. В окне с интерфейсом Safari нажмите на аватар у адресной строки, чтобы проверить текущую страницу.";
 "editor.proxy.new.note" = "Вставьте прокси как есть — тип определится при проверке.";
 "editor.proxy.saved.empty" = "Список прокси пуст. Добавьте прокси через ⋯ → «Прокси…» или вставьте новый на вкладке «Новый».";
 "editor.proxy.saved.noneKnown" = "Сначала проверьте прокси в разделе «Прокси».";
@@ -3125,9 +3137,15 @@
 "vm.row.direct" = "Подключение этого Mac";
 "connection.title" = "Соединение";
 "connection.refresh" = "Обновить сведения о соединении";
-"connection.exitIP" = "Внешний IP";
+"connection.exitIP" = "Внешний IP при проверке";
 "connection.noData" = "Нет данных";
-"connection.route" = "Маршрут";
+"connection.route" = "Прокси профиля";
+"connection.noProxy" = "Без прокси";
+"connection.privateRelay" = "iCloud Private Relay";
+"connection.privateRelay.loading" = "Загрузка…";
+"connection.privateRelay.unconfirmed" = "Не подтверждён";
+"connection.privateRelay.reported" = "Подтверждён";
+"connection.privateRelay.scope" = "Статус по данным WebKit относится только к этой странице. Другие запросы, включая проверку IP, могут идти другим маршрутом.";
 "connection.response" = "Ответ сервиса";
 "connection.sent" = "Отправлено";
 "connection.received" = "Получено";
