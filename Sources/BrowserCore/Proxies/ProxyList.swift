@@ -32,6 +32,9 @@ public struct ProxyCheckResult: Codable, Equatable, Sendable {
     /// How long it takes to get through the proxy: the median of the probe's tunnels (connection,
     /// handshake, login, tunnel answered), or, without them, the answering request's time.
     public var latencyMilliseconds: Int?
+    /// Only compare like measurements. Earlier results contain a tunnel or service
+    /// duration, which cannot be converted to a TCP connection time.
+    public var proxyConnectMilliseconds: Int? { isAlive ? diagnosis?.medianConnectTime : nil }
     /// The proxy itself, step by step; nil in results of builds from before the probe.
     public var diagnosis: ProxyDiagnosis?
     /// Where the exit IP is, as the service said: the city, and the network ("AS13335") and who

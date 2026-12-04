@@ -35,7 +35,7 @@ the row says what would show it.
 | Highlights (`HighlightManager`, `WBSBlockedHighlightsBannerSQLiteStore`) | `Library/Safari/BlockedBannerHighlights.db` | — |
 | Tab snapshots, previews (`TabSnapshotCacheWithPersistence`, `TabPreviewController`) | the profile's caches | — |
 | Reader, find, media and autoplay state, pinned and closed tabs | — | — |
-| The tabs a profile leaves open (Settings → Startup → Restore tabs) | the profile's own `tabs.bin`, encrypted with its key: Safari's saved window state has no place in a profile, so the tabs are read from Safari's windows as they stand and opened again by Safari's own New Tab at End and `loadURL:` (`SafariTabs`, 15 November; before, the setting did nothing in Safari's window) | self-test "Safari's window, every day" (first CI run pending) |
+| The tabs a profile leaves open (Settings → Startup → Restore tabs) | The profile updates its encrypted `tabs.bin` during browsing when a complete native strip is available. Stop waits for the current write. `SafariTabs` builds the native strip, selects the saved item and queues the other pages. The sequential menu path remains available on incompatible versions. | [Local restoration checks](TAB_RESTORE.md) and the Safari window self-test |
 | Downloads | where Settings → Downloads says, outside the profile's encrypted storage: taken at WebKit's own download interface (`HostedDownloads`, 15 November), not by Safari's `DownloadsManager`, whose services a profile is refused; View › Show Downloads (⌥⌘L) lists the run's files | self-test "Safari's window, every day" (first CI run pending) |
 
 ## Needed, and not working in the profile

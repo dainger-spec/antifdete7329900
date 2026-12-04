@@ -198,18 +198,30 @@ struct ProxyLineField: View {
                 TextField(L("proxyLine.field"), text: $line.text, prompt: Text(verbatim: ""))
                     .lumenField(placeholder ?? L("proxyLine.example"), isEmpty: line.text.isEmpty, masked: line.maskedText)
                     .accessibilityLabel(L("proxyLine.field"))
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.proxyDraftAddress))
+                    #endif
                 Button(action: onCheck) {
                     Label(L("proxyLine.check"), systemImage: "checkmark.shield")
                 }
                 .buttonStyle(.lumenFieldButton)
                 .disabled(checking || line.checkable == nil)
                 .help(L("proxyLine.check.help"))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.proxyDraftCheck))
+                #endif
             }
             ProxyLineReadingView(reading: line.reading)
             if checking {
                 ProxyLineCheckView(proxy: line.checkable, result: nil, checking: true)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.proxyDraftPending))
+                    #endif
             } else if let check = line.currentCheck {
                 ProxyLineCheckView(proxy: check.proxy, result: check.result)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.proxyDraftResult(check.result.isAlive)))
+                    #endif
             }
         }
     }

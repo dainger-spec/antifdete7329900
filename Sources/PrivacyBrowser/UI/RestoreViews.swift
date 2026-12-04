@@ -273,6 +273,7 @@ struct RestoreFlow: View {
 
     private var bringingSubtitle: String {
         if restore.moving { return L("restore.bringing.moving") }
+        if restore.verifying { return L("restore.bringing.checking") }
         guard let profiles = restore.profileNames else { return L("restore.bringing.listing") }
         return profiles.isEmpty ? L("restore.bringing.empty") : String(format: L("restore.bringing.profiles"), RestoreText.names(profiles))
     }
@@ -298,27 +299,31 @@ struct RestoreFlow: View {
                 }
                 .padding(.top, 24)
             } else {
-                RestoreBar(fraction: restore.moving ? 1 : restore.progress?.fraction)
-                    .padding(.top, 34)
-                HStack {
-                    Text(progressLine)
-                    Spacer()
-                    if let fraction = restore.progress?.fraction {
-                        Text(verbatim: "\(Int((fraction * 100).rounded(.down))) %")
+                if restore.verifying {
+                    ProgressView().controlSize(.small).padding(.top, 34)
+                } else {
+                    RestoreBar(fraction: restore.progress?.fraction)
+                        .padding(.top, 34)
+                    HStack {
+                        Text(progressLine)
+                        Spacer()
+                        if let fraction = restore.progress?.fraction {
+                            Text(verbatim: "\(Int((fraction * 100).rounded(.down))) %")
+                        }
                     }
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.top, 8)
+                    if restore.continued {
+                        Text(L("restore.bringing.continued"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 8)
+                    }
+                    LockNote(symbol: "shippingbox", text: L("restore.bringing.note"))
+                        .padding(.top, 26)
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textSecondary)
-                .padding(.top, 8)
-                if restore.continued {
-                    Text(L("restore.bringing.continued"))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 8)
-                }
-                LockNote(symbol: "shippingbox", text: L("restore.bringing.note"))
-                    .padding(.top, 26)
                 centred(LockLink(title: L("restore.bringing.stop")) { restore.stop() })
                     .disabled(restore.moving)
                     .padding(.top, 20)

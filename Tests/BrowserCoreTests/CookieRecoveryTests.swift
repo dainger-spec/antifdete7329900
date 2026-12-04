@@ -506,7 +506,10 @@ final class CookieSnapshotFileTests: XCTestCase {
         try FileManager.default.removeItem(at: folder.appendingPathComponent("cookies-running"))
         var described = try XCTUnwrap(repository.restorePoints(for: id).first { $0.id == point.id })
         described.files.removeAll { $0 == "cookie-snapshots.bin" || $0 == "cookies-running" }
-        described.fileSizes = nil // The older restore point predated per-file sizes.
+        // This fixture represents a manifest from before either per-file field.
+        // Keeping modern hashes for the removed files describes a damaged modern point.
+        described.fileSizes = nil
+        described.fileDigests = nil
         try repository.restorePointFile(point.id, for: id).save(described)
         try repository.restore(point.id, for: id, at: now.addingTimeInterval(180))
         XCTAssertEqual(try repository.cookieSnapshots(for: id), CookieSnapshots())

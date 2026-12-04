@@ -71,6 +71,7 @@ struct VMStorageView: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.raisedInset))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
                     .opacity(total > 0 || !center.profiles.isEmpty ? 1 : 0)
+                    if baseBytes > 0 { note(baseSpaceHint) }
                     if !center.profiles.isEmpty {
                         note(L("vm.storage.hint"))
                     }
@@ -104,7 +105,7 @@ struct VMStorageView: View {
         .confirmationDialog(L("vm.base.remove.title"), isPresented: $confirmingBase, titleVisibility: .visible) {
             Button(L("vm.base.remove.confirm"), role: .destructive) { center.removeBase() }
         } message: {
-            Text(L("vm.base.remove.message"))
+            Text(L("vm.base.remove.message") + "\n\n" + baseSpaceHint)
         }
         .confirmationDialog(L("vm.setup.removeDownload.title"), isPresented: $confirmingDownload, titleVisibility: .visible) {
             Button(L("vm.setup.removeDownload.confirm"), role: .destructive) { center.removeDownloadedImage() }
@@ -184,6 +185,11 @@ struct VMStorageView: View {
                     .foregroundStyle(Theme.textSecondary)
             }
         }
+    }
+
+    private var baseSpaceHint: String {
+        guard let bytes = center.basePrivateBytes, bytes <= baseBytes else { return L("vm.storage.base.shared") }
+        return String(format: L("vm.storage.base.private"), VMText.bytes(bytes))
     }
 
     private var baseDetail: String {

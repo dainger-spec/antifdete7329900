@@ -65,11 +65,13 @@ final class ProxyListModel: ObservableObject {
         return save(updated) ? result : nil
     }
 
-    func remove(_ ids: Set<UUID>) {
+    @discardableResult
+    func remove(_ ids: Set<UUID>) -> Bool {
         var updated = list
         updated.remove(ids)
-        save(updated)
+        guard save(updated) else { return false }
         checking.subtract(ids)
+        return true
     }
 
     /// The profiles' own proxies, taken into the list the first time this vault's list is opened by

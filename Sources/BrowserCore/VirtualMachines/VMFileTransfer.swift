@@ -92,7 +92,8 @@ public enum VMFileTransfer {
 
     /// The final name appears only after the copy has succeeded. An existing item is never replaced.
     @discardableResult
-    public static func copy(_ source: URL, to directory: URL, name: String, fromGuest: Bool, unique: Bool = true) throws -> URL {
+    public static func copy(_ source: URL, to directory: URL, name: String, fromGuest: Bool, unique: Bool = true,
+                            progress: ((_ copied: Int64, _ total: Int64) throws -> Void)? = nil) throws -> URL {
         guard safeName(name) else { throw CocoaError(.fileWriteInvalidFileName) }
         let sourceDirectory = fromGuest ? try openDirectory(source.deletingLastPathComponent()) : AT_FDCWD
         defer { if fromGuest { close(sourceDirectory) } }
@@ -108,7 +109,11 @@ public enum VMFileTransfer {
         let writer = openat(destinationDirectory, temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard writer >= 0 else { throw systemError() }
         defer { close(writer); unlinkat(destinationDirectory, temporary, 0) }
-        guard fcopyfile(reader, writer, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else { throw systemError() }
+        if let progress {
+            try copyBytes(reader, writer, length: before.st_size, progress: progress)
+        } else {
+            guard fcopyfile(reader, writer, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else { throw systemError() }
+        }
         var after = stat()
         guard fstat(reader, &after) == 0, before.st_size == after.st_size,
               before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
@@ -123,6 +128,7 @@ public enum VMFileTransfer {
         let ext = (name as NSString).pathExtension
         let stem = (name as NSString).deletingPathExtension
         for number in 1...(unique ? 9999 : 1) {
+            try progress?(before.st_size, before.st_size)
             var suffix = number == 1 ? "" : " (\(number))"
             if !ext.isEmpty { suffix += "." + ext }
             var base = stem
@@ -132,6 +138,67 @@ public enum VMFileTransfer {
             guard errno == EEXIST else { throw systemError() }
         }
         throw CocoaError(.fileWriteFileExists)
+    }
+
+    // A bounded read lets the sender cancel a large file without closing a
+    // descriptor on another thread. Never chase a growing source indefinitely.
+    private static func copyBytes(_ reader: Int32, _ writer: Int32, length: Int64,
+                                  progress: (Int64, Int64) throws -> Void) throws {
+        var copied: Int64 = 0
+        try progress(0, length)
+        guard length > 0 else { return }
+        let capacity = Int(min(length, 1024 * 1024))
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 1)
+        defer { buffer.deallocate() }
+        while copied < length {
+            let count = read(reader, buffer, min(capacity, Int(length - copied)))
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw count == 0 ? POSIXError(.EBUSY) : systemError() }
+            var offset = 0
+            while offset < count {
+                let n = write(writer, buffer.advanced(by: offset), count - offset)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw n == 0 ? POSIXError(.EIO) : systemError() }
+                offset += n
+            }
+            copied += Int64(count)
+            try progress(copied, length)
+        }
+    }
+
+    /// Original positions distinguish same-named files from different folders.
+    /// Each item occupies 100 units. The UI shows the current item and its own
+    /// percentage, so a small file never implies a large one is nearly done.
+    public struct Batch: Sendable {
+        public private(set) var sent = 0
+        public private(set) var failed: Set<Int> = []
+        public private(set) var errors: [String] = []
+
+        public init() {}
+
+        public mutating func send(_ source: URL, to directory: URL, name: String, progress: Progress,
+                                  prepare: () throws -> Void = {}) {
+            guard !progress.isCancelled else { return }
+            let index = sent + failed.count
+            let base = Int64(index) * 100
+            do {
+                try prepare()
+                try VMFileTransfer.copy(source, to: directory, name: name, fromGuest: false) { copied, total in
+                    if progress.isCancelled { throw CancellationError() }
+                    let percent = total > 0 ? Int64(100 * Double(copied) / Double(total)) : 0
+                    let units = base + min(99, percent)
+                    if progress.completedUnitCount != units { progress.completedUnitCount = units }
+                }
+                sent += 1
+            } catch is CancellationError {
+                progress.cancel()
+                return
+            } catch {
+                failed.insert(index)
+                errors.append(name + " — " + error.localizedDescription)
+            }
+            progress.completedUnitCount = base + 100
+        }
     }
 
     private static func systemError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

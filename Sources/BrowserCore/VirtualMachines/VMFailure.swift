@@ -20,6 +20,7 @@ public enum VMFailureKind: String, Codable, Sendable, CaseIterable {
     /// Files the machine is made of are missing or cannot be read.
     case files
     case inUse
+    case stateChanged
     /// This macOS does not run as a guest on this Mac as it is (its virtual Mac model is not
     /// supported here: this Mac's macOS is older than it needs). Named by the helper, which asks
     /// the framework exactly that; no code of the framework's is taken for it.
@@ -185,16 +186,29 @@ public enum VMStartRoom {
         case copy(needed: Int64, free: Int64)
     }
 
+    public struct Estimate: Equatable, Sendable {
+        public let free: Int64?
+        public let required: Int64
+        public let includesCopy: Bool
+
+        /// nil means no whole copy is expected. An unknown free capacity stays unknown.
+        public init(free: Int64?, copyBytes: Int64?) {
+            self.free = free
+            includesCopy = copyBytes != nil
+            required = floorBytes + min(Int64.max - floorBytes, max(0, copyBytes ?? 0))
+        }
+
+        public var problem: Problem? {
+            guard let free, free < required else { return nil }
+            return includesCopy ? .copy(needed: required, free: free) : .full(needed: required, free: free)
+        }
+    }
+
     /// `free`: the room on the library's volume, nil when the system does not say (nothing is
     /// then refused). `isMade`: the machine has its disk. `volumeClones`: the volume clones files
     /// (APFS); nil when the system does not say, taken as it does. `baseDiskBytes`: what the
     /// base's disk takes — what a whole copy of it would.
     public static func problem(free: Int64?, isMade: Bool, volumeClones: Bool?, baseDiskBytes: Int64) -> Problem? {
-        guard let free else { return nil }
-        if !isMade, volumeClones == false {
-            let needed = max(0, baseDiskBytes) + floorBytes
-            if free < needed { return .copy(needed: needed, free: free) }
-        }
-        return free < floorBytes ? .full(needed: floorBytes, free: free) : nil
+        Estimate(free: free, copyBytes: !isMade && volumeClones == false ? baseDiskBytes : nil).problem
     }
 }

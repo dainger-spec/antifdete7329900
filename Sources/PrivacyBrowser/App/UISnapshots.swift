@@ -358,6 +358,9 @@ enum UISnapshots {
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-onboarding" {
             return await machineOnboarding(into: folder)
         }
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-resources" {
+            return await machineResources(into: folder)
+        }
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "vm-list-scale" {
             return await largeMachineList(into: folder)
         }
@@ -388,7 +391,7 @@ enum UISnapshots {
             ProfilesPreview(rows: rows, sync: .off, isWorking: true)
         }.capture(into: folder)
         problems += await Shot(name: "profiles-proxied", size: CGSize(width: 1180, height: 560), edges: true) {
-            ProfilesPreview(rows: rows, filter: .proxied, sync: .failed)
+            ProfilesPreview(rows: rows, filter: .proxied, sync: .attention(.failed))
         }.capture(into: folder)
         // The list by name (the Name column's title says so, with its arrow), and the sidebar's
         // "Proxy not working": the profiles whose proxy did not answer.
@@ -1211,6 +1214,7 @@ enum UISnapshots {
                                                                 connectedAddress: ip, latencies: latencies,
                                                                 latencyAttempts: latencies.count),
                                       city: city, asn: asn, organization: organization)
+        result.diagnosis?.connectTimes = latencies
         result.latencyMilliseconds = result.diagnosis?.medianLatency
         result.udp = udp
         return result
@@ -1328,9 +1332,9 @@ enum UISnapshots {
         problems += await shot("update-up-to-date",
                                UpdaterStatePanel(updater: AppUpdater(preview: .upToDate(checkedAt: Date()), configuration: configuration))
                                    .environmentObject(model))
-        let downloading = UpdateDownloadProgress(received: 18_350_000, total: Int64(release.length), startedAt: Date().addingTimeInterval(-9))
+        let downloading = UpdateDownloadProgress(received: 18_350_000, total: Int64(release.length), bytesPerSecond: 2_040_000)
         let stages: [(name: String, stage: UpdateProgressModel.Stage, reopened: Bool)] = [
-            ("update-downloading", .downloading(fraction: downloading.fraction, detail: model.downloadDetail(downloading)), false),
+            ("update-downloading", .downloading(fraction: downloading.fraction, detail: AppModel.downloadText(downloading)), false),
             ("update-checking-release", .step(.checking), false),
             ("update-installing", .step(.installing), false),
             ("update-restarting", .step(.relaunching), false),
@@ -1488,6 +1492,33 @@ enum UISnapshots {
         return await Shot(name: "vm-list-states", size: CGSize(width: 1040, height: 760), titled: false) {
             VMListPreview(samples: samples)
         }.capture(into: folder)
+    }
+
+    private static func machineResources(into folder: URL) async -> Int {
+        let gb = VMRequirements.gibibyte
+        let machine = VMResources(profile: VMProfile(name: "Mac", memoryGB: 8), hostCores: 10) // l10n: not text
+        let cases: [(String, Int64, [Int], VMStartRoom.Estimate)] = [
+            ("ready", 16 * gb, [], .init(free: 36 * gb, copyBytes: nil)),
+            ("tight", 16 * gb, [6], .init(free: 14 * gb, copyBytes: 22 * gb)),
+            ("unknown", 8 * gb, [4], .init(free: nil, copyBytes: nil))
+        ]
+        var failures = 0
+        for (name, host, others, disk) in cases {
+            let forecast = VMResources.Forecast(machine: machine, hostBytes: host, otherMemoryGB: others)
+            failures += await Shot(name: "vm-resources-" + name, size: CGSize(width: ProfilesScreen.inspectorWidth, height: 480), titled: false) {
+                VMResourceSection(forecast: forecast, disk: disk, refresh: {}, openStorage: {})
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background(Theme.sidebar)
+            }.capture(into: folder)
+        }
+        if let sample = VMGuestUsage("example 35 2147483648 536870912 104857600", request: "example") {
+            failures += await Shot(name: "vm-guest-activity", size: CGSize(width: ProfilesScreen.inspectorWidth, height: 192), titled: false) {
+                inspectorSection(L("vm.usage.title")) { VMGuestUsageFacts(result: sample) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background(Theme.sidebar)
+            }.capture(into: folder)
+        } else { failures += 1 }
+        return failures
     }
 
     private static func largeMachineList(into folder: URL) async -> Int {

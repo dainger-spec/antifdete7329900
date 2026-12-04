@@ -83,12 +83,31 @@ let environment = Installer.Environment(
     progress: { step in DispatchQueue.main.async { progress.stage = .step(step) } })
 
 Task {
-    let outcome = await Installer(app: app, staging: staging, environment: environment).run()
+    let (outcome, recorded) = await Installer(app: app, staging: staging, environment: environment).runWithReceipt()
     log.notice("Update: \(outcome.result.rawValue, privacy: .public), \(outcome.fromBuild, privacy: .private) → \(outcome.toBuild, privacy: .private): \(outcome.detail, privacy: .private)")
     DispatchQueue.main.async {
         MainActor.assumeIsolated {
             wishWatch.invalidate()
             window?.orderOut(nil)
+            // A full or unwritable volume can prevent both attempts. Nothing
+            // will tell the user on next launch. Never display raw paths here.
+            if !recorded, outcome.result != .installed, let request {
+                log.error("Could not save the installation result after retry")
+                // The installation is over. A dismissed-later alert must not
+                // block the next attempt, and a replaced helper may still run.
+                flock(lock, LOCK_UN)
+                let texts = UpdateProgressTexts(request.texts ?? [:])
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = texts.unrecorded
+                switch outcome.kind {
+                case .recoveryNeeded: alert.informativeText = texts.keepCopies
+                case .insufficientSpace: alert.informativeText = texts.freeSpace
+                default: alert.informativeText = texts.checkVersion
+                }
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
         }
         exit(outcome.result == .installed ? 0 : 1)
     }

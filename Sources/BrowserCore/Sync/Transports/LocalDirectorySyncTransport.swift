@@ -4,12 +4,16 @@ import Foundation
 /// mount, or a cloud-drive folder). Each object is `<objectID>.json` containing
 /// `{"revision": n, "blob": base64}`.
 ///
-/// LIMITATION: the compare-and-swap is atomic only within one process (actor
-/// isolation). Two devices writing the same object through a file-syncing service
-/// (iCloud Drive, Dropbox) at the same moment can still both "win"; those services
-/// then produce conflict copies, which this transport ignores. Use a backend with
-/// real conditional writes for multi-device production use.
+/// Writers sharing the same file system and advisory lock serialize the
+/// revision check and replacement. Independent cloud-drive replicas, older
+/// clients and mounts without shared locks can still produce conflicting writes.
 public actor LocalDirectorySyncTransport: SyncTransport {
+    /// The file was readable but was not a complete sync object. Keep I/O
+    /// failures separate so callers can still report permission and disk errors.
+    public struct InvalidObject: Error, LocalizedError {
+        public var errorDescription: String? { "A file in the sync folder has an invalid format." }
+    }
+
     private struct StoredObject: Codable {
         var revision: Int
         var blob: Data
@@ -25,7 +29,16 @@ public actor LocalDirectorySyncTransport: SyncTransport {
     /// this folder only, and another folder — or this one after the account — starts over.
     nonisolated var place: String { directory.standardizedFileURL.path }
 
+    #if DEBUG
+    // Let an integration fixture change the selected destination while the real
+    // folder request is outstanding. Scoped to the task, with no timing guesses.
+    @TaskLocal public static var beforeListingForCheck: (@Sendable () async -> Void)?
+    #endif
+
     public func listObjects() async throws -> [RemoteObjectInfo] {
+        #if DEBUG
+        if let pause = Self.beforeListingForCheck { await pause() }
+        #endif
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(atPath: directory.path)
             .filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }
@@ -42,18 +55,35 @@ public actor LocalDirectorySyncTransport: SyncTransport {
 
     public func store(objectID: String, revision: Int, data: Data, expectedRevision: Int?) async throws {
         guard (1..<Int.max).contains(revision) else { throw CoreError.corruptData("invalid sync revision") }
-        let current = try load(objectID)
-        guard current?.revision == expectedRevision else {
-            throw CoreError.syncConflict(objectID: objectID, remoteRevision: current?.revision ?? 0)
+        let destination = try url(objectID)
+        let bytes = try JSONCoding.encoder.encode(StoredObject(revision: revision, blob: data))
+        try await FileLock.withFolderWriteLock(in: directory) {
+            let current = try load(objectID)
+            guard current?.revision == expectedRevision else {
+                throw CoreError.syncConflict(objectID: objectID, remoteRevision: current?.revision ?? 0)
+            }
+            try SecureFile.write(bytes, to: destination)
         }
-        try SecureFile.write(JSONCoding.encoder.encode(StoredObject(revision: revision, blob: data)), to: url(objectID))
     }
 
     private func load(_ objectID: String) throws -> StoredObject? {
         let url = try url(objectID)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let object = try JSONCoding.decoder.decode(StoredObject.self, from: SecureFile.read(url))
-        guard (1..<Int.max).contains(object.revision) else { throw CoreError.corruptData("invalid sync revision") }
+        // A failed read must never count as permission to create revision one.
+        let bytes: Data
+        do {
+            bytes = try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        } catch {
+            throw CoreError.io("read \(url.lastPathComponent): \(error)")
+        }
+        let object: StoredObject
+        do {
+            object = try JSONCoding.decoder.decode(StoredObject.self, from: bytes)
+        } catch is DecodingError {
+            throw InvalidObject()
+        }
+        guard (1..<Int.max).contains(object.revision) else { throw InvalidObject() }
         return object
     }
 

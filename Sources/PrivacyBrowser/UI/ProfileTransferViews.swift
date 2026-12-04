@@ -35,12 +35,24 @@ struct RevealSavedFile: View {
     }
 }
 
-/// What a profile export's error means to the person who typed the password.
-private func transferErrorText(_ error: Error) -> String {
+/// Only opening an export can tell us about its header. A failure while writing
+/// the destination may concern the local vault or disk instead.
+func profileImportErrorText(_ error: Error, opening: Bool) -> String {
+    if opening {
+        if error is DecodingError { return L("transfer.error.damaged") }
+        if let file = error as? CocoaError {
+            switch file.code {
+            case .fileReadNoSuchFile, .fileNoSuchFile: return L("transfer.error.missing")
+            case .fileReadNoPermission: return L("transfer.error.access")
+            default: break
+            }
+        }
+    }
     switch error as? CoreError {
     case .authenticationFailed?: return L("transfer.error.password")
-    case .unsupportedFormat?: return L("transfer.error.notExport")
-    // Every other error in the interface's language too (`errorText`), never the core's English.
+    case ProfileTransfer.unrecognizedFile?: return L("transfer.error.notExport")
+    case .unsupportedFormat? where opening: return L("transfer.error.version")
+    case .corruptData? where opening: return L("transfer.error.damaged")
     default: return errorText(error)
     }
 }
@@ -148,7 +160,7 @@ struct ProfileExportView: View {
                 _ = try await model.exportProfile(profile.id, to: url, password: password)
                 saved = url
             } catch {
-                self.error = transferErrorText(error)
+                self.error = errorText(error)
             }
             working = false
         }
@@ -161,6 +173,8 @@ struct ProfileExportView: View {
 struct ProfileImportView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    private enum Field: Hashable { case password, name }
+    @FocusState private var focus: Field?
     @State private var choosingFile = false
     @State private var file: URL?
     @State private var password = ""
@@ -169,6 +183,15 @@ struct ProfileImportView: View {
     @State private var working = false
     @State private var imported: ProfileSummary?
     @State private var error: String?
+    @State private var checkPassword = false
+
+    init() {}
+
+    #if DEBUG
+    init(checking file: URL) {
+        _file = State(initialValue: file)
+    }
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -187,15 +210,27 @@ struct ProfileImportView: View {
                 if file != nil, manifest == nil {
                     SheetField(L("transfer.password")) {
                         SecureField(L("transfer.password"), text: $password, prompt: Text(verbatim: ""))
-                            .lumenField()
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .focused($focus, equals: .password)
+                            .lumenField(error: checkPassword)
+                            .onAppear { focus = .password }
                             .onSubmit(open)
                             .disabled(working)
+                            .onChange(of: password) {
+                                if checkPassword { error = nil }
+                                checkPassword = false
+                            }
                     }
                 }
                 if let manifest {
                     SheetField(L("transfer.import.name")) {
                         TextField(L("transfer.import.name"), text: $name, prompt: Text(verbatim: ""))
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .focused($focus, equals: .name)
                             .lumenField()
+                            .onAppear { focus = .name }
                             .disabled(working || imported != nil)
                     }
                     summary(manifest)
@@ -206,6 +241,10 @@ struct ProfileImportView: View {
                 }
                 if let error {
                     Text(error).foregroundStyle(Theme.danger).font(.lumenSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.importProblem(error)))
+                        #endif
                 }
             }
             .lumenForm()
@@ -221,9 +260,15 @@ struct ProfileImportView: View {
                             .buttonStyle(.lumenPrimary)
                             .keyboardShortcut(.defaultAction)
                             .disabled(working || file == nil || password.isEmpty)
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.importOpen))
+                            #endif
                     } else {
                         Button(L("transfer.import.action"), action: importProfile)
                             .buttonStyle(.lumenPrimary)
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.importConfirm))
+                            #endif
                             .keyboardShortcut(.defaultAction)
                             .disabled(working || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -236,10 +281,14 @@ struct ProfileImportView: View {
             switch result {
             case let .success(url):
                 file = url
+                checkPassword = false
+                password = ""
+                name = ""
                 manifest = nil
                 error = nil
+                focus = .password
             case let .failure(failure):
-                error = errorText(failure)
+                if (failure as? CocoaError)?.code != .userCancelled { error = errorText(failure) }
             }
         }
     }
@@ -286,6 +335,7 @@ struct ProfileImportView: View {
     private func open() {
         guard let file, !password.isEmpty, !working else { return }
         working = true
+        checkPassword = false
         error = nil
         Task {
             do {
@@ -293,9 +343,11 @@ struct ProfileImportView: View {
                 manifest = found
                 name = found.name
             } catch {
-                self.error = transferErrorText(error)
+                checkPassword = (error as? CoreError) == .authenticationFailed
+                self.error = profileImportErrorText(error, opening: true)
             }
             working = false
+            focus = manifest != nil ? .name : (checkPassword ? .password : nil)
         }
     }
 
@@ -308,7 +360,7 @@ struct ProfileImportView: View {
                 imported = try await model.importProfile(from: file, password: password,
                                                          name: name.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch {
-                self.error = transferErrorText(error)
+                self.error = profileImportErrorText(error, opening: false)
             }
             working = false
         }

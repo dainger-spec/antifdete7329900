@@ -29,26 +29,7 @@ enum UpdateDeferral: String {
     case gate
     /// The installer could not be started.
     case installer
-}
-
-/// A download under way: what has come, of how much, since when.
-struct UpdateDownloadProgress: Equatable {
-    var received: Int64
-    var total: Int64
-    var startedAt: Date
-
-    /// 0…1; nil while nothing has come (or the size is not known).
-    var fraction: Double? {
-        guard total > 0, received > 0 else { return nil }
-        return min(1, Double(received) / Double(total))
-    }
-
-    /// Seconds left at the pace so far; nil for the first second, or before anything came.
-    func remaining(at now: Date = Date()) -> TimeInterval? {
-        let elapsed = now.timeIntervalSince(startedAt)
-        guard elapsed >= 1, received > 0, total > received else { return total > 0 && received >= total ? 0 : nil }
-        return Double(total - received) / (Double(received) / elapsed)
-    }
+    case insufficientSpace
 }
 
 /// What came of handing a release to the installer at a quit.
@@ -59,6 +40,7 @@ enum UpdateHandOver: Equatable {
     case blocked(UpdateBlock)
     /// The installer could not be started.
     case failed(String)
+    case insufficientSpace
     /// No release is downloaded and checked.
     case nothingReady
 }
@@ -196,8 +178,7 @@ final class AppUpdater: ObservableObject, Updater {
     /// The release whose download failed last: Try Again downloads it again. Nil after a check
     /// failed, or a download went through.
     private(set) var failedRelease: AppcastItem?
-    private var downloadTask: URLSessionDataTask?
-    private var progressTimer: Timer?
+    private var downloadTask: Task<Void, Error>?
 
     let configuration: Configuration
     private let defaults: UserDefaults
@@ -334,12 +315,23 @@ final class AppUpdater: ObservableObject, Updater {
             try FileManager.default.createDirectory(at: configuration.staging, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             let archive = configuration.staging.appendingPathComponent(name)
-            let downloaded = configuration.staging.appendingPathComponent(Self.archivePrefix + UUID().uuidString + ".zip")
-            try Data().write(to: downloaded, options: .withoutOverwriting)
-            defer { _ = unlink(downloaded.path) }
-            try await fetchArchive(item.url, expected: item.length, to: downloaded)
-            try UpdateVerifier.checkArchive(at: downloaded, item: item, keys: configuration.keys)
-            try SecureFile.replace(archive, with: downloaded)
+            let transfer = UpdateArchiveDownload(item: item)
+            let keys = configuration.keys
+            let task = Task { try await transfer.download(using: Self.session, keys: keys, to: archive) }
+            downloadTask = task
+            downloadProgress = transfer.progress
+            let ticker = Task { [weak self] in
+                while !Task.isCancelled {
+                    self?.downloadProgress = transfer.progress
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+            defer {
+                ticker.cancel()
+                downloadTask = nil
+                downloadProgress = nil
+            }
+            try await task.value
             // The release this one replaces, downloaded and never installed (a newer one came out
             // before a quit), goes: it stayed in the folder for good.
             if let previous = loadStaged(), previous.archive != name { removeArchive(named: previous.archive) }
@@ -347,7 +339,7 @@ final class AppUpdater: ObservableObject, Updater {
             state = .ready(item)
             log.notice("Update downloaded and checked; it installs at the next quit that seals every profile")
         } catch {
-            if (error as? URLError)?.code == .cancelled {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 // Cancel: the release is offered again, nothing is said.
                 log.notice("Update download cancelled")
                 state = .available(item)
@@ -374,35 +366,6 @@ final class AppUpdater: ObservableObject, Updater {
         } else {
             await checkNow()
         }
-    }
-
-    /// The archive, into a temporary file of this app's, with what has come said every fifth of a
-    /// second (`downloadProgress`); its length is checked against the release.
-    private func fetchArchive(_ url: URL, expected length: Int, to file: URL) async throws {
-        var request = URLRequest(url: url)
-        request.httpShouldHandleCookies = false
-        downloadProgress = UpdateDownloadProgress(received: 0, total: Int64(length), startedAt: Date())
-        defer {
-            progressTimer?.invalidate()
-            progressTimer = nil
-            downloadTask = nil
-            downloadProgress = nil
-        }
-        let handle = try FileHandle(forWritingTo: file)
-        defer { try? handle.close() }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let task = Self.session.dataTask(with: request)
-            task.delegate = UpdateArchiveWriter(handle: handle, length: length, completion: continuation)
-            downloadTask = task
-            progressTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self, weak task] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let task, self.downloadProgress != nil else { return }
-                    self.downloadProgress?.received = task.countOfBytesReceived
-                }
-            }
-            task.resume()
-        }
-        try handle.close()
     }
 
     // MARK: Installing
@@ -436,6 +399,7 @@ final class AppUpdater: ObservableObject, Updater {
         } catch {
             log.error("The update's installer did not start: \(error.logKind, privacy: .public)")
             try? FileManager.default.removeItem(at: configuration.staging.appendingPathComponent(UpdateStaging.requestName))
+            if StorageSpace.exhausted(by: error) { return .insufficientSpace }
             return .failed(error.localizedDescription)
         }
     }
@@ -457,6 +421,10 @@ final class AppUpdater: ObservableObject, Updater {
          UpdateProgressTexts.installingKey: L("updates.progress.installing"),
          UpdateProgressTexts.relaunchingKey: L("updates.progress.relaunching"),
          UpdateProgressTexts.cancelKey: L("updates.progress.cancel"),
+         UpdateProgressTexts.unrecordedKey: L("updates.progress.unrecorded"),
+         UpdateProgressTexts.keepCopiesKey: L("updates.progress.keepCopies"),
+         UpdateProgressTexts.freeSpaceKey: L("updates.progress.freeSpace"),
+         UpdateProgressTexts.checkVersionKey: L("updates.progress.checkVersion"),
          UpdateProgressTexts.opensItselfKey: L("updates.progress.opensItself")]
     }
 
@@ -616,6 +584,12 @@ final class AppUpdater: ObservableObject, Updater {
     private static func describe(_ error: Error) -> String {
         if let error = error as? UpdateError { return errorText(error) }
         if let error = error as? UpdateFetchError { return error.description }
+        if let error = error as? UpdateArchiveDownload.Failure {
+            switch error {
+            case .status(let code): return UpdateFetchError.status(code).description
+            case .invalidRange: return L("updates.error.range")
+            }
+        }
         if let error = error as? URLError {
             switch error.code {
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
@@ -644,56 +618,6 @@ private enum UpdateFetchError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .status(let code): return String(format: L("error.update.status"), code)
-        }
-    }
-}
-
-/// URLSession serializes these callbacks. Check the signed length before each disk write,
-/// including when the server omits Content-Length or sends an encoded response.
-private final class UpdateArchiveWriter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let handle: FileHandle
-    private let length: Int
-    private let completion: CheckedContinuation<Void, Error>
-    private var written = 0
-    private var failure: Error?
-
-    init(handle: FileHandle, length: Int, completion: CheckedContinuation<Void, Error>) {
-        self.handle = handle
-        self.length = length
-        self.completion = completion
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            failure = UpdateFetchError.status((response as? HTTPURLResponse)?.statusCode ?? 0)
-            completionHandler(.cancel)
-            return
-        }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard failure == nil else { return }
-        do {
-            guard data.count <= length - written else {
-                throw UpdateError.archiveLength(expected: length, found: written + data.count)
-            }
-            try handle.write(contentsOf: data)
-            written += data.count
-        } catch {
-            failure = error
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let problem = failure ?? error {
-            completion.resume(throwing: problem)
-        } else if written != length {
-            completion.resume(throwing: UpdateError.archiveLength(expected: length, found: written))
-        } else {
-            completion.resume()
         }
     }
 }

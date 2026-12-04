@@ -21,7 +21,7 @@ public struct RemoteObjectInfo: Equatable, Sendable {
 /// Transports in this package:
 /// | Transport                      | Status                                                        |
 /// |--------------------------------|---------------------------------------------------------------|
-/// | `LocalDirectorySyncTransport`  | local-only: a folder (NAS, external disk); CAS within one process |
+/// | `LocalDirectorySyncTransport`  | local-only: a folder (NAS, external disk); CAS across writers sharing the folder lock |
 /// | `HTTPSyncTransport`            | client for docs/SYNC_SERVER_API.md: your own server, or the Lumen account's (`AccountSync`) |
 public protocol SyncTransport: Sendable {
     func listObjects() async throws -> [RemoteObjectInfo]

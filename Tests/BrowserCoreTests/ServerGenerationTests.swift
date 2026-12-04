@@ -473,6 +473,70 @@ final class ServerGenerationTests: XCTestCase {
         XCTAssertEqual(try bookmarks(b, id), ["onlyA", "onlyB", "shared"])
     }
 
+    func testCopyCountsIncludePulledFilesAndDistinguishUnknownFromEmpty() async throws {
+        let first = try newVault("first")
+        let empty = try await sync(first)
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: empty).copies, [:])
+        XCTAssertNil(DeviceSettings.SyncStatus(error: "offline").copies)
+        let id = try first.create(name: "One", configuration: ProfileConfiguration()).id
+        try addBookmark(first, id, "saved")
+        try await sync(first)
+        let remote = try transport(first.vault.vaultID)
+        let vault = try await SyncEngine.bootstrap(transport: remote, root: base.appendingPathComponent("second"), password: "pw")
+        let second = try ProfileRepository(vault: vault)
+        let received = try await sync(second)
+        XCTAssertEqual(received.copies["config"], .init(local: 1, confirmed: 1))
+        XCTAssertEqual(received.copies["bookmarks"], .init(local: 1, confirmed: 1))
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(report: received), for: .account)
+        try settings.save(to: vault)
+        settings = try DeviceSettings.load(from: vault)
+        XCTAssertEqual(settings.lastSync?.copies, received.copies)
+        settings.syncTarget = .folder(bookmark: Data(), path: "/different")
+        XCTAssertNil(settings.lastSync?.copies)
+    }
+
+    /// After retention removes the cloud vault, the Mac must still open offline.
+    /// On renewal, recreate the remote copy without rewriting the local profile.
+    func testOfflineReopenAndRenewalAfterCloudRetention() async throws {
+        let original = try newVault("offline")
+        var configuration = ProfileConfiguration()
+        configuration.notes = "First paragraph\n\nSecond paragraph"
+        let id = try original.create(name: "Local", configuration: configuration).id
+        try addBookmark(original, id, "saved")
+        let localOnly = original.safariHomeArchiveURL(for: id)
+        try Data("local archive fixture".utf8).write(to: localOnly)
+        try await sync(original)
+        let directory = original.directory(for: id)
+        func files() throws -> [String: Data] {
+            var result: [String: Data] = [:]
+            for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+                    result[file.lastPathComponent] = try Data(contentsOf: file)
+                }
+            }
+            return result
+        }
+        let before = try files()
+        XCTAssertNotNil(before[localOnly.lastPathComponent])
+        GenerationStubServer.deleteAll()
+        let count = GenerationStubServer.requests.count
+        let reopened = try ProfileRepository(vault: MasterVault.unlock(in: base.appendingPathComponent("offline"), password: "pw"))
+        XCTAssertEqual(try reopened.loadConfiguration(id).notes, configuration.notes)
+        XCTAssertEqual(try bookmarks(reopened, id), ["saved"])
+        XCTAssertEqual(GenerationStubServer.requests.count, count)
+        XCTAssertEqual(try files(), before)
+
+        let report = try await sync(reopened)
+        XCTAssertTrue(report.startedOver)
+        XCTAssertTrue(report.deletedProfileIDs.isEmpty)
+        XCTAssertEqual(try files(), before)
+        let restored = try await joined("restored", to: reopened.vault.vaultID)
+        XCTAssertEqual(try restored.loadConfiguration(id).notes, configuration.notes)
+        XCTAssertEqual(try bookmarks(restored, id), ["saved"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restored.safariHomeArchiveURL(for: id).path))
+    }
+
     /// 3. Two Macs make the vault again at once, both with `none`: one gets 201, the other 409 and
     /// writes nothing more; its next run merges.
     func testTwoMacsMakingTheVaultAgainAtOnceEndWithEverything() async throws {
@@ -637,6 +701,9 @@ final class ServerGenerationTests: XCTestCase {
         let report = try await sync(a)
         XCTAssertEqual(report.deferredOverQuota, ["profile/\(one.uuidString)/bookmarks"])
         XCTAssertEqual(report.deferredTooLarge, ["profile/\(one.uuidString)/history"])
+        XCTAssertEqual(report.copies["config"], .init(local: 2, confirmed: 2))
+        XCTAssertEqual(report.copies["bookmarks"], .init(local: 2, confirmed: 1))
+        XCTAssertEqual(report.copies["history"], .init(local: 1, confirmed: 0))
         XCTAssertEqual(report.tooLargeByProfile.map(\.profileID), [one], "the app names the profile")
         XCTAssertEqual(report.tooLargeByProfile.first?.files, ["history.bin"])
         XCTAssertTrue(report.deferred.contains("profile/\(one.uuidString)/bookmarks"))
@@ -649,6 +716,11 @@ final class ServerGenerationTests: XCTestCase {
         XCTAssertTrue(next.pushed.contains("profile/\(one.uuidString)/bookmarks"), "\(next.pushed)")
         XCTAssertTrue(next.pushed.contains("profile/\(one.uuidString)/history"), "\(next.pushed)")
         XCTAssertTrue(next.deferredOverQuota.isEmpty)
+        XCTAssertEqual(next.copies["bookmarks"], .init(local: 2, confirmed: 2))
+        XCTAssertEqual(next.copies["history"], .init(local: 1, confirmed: 1))
+        let unchanged = try await sync(a)
+        XCTAssertTrue(unchanged.pushed.isEmpty)
+        XCTAssertEqual(unchanged.copies, next.copies, "unchanged files still have matching copies")
     }
 
     /// The camera's image and video are in the profile's settings, which sync as one object, and the

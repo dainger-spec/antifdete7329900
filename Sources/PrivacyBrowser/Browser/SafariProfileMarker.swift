@@ -69,6 +69,7 @@ enum SafariProfileMarker {
     }
 
     private static func whereItExits(_ session: BrowserSession) -> ProfileExit {
+        if session.configuration.checkPrivateRelayAtLaunch { return .privateRelay }
         guard let endpoint = session.safariConnection?.endpoint ?? session.configuration.proxy?.displayAddress else { return .direct }
         return .proxy(endpoint: endpoint, countryCode: session.exitLocation?.countryCode)
     }

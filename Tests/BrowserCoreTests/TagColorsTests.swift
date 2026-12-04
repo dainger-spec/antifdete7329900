@@ -128,6 +128,60 @@ final class TagColorsTests: XCTestCase {
         XCTAssertEqual(try TagColors.load(from: vault), next)
     }
 
+    func testEditingOneChoiceKeepsAnUnreadableFileAndCanRemoveThatChoice() throws {
+        let vault = try MasterVault.create(in: root, password: "pw", iterations: 1_000)
+        let url = root.appendingPathComponent("labels.bin")
+        let damaged = Data("damaged".utf8)
+        try SecureFile.write(damaged, to: url)
+        let first = try TagColors.edit(2, for: "One", in: vault)
+        XCTAssertEqual(first.color(of: "one"), 2)
+        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("unreadable")), damaged)
+        let next = try TagColors.edit(nil, for: "one", in: vault)
+        XCTAssertNil(next.color(of: "One"))
+        XCTAssertNotNil(try TagColors.load(from: vault).choices["one"])
+    }
+
+    #if DEBUG
+    func testEditReappliesOnlyItsChoiceWhenAnotherWriterWinsDuringEncoding() throws {
+        let vault = try MasterVault.create(in: root, password: "pw", iterations: 1_000)
+        let result = try SecureFile.$observeWrite.withValue({ url, step in
+            guard url.lastPathComponent == "labels.bin", step == .prepared,
+                  !FileManager.default.fileExists(atPath: url.path) else { return }
+            do {
+                try SecureFile.$observeWrite.withValue(nil) {
+                    _ = try TagColors.edit(4, for: "other", in: vault)
+                }
+            } catch { XCTFail("\(error)") }
+        }) {
+            try TagColors.edit(1, for: "mine", in: vault)
+        }
+        XCTAssertEqual(result.color(of: "mine"), 1)
+        XCTAssertEqual(result.color(of: "other"), 4)
+        XCTAssertEqual(try TagColors.load(from: vault).choices.mapValues(\.color), result.choices.mapValues(\.color))
+    }
+
+    func testRepeatedLabelChangesLeaveTheLastWriterIntact() throws {
+        let vault = try MasterVault.create(in: root, password: "pw", iterations: 1_000)
+        try SecureFile.$observeWrite.withValue({ url, step in
+            guard url.lastPathComponent == "labels.bin", step == .prepared else { return }
+            do {
+                try SecureFile.$observeWrite.withValue(nil) {
+                    var other = TagColors()
+                    other.set(5, for: "other")
+                    try other.save(to: vault)
+                }
+            } catch { XCTFail("\(error)") }
+        }) {
+            XCTAssertThrowsError(try TagColors.edit(1, for: "mine", in: vault)) {
+                XCTAssertTrue($0 is TagColors.EditConflict)
+            }
+        }
+        let kept = try TagColors.load(from: vault)
+        XCTAssertNil(kept.color(of: "mine"))
+        XCTAssertEqual(kept.color(of: "other"), 5)
+    }
+    #endif
+
     func testANewerVersionsCopyIsRefusedAndNotWrittenOver() throws {
         let vault = try MasterVault.create(in: root, password: "pw", iterations: 1_000)
         let file = root.appendingPathComponent("labels.bin")
@@ -138,6 +192,9 @@ final class TagColorsTests: XCTestCase {
             guard case CoreError.newerFormat = error else { return XCTFail("\(error)") }
         }
         XCTAssertThrowsError(try TagColors().save(to: vault))
+        XCTAssertThrowsError(try TagColors.edit(2, for: "one", in: vault)) { error in
+            guard case CoreError.newerFormat = error else { return XCTFail("\(error)") }
+        }
         XCTAssertEqual(try Data(contentsOf: file), newer)
     }
 

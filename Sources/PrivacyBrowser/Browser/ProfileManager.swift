@@ -1,4 +1,5 @@
 import BrowserCore
+import ProjectWindows
 import CryptoKit
 import Foundation
 import os
@@ -121,6 +122,10 @@ final class ProfileManager: ObservableObject {
     var refusesFailingProxy: () -> Bool = { false }
     var onProxyLaunchRefused: ((UUID, ProxySettings, ProxyDiagnosis) -> Void)?
 
+    /// The manager owns the proxy list. Each profile can ask for its own saved timing.
+    var lastProxyTiming: ((ProxySettings) -> ProxyTiming?)?
+    var requestProxyTiming: (() -> Void)?
+
     /// A profile that was started has a proxy that does not work, and the probe says how
     /// (`diagnoseProxy`): it would load no page — fail-closed — and this is what says why.
     var onProxyProblem: ((UUID, ProxySettings, ProxyDiagnosis) -> Void)?
@@ -149,8 +154,12 @@ final class ProfileManager: ObservableObject {
     private var children: [UUID: ProfileProcess] = [:]
     private var homeAccess: [UUID: SafariHomeAccess] = [:]
     /// The profiles whose own process has said its window is up (`.running`), and who waits for that.
+    #if DEBUG
+    private(set) var reportedSafariWindow: [UUID: Bool] = [:]
+    #endif
     private var windowsUp: Set<UUID> = []
-    private var windowWaiters: [UUID: [CheckedContinuation<Bool, Never>]] = [:]
+    private let windowWaiters = ProfileWindowWaiters()
+    var onWindowResult: ((UUID, Bool) -> Void)?
     /// Profile keys are held only while the profile runs (needed to seal on stop).
     private var keys: [UUID: SymmetricKey] = [:]
     /// The password vault a launch opened, until its session holds it (`passwordVault(for:)`).
@@ -317,18 +326,12 @@ final class ProfileManager: ObservableObject {
     func waitForWindow(_ id: UUID, seconds: Double) async -> Bool {
         guard children[id] != nil else { return sessions[id] != nil }
         if windowsUp.contains(id) { return true }
-        return await withCheckedContinuation { continuation in
-            windowWaiters[id, default: []].append(continuation)
-            // Held until then, so that a wait always ends.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                self.resumeWindowWaiters(of: id, up: false)
-            }
-        }
+        return await windowWaiters.wait(for: id, seconds: seconds)
     }
 
     private func resumeWindowWaiters(of id: UUID, up: Bool) {
-        for waiter in windowWaiters.removeValue(forKey: id) ?? [] { waiter.resume(returning: up) }
+        windowWaiters.finish(id, up: up)
+        onWindowResult?(id, up)
     }
 
     // MARK: Launch
@@ -338,22 +341,9 @@ final class ProfileManager: ObservableObject {
     /// not asked; nothing is navigated.
     func launch(_ id: UUID, openingWindow: Bool = true, forExport: Bool = false) async throws {
         guard !isShuttingDown else { return }
+        try repository.recoverInterruptedRestore(for: id)
         if sessions[id] == nil, children[id] == nil { proxyLocationUnknown.remove(id) }
-        if let session = sessions[id] {
-            // A profile that is only being warmed up has no window yet: a launch now gives it one.
-            if !session.hasVisibleWindow, openingWindow {
-                let tabs = restorableTabs(of: id, session.configuration)
-                session.openFirstWindows(restoring: tabs)
-                presentCookieRecovery(id)
-            }
-            session.bringToFront()
-            return
-        }
-        if let child = children[id] {
-            child.send(.activate)
-            child.bringToFront()
-            return
-        }
+        if focusIfRunning(id, openingWindow: openingWindow) { return }
         guard !busyProfileIDs.contains(id) else { return }
         if !forExport, let refusal = launchGate?(id) { throw refusal }
         busyProfileIDs.insert(id)
@@ -610,6 +600,15 @@ final class ProfileManager: ObservableObject {
             Task { @MainActor in await self?.stopReportingErrors(id) }
         }
         // A profile in this process keeps its relay until it stops (`stop`).
+        session.startSavingTabs(createdAt: summary.createdAt, writer: OpenTabsAutosave(
+            write: { [repository] tabs in
+                if tabs.windows.isEmpty { try repository.removeOpenTabs(for: id) }
+                else { try repository.saveOpenTabs(tabs, for: id) }
+            },
+            failed: { [log] error in
+                log.error("The open tabs of \(id.uuidString, privacy: .public) could not be kept: \(error.logKind, privacy: .public)")
+            }
+        ))
         sessions[id] = session
         // Before any web view of this process exists: in a profile's own process every web view is
         // built with this session's data store, which is what carries its proxy (ProfileNetworkGuard).
@@ -635,6 +634,13 @@ final class ProfileManager: ObservableObject {
             }
             info.onLocationChange = { [weak session] location in session?.exitLocation = location }
             if let found = lookup?.location { info.received(found, latency: lookup?.latency) }
+            if let proxy = stored.proxy, proxy.localRelay == nil {
+                info.requestProxyTiming = { [weak self, weak info] in
+                    guard let self else { return }
+                    if let requestProxyTiming = self.requestProxyTiming { requestProxyTiming() }
+                    else { info?.proxyTiming = self.lastProxyTiming?(proxy) }
+                }
+            }
             session.safariConnection = info
         }
         session.exitLocation = lookup?.location ?? stored.rememberedProxyLocation
@@ -743,12 +749,20 @@ final class ProfileManager: ObservableObject {
             switch event {
             case .error(let message):
                 self.onError?(message)
+            case .requestProxyTiming:
+                guard self.children[id] === child else { break }
+                // Look up only the proxy this window launched with. Send just the
+                // timestamp and duration, even when the list contains other profiles.
+                child.send(.lastProxyTiming(stored.proxy.flatMap { self.lastProxyTiming?($0) }))
             case .running(let hostsSafariChrome):
                 // A process stopped meanwhile says it too, as its launch returns into its quit.
                 guard self.children[id] === child else { break }
                 if hostsSafariChrome, let location = launchMeasurement?.location {
                     child.send(.connectionMeasurement(location, latency: launchMeasurement?.latency))
                 }
+                #if DEBUG
+                self.reportedSafariWindow[id] = hostsSafariChrome
+                #endif
                 self.windowsUp.insert(id)
                 self.resumeWindowWaiters(of: id, up: true)
                 self.onProfileRunning?(id, hostsSafariChrome)
@@ -816,6 +830,9 @@ final class ProfileManager: ObservableObject {
                 self.onSweep?(id, line)
             case .historyLook(let look):
                 self.onHistoryLook?(id, look)
+            case .placement(let request, let placement):
+                guard self.children[id] === child else { break }
+                self.onPlacement?(id, request, placement)
             case .windowLook(let look):
                 self.onWindowLook?(id, look)
             }
@@ -1170,24 +1187,6 @@ final class ProfileManager: ObservableObject {
         } catch {
             log.error("The open tabs of \(id.uuidString, privacy: .public) could not be read: \(error.logKind, privacy: .public)")
             return nil
-        }
-    }
-
-    /// What a stopping profile leaves open is kept for its next start; with the setting off, or a
-    /// profile that keeps none, what was kept is forgotten. A run without a window of the user's (a
-    /// warm-up) leaves what was kept as it was.
-    /// An observed window with only a start page means the previous tabs have all been closed.
-    private func rememberOpenTabs(of id: UUID, _ tabs: OpenTabs?, configuration: ProfileConfiguration) {
-        do {
-            if !keepsOpenTabs(configuration, of: id) {
-                try repository.removeOpenTabs(for: id)
-            } else if let tabs, !tabs.windows.isEmpty {
-                try repository.saveOpenTabs(tabs, for: id)
-            } else if tabs != nil {
-                try repository.removeOpenTabs(for: id)
-            }
-        } catch {
-            log.error("The open tabs of \(id.uuidString, privacy: .public) could not be kept: \(error.logKind, privacy: .public)")
         }
     }
 
@@ -1561,6 +1560,48 @@ final class ProfileManager: ObservableObject {
     /// The process a profile runs in, when it runs in one of its own.
     func processIdentifier(of id: UUID) -> Int32? { children[id]?.processIdentifier }
 
+    var onPlacement: ((UUID, UUID, ProjectWindow?) -> Void)?
+
+    func capturePlacement(_ id: UUID, request: UUID) {
+        if let child = children[id] { child.send(.capturePlacement(request)) }
+        else { onPlacement?(id, request, sessions[id]?.frontmostWindow?.window?.projectPlacement) }
+    }
+
+    func restorePlacement(_ id: UUID, _ placement: ProjectWindow) {
+        if let child = children[id] { child.send(.restorePlacement(placement)) }
+        else { sessions[id]?.frontmostWindow?.window?.restoreProjectPlacement(placement) }
+    }
+
+    func hasReportedWindow(_ id: UUID) -> Bool {
+        windowsUp.contains(id) || sessions[id]?.hasVisibleWindow == true
+    }
+
+    /// A palette command can outlive a row. Never relaunch a profile that
+    /// stopped while the user was choosing its window.
+    func showRunningProfile(_ id: UUID) {
+        guard !isShuttingDown, !busyProfileIDs.contains(id) else { return }
+        _ = focusIfRunning(id, openingWindow: true)
+    }
+
+    private func focusIfRunning(_ id: UUID, openingWindow: Bool) -> Bool {
+        if let session = sessions[id] {
+            // A profile that is only being warmed up has no window yet: a launch now gives it one.
+            if !session.hasVisibleWindow, openingWindow {
+                let tabs = restorableTabs(of: id, session.configuration)
+                session.openFirstWindows(restoring: tabs)
+                presentCookieRecovery(id)
+            }
+            session.bringToFront()
+            return true
+        }
+        if let child = children[id] {
+            child.send(.activate)
+            child.bringToFront()
+            return true
+        }
+        return false
+    }
+
     /// Opens another window in an already running profile.
     func openNewWindow(_ id: UUID) {
         if let child = children[id] {
@@ -1705,7 +1746,9 @@ final class ProfileManager: ObservableObject {
         cookieSnapshots.stopWatching(id)
         session.shutDown()
         LocalRelays.stop(owner: id)
-        rememberOpenTabs(of: id, session.lastOpenTabs, configuration: session.configuration)
+        if !(await session.finishSavingTabs()) {
+            onError?(L("tabs.saveFailed"))
+        }
         // `session` is now the last reference; it is released when this scope ends, but its
         // data store reference was already dropped in shutDown().
         if !ephemeral, let key {
@@ -2338,11 +2381,22 @@ final class ProfileManager: ObservableObject {
     /// profile whose process ended without the manager sealing it (the manager itself crashed, or
     /// was killed, while the profile ran). Run after unlock.
     func recoverUnsealedProfiles() async {
-        for summary in repository.list() where !isRunning(summary.id) && !busyProfileIDs.contains(summary.id) {
+        guard !isShuttingDown else { return }
+        let profiles = repository.list()
+        // Share directory discovery between consecutive checks. After yielding
+        // to another operation, the set of stores on disk may have changed.
+        var stores: Set<UUID>?
+        for summary in profiles where !isRunning(summary.id) && !busyProfileIDs.contains(summary.id) {
             guard !isShuttingDown else { break }
             let folder = repository.directory(for: summary.id)
             let hasHome = ["home", "home.noindex"].contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
-            guard hasHome || !WebDataStoreVault.discoverDirectories(for: summary.id).isEmpty else { continue }
+            if !hasHome {
+                if stores == nil {
+                    stores = WebDataStoreVault.layout.storesPresent(in: Set(profiles.map(\.id)))
+                }
+                guard stores?.contains(summary.id) == true else { continue }
+            }
+            stores = nil
             if !(await recoverIfFree(summary)) { sealHomeWhenFree(summary) }
         }
     }

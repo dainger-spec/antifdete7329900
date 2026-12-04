@@ -20,22 +20,31 @@ struct CommandPaletteView: View {
         /// typed are really in this text — a single setting (`SettingsSearch.paletteCommands`):
         /// fifty of them would bury the list, and letters in order are found in any of their names.
         var foundBy: String?
+        /// When typing a profile name, raise the action that opens it above
+        /// shorter, incidental matches such as Stop, Edit or Unpin.
+        var opensProfileNamed: String?
+        /// An exact title should beat another item with the same words in a different order.
+        var preferExactTitle = false
+        /// Tags use an explicit # so they do not displace ordinary profile actions.
+        var requiredPrefix: String?
+        /// Alternative terms are searchable without cluttering the row.
+        var aliases: String?
         var run: () -> Void
     }
 
     let commands: [Command]
+    let findingField: Bool
     var onClose: () -> Void = {}
     @State private var query: String
-    @State private var selected = 0
-    @FocusState private var searching: Bool
     /// The app's model, where the palette is the app's own and not a picture of it (`AppPalette`).
     @Environment(\.appModelForCommands) private var appModel
     @Environment(\.openSettings) private var openSettings
 
     static let size = CGSize(width: 560, height: 420)
 
-    init(commands: [Command], onClose: @escaping () -> Void = {}, query: String = "") {
+    init(commands: [Command], findingField: Bool = false, onClose: @escaping () -> Void = {}, query: String = "") {
         self.commands = commands
+        self.findingField = findingField
         self.onClose = onClose
         _query = State(initialValue: query)
     }
@@ -43,49 +52,106 @@ struct CommandPaletteView: View {
     /// What it was given, and the app's own commands with it: their keys, Check for Updates, every
     /// single setting.
     private var offered: [Command] {
-        guard let appModel else { return commands }
+        guard !findingField, let appModel else { return commands }
         let open = openSettings
         return AppPalette.completed(commands, model: appModel, openSettings: { open() })
     }
 
-    var results: [Command] { Self.rank(offered, query: query) }
+    var results: [Command] {
+        if findingField { return Self.matchFields(commands, query: query) }
+        return Self.rank(offered, query: query)
+    }
+
+    // Field names are short. Require actual words or stems so an unrelated
+    // sequence of letters in several aliases cannot look like a setting.
+    private static func matchFields(_ fields: [Command], query: String) -> [Command] {
+        guard !TextSearch.words(query).isEmpty else { return fields }
+        return fields.enumerated().compactMap { index, field -> (Int, Int, Command)? in
+            let label = field.title + " " + (field.detail ?? "")
+            guard let score = TextSearch.score(query, in: label + " " + (field.aliases ?? "")) else { return nil }
+            let direct = TextSearch.score(query, in: field.title) != nil
+            return (score + (direct ? 100 : 0), index, field)
+        }
+        .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
+        .map(\.2)
+    }
 
     /// The commands that match `query`, best first; for none, all of them by group, in their order.
     static func rank(_ commands: [Command], query: String) -> [Command] {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else {
             return commands.enumerated()
-                .filter { $0.element.foundBy == nil }
+                .filter { $0.element.foundBy == nil && $0.element.requiredPrefix == nil }
                 .sorted { ($0.element.group.rawValue, $0.offset) < ($1.element.group.rawValue, $1.offset) }
                 .map(\.element)
         }
         return commands.enumerated()
-            .compactMap { index, command -> (Int, Int, Command)? in
+            .compactMap { index, command -> (Bool, Int, Int, Command)? in
+                if let prefix = command.requiredPrefix, !text.hasPrefix(prefix) { return nil }
                 if let words = command.foundBy, !TextSearch.finds(text, in: words) { return nil }
-                guard let score = CommandSearch.score(text, command.title + " " + (command.detail ?? "")) else { return nil }
-                return (score, index, command)
+                let label = command.title + " " + (command.detail ?? "")
+                guard let score = CommandSearch.score(text, label) else { return nil }
+                let name = command.opensProfileNamed
+                let exactName = command.preferExactTitle ? command.title : name
+                let exact = exactName?.caseInsensitiveCompare(text) == .orderedSame
+                let code = text.hasPrefix("#") && command.detail?.localizedCaseInsensitiveContains(text) == true
+                let opens = name != nil && (name?.localizedCaseInsensitiveContains(text) == true || code)
+                return (exact, score + (opens ? 100 : 0), index, command)
             }
-            .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
-            .map(\.2)
+            .sorted {
+                if $0.0 != $1.0 { return $0.0 }
+                return $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2
+            }
+            .map(\.3)
     }
 
     var body: some View {
-        let shown = results
-        let grouped = query.trimmingCharacters(in: .whitespaces).isEmpty
+        PaletteResults(shown: results, findingField: findingField, query: $query, onClose: onClose)
+    }
+}
+
+/// Moving the highlight should not rank every command again. Keep the selected
+/// identity across live model updates so Return cannot follow a different row.
+private struct PaletteResults: View {
+    typealias Command = CommandPaletteView.Command
+    let shown: [Command]
+    let findingField: Bool
+    @Binding var query: String
+    let onClose: () -> Void
+    @State private var selectedID: String?
+    @FocusState private var searching: Bool
+
+    private var selected: Int {
+        guard let selectedID else { return 0 }
+        return shown.firstIndex { $0.id == selectedID } ?? -1
+    }
+
+    private func move(_ offset: Int) {
+        guard !shown.isEmpty else { return }
+        selectedID = shown[min(max(0, selected + offset), shown.count - 1)].id
+    }
+
+    var body: some View {
+        let selected = self.selected
+        let prompt = L(findingField ? "editor.find.prompt" : "palette.search")
+        let grouped = !findingField && query.trimmingCharacters(in: .whitespaces).isEmpty
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.textTertiary)
-                TextField(L("palette.search"), text: $query, prompt: Text(L("palette.search")))
+                TextField(prompt, text: $query, prompt: Text(prompt))
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.paletteSearch))
+                    #endif
                     .textFieldStyle(.plain)
                     .font(.system(size: 16))
                     .focused($searching)
                     .onSubmit { run(shown) }
                     .onKeyPress(.downArrow) {
-                        selected = min(selected + 1, max(shown.count - 1, 0))
+                        move(1)
                         return .handled
                     }
                     .onKeyPress(.upArrow) {
-                        selected = max(selected - 1, 0)
+                        move(-1)
                         return .handled
                     }
                 KeyCap(keys: "esc", small: true) // l10n: not text
@@ -106,16 +172,21 @@ struct CommandPaletteView: View {
                                     .accessibilityAddTraits(.isHeader)
                             }
                             row(command, selected: index == selected)
-                                .id(index)
-                                .onTapGesture {
-                                    selected = index
-                                    run(shown)
-                                }
+                                #if DEBUG
+                                .background(SettingsFlowCheck.mark(.paletteRow(command.id)))
+                                #endif
+                                .id(command.id)
+                                .onTapGesture { perform(command) }
                         }
                     }
                     .padding(8)
                 }
-                .onChange(of: selected) { _, index in scroller.scrollTo(index) }
+                .onChange(of: selected) { _, index in
+                    if shown.indices.contains(index) { scroller.scrollTo(shown[index].id) }
+                }
+                .onChange(of: query) {
+                    if let first = shown.first { scroller.scrollTo(first.id, anchor: .top) }
+                }
                 .overlay {
                     if shown.isEmpty {
                         Text(L("palette.nothing"))
@@ -127,18 +198,18 @@ struct CommandPaletteView: View {
             Rectangle().fill(Theme.divider).frame(height: 1)
             HStack(spacing: 14) {
                 hint("↑↓", L("palette.hint.choose")) // l10n: not text
-                hint("↵", L("palette.hint.run")) // l10n: not text
+                hint("↵", L(findingField ? "editor.find.go" : "palette.hint.run")) // l10n: not text
                 hint("esc", L("palette.hint.close")) // l10n: not text
                 Spacer()
             }
             .padding(.horizontal, 16)
             .frame(height: 34)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(L("palette.hint"))
+            .accessibilityLabel(L(findingField ? "editor.find.hint" : "palette.hint"))
         }
-        .sheetFrame(width: Self.size.width, height: Self.size.height)
+        .sheetFrame(width: CommandPaletteView.size.width, height: CommandPaletteView.size.height)
         .background(Theme.raised)
-        .onChange(of: query) { _, _ in selected = 0 }
+        .onChange(of: query) { _, _ in selectedID = nil }
         .onAppear { searching = true }
         .onExitCommand(perform: onClose)
     }
@@ -188,11 +259,16 @@ struct CommandPaletteView: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { perform(command) }
     }
 
     private func run(_ shown: [Command]) {
+        let selected = self.selected
         guard shown.indices.contains(selected) else { return }
-        let command = shown[selected]
+        perform(shown[selected])
+    }
+
+    private func perform(_ command: Command) {
         onClose()
         // After the palette has gone: what the command opens may be a sheet of its own.
         DispatchQueue.main.async { command.run() }

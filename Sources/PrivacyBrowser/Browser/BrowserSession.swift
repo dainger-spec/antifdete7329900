@@ -385,24 +385,81 @@ final class BrowserSession {
     /// Startup → restore tabs), window by window with the tab that was shown; without them, one
     /// window on the start page.
     func openFirstWindows(restoring tabs: OpenTabs?) {
+        tabWriter?.opening(tabs)
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["LUMEN_WATCH_FIRST_TABS"] == "1" {
+            FirstTabPresentation.watch()
+        }
+        #endif
         let startURL = configuration.effectiveStartURL
         if SafariChromeHost.open(session: self, url: startURL, restoring: tabs) { return }
         guard let tabs, !tabs.windows.isEmpty else {
             openWindow(url: startURL)
             return
         }
-        for window in tabs.windows {
+        // The first saved window was nearest the front. Place the others
+        // behind it without briefly giving each one the keyboard.
+        var previous: NSWindow?
+        for saved in tabs.windows {
             let controller = BrowserWindowController(session: self)
             windows.append(controller)
-            controller.showWindow(nil)
-            for url in window.tabs { controller.addTab(url: url, select: false, afterSelected: false) }
-            controller.selectTab(at: window.selected)
+            controller.restoreTabs(saved)
+            if let previous, previous.isVisible, let window = controller.window {
+                window.order(.below, relativeTo: previous.windowNumber)
+            } else {
+                controller.showWindow(nil)
+            }
+            previous = controller.window
+            #if DEBUG
+            FirstTabPresentation.shown(controller.window)
+            #endif
         }
     }
 
     /// The windows as the profile left them, for its next start: the last one the user closed, or
-    /// every one open when the profile was stopped. Nil while none was closed.
+    /// every one open when the profile was stopped. Nil until a window was read.
     private(set) var lastOpenTabs: OpenTabs?
+
+    private var tabWriter: OpenTabsAutosave?
+    private var createdAtForTabs: Date?
+
+    func startSavingTabs(createdAt: Date, writer: OpenTabsAutosave) {
+        createdAtForTabs = createdAt
+        tabWriter = writer
+    }
+
+    var keepsTabs: Bool {
+        guard !configuration.ephemeral, configuration.historyEnabled, let createdAtForTabs else { return false }
+        return BrowsingPreferences.current.restoresSession(createdAt: createdAtForTabs)
+    }
+
+    /// A warm-up has no user windows. Never turn an absent window into an
+    /// instruction to forget a previous run's tabs.
+    func requestTabSave() {
+        guard !isClosing, keepsTabs else { return }
+        tabWriter?.request { [weak self] in
+            guard let self, !self.isClosing, self.keepsTabs else { return nil }
+            if self.hasVisibleWindow { return self.ownWindowTabs() }
+            guard ProfileNetworkGuard.session === self else { return nil }
+            return SafariTabs.note()
+        }
+    }
+
+    func finishSavingTabs() async -> Bool {
+        defer { tabWriter = nil }
+        return await tabWriter?.finish(with: keepsTabs ? lastOpenTabs : OpenTabs(windows: [])) ?? true
+    }
+
+    private func ownWindowTabs() -> OpenTabs? {
+        // AppKit can omit minimized or hidden windows. Preserve their relative
+        // order behind the known windows. A closing controller has torn down
+        // its tabs but can still be in the array until the next run-loop turn.
+        let owned = windows.filter { !$0.isForWarmUp && $0.closedTabs == nil }
+        let ordered = orderedUserWindows.filter { $0.closedTabs == nil }
+        let shown = ordered + owned.filter { !ordered.contains($0) }
+        guard !shown.isEmpty else { return nil }
+        return OpenTabs(windows: shown.map(\.openTabs))
+    }
 
     /// In Safari's window the tabs are Safari's, read as they stand (`SafariTabs`): what its
     /// windows hold now is what the profile leaves open, should it stop now.
@@ -466,12 +523,15 @@ final class BrowserSession {
         }
     }
 
+    private var orderedUserWindows: [BrowserWindowController] {
+        NSApp.orderedWindows.compactMap { $0.windowController as? BrowserWindowController }
+            .filter { !$0.isForWarmUp && windows.contains($0) }
+    }
+
     /// The profile's window nearest the front. Never the warm-up's own window, which the user
     /// cannot see: a new tab, or bringing the profile forward, has no business going there.
     var frontmostWindow: BrowserWindowController? {
-        let shown = windows.filter { !$0.isForWarmUp }
-        let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? BrowserWindowController }
-        return ordered.first { controller in shown.contains { $0 === controller } } ?? shown.last
+        orderedUserWindows.first ?? windows.last { !$0.isForWarmUp }
     }
 
     /// The window `tab` is in, the warm-up's own included.
@@ -495,14 +555,24 @@ final class BrowserSession {
         // The warm-up's own window is none of the user's: its closing is not the profile's last
         // window closing, and a profile that is only being warmed up has not lost a window at all.
         // (Without this, a warm-up ending would have quit a profile the user was browsing in.)
-        guard !isClosing, !controller.isForWarmUp, !hasVisibleWindow else { return }
+        guard !isClosing, !controller.isForWarmUp else { return }
+        if hasVisibleWindow { requestTabSave(); return }
         // The last window: what the profile leaves open is what it had in it.
         if let closed = controller.closedTabs { lastOpenTabs = OpenTabs(windows: [closed]) }
         onAllWindowsClosed?()
     }
 
+    var projectWindow: NSWindow? {
+        (NSApp.orderedWindows + NSApp.windows).first {
+            ($0.isVisible || $0.isMiniaturized) && SafariChromeHost.isBrowserWindow($0)
+                && !SafariChromeHost.isAutomationWindow($0)
+        } ?? frontmostWindow?.window
+    }
+
     func bringToFront() {
-        frontmostWindow?.window?.makeKeyAndOrderFront(nil)
+        let window = frontmostWindow?.window
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -539,10 +609,9 @@ final class BrowserSession {
         // Snapshot and clear first so any re-entrant `windowDidClose` sees an empty list.
         // `tearDown()` nils each window's delegate, so `close()` here never calls back into us.
         let toClose = windows
+        if let tabs = ownWindowTabs() { lastOpenTabs = tabs }
+        else if let closed = toClose.compactMap(\.closedTabs).last { lastOpenTabs = OpenTabs(windows: [closed]) }
         windows.removeAll()
-        // Stopped with windows open: what the profile leaves open is all of them.
-        let shown = toClose.filter { !$0.isForWarmUp }
-        if !shown.isEmpty { lastOpenTabs = OpenTabs(windows: shown.map(\.openTabs)) }
         libraryWin?.window?.delegate = nil
         libraryWin?.close()
         for controller in toClose {
@@ -667,4 +736,35 @@ enum WebKitFeatures {
         }
         return byKey
     }()
+}
+
+/// Starting WebKit processes takes variable time. Even when the visible request
+/// is submitted first, a background process can overtake it on a large restore.
+/// Wait for a committed page, with a deadline so an unavailable site cannot
+/// stall the strip. Explicit selections and presentation never wait here.
+@MainActor
+final class RestoredPagePacing {
+    private weak var first: WKWebView?
+    private let deadline: ContinuousClock.Instant
+
+    init(first: WKWebView?, maximumWait: Duration = .seconds(1)) {
+        self.first = first
+        deadline = ContinuousClock.now.advanced(by: maximumWait)
+        #if DEBUG
+        FirstTabPresentation.mark("foregroundSubmitted")
+        #endif
+    }
+
+    func allowsBackground<S: Sequence>(_ pages: S) -> Bool where S.Element == WKWebView {
+        if let first {
+            let committed = (first.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) == true
+            guard committed || ContinuousClock.now >= deadline else { return false }
+            // Later navigation in that tab should not pause the queue again.
+            self.first = nil
+            #if DEBUG
+            FirstTabPresentation.mark(committed ? "frontCommitted" : "frontDeadline")
+            #endif
+        }
+        return pages.lazy.filter { $0.isLoading }.prefix(3).count < 3
+    }
 }

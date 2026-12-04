@@ -132,6 +132,53 @@ final class KeptSettingsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: b.directory(for: id).appendingPathComponent("config.bin.conflict-2").path))
     }
 
+    /// Earlier builds kept only the sealed configuration, with no origin
+    /// record. Applying it must preserve the displaced version across restart.
+    func testLegacyVersionWithoutMetadataCanBeUndoneAfterReopen() throws {
+        let repo = try vault("local")
+        var current = ProfileConfiguration()
+        current.notes = "current\n\nnotes"
+        current.checkPrivateRelayAtLaunch = true
+        let id = try repo.create(name: "History", configuration: current).id
+        let key = try repo.profileKey(for: id)
+        let name = "config.bin.conflict"
+        let previous = Data(#"{"notes":"earlier","timeZoneIdentifier":"Europe/Berlin"}"#.utf8)
+        try SecureFile.write(AEAD.seal(previous, key: key, aad: ProfileRepository.configAAD(id)),
+                             to: repo.directory(for: id).appendingPathComponent(name))
+        let legacy = try XCTUnwrap(repo.keptSettings(for: id).first)
+        XCTAssertEqual(legacy.origin, .unknown)
+        XCTAssertEqual(legacy.configuration?.notes, "earlier")
+        XCTAssertEqual(legacy.configuration?.checkPrivateRelayAtLaunch, false)
+        try repo.useKeptSettings(name, for: id)
+        let reopened = try ProfileRepository.openedAtUnlock(vault: MasterVault.unlock(in: root.appendingPathComponent("local"), password: "pw"))
+        XCTAssertEqual(try reopened.loadConfiguration(id).timeZoneIdentifier, "Europe/Berlin")
+        let undo = try XCTUnwrap(reopened.keptSettings(for: id).first)
+        XCTAssertEqual(undo.origin, .replaced)
+        XCTAssertEqual(undo.configuration?.checkPrivateRelayAtLaunch, true)
+        try reopened.useKeptSettings(undo.file, for: id)
+        let restored = try reopened.loadConfiguration(id)
+        XCTAssertTrue(restored.checkPrivateRelayAtLaunch)
+        XCTAssertEqual(restored.notes, current.notes)
+        XCTAssertNil(restored.timeZoneIdentifier)
+        XCTAssertEqual(reopened.keptSettings(for: id).first?.configuration?.notes, "earlier")
+    }
+
+    func testFutureKeptVersionCannotReplaceCurrentSettingsOrBeRemoved() throws {
+        let repo = try vault("local")
+        let id = try repo.create(name: "History", configuration: ProfileConfiguration()).id
+        let before = try Data(contentsOf: repo.configURL(for: id))
+        let key = try repo.profileKey(for: id)
+        let json = try JSONSerialization.data(withJSONObject: ["format": ProfileRepository.configurationFormat + 1])
+        let future = try AEAD.seal(json, key: key, aad: ProfileRepository.configAAD(id))
+        let name = try repo.keepSettingsVersion(future, origin: .otherDevice, for: id)
+        XCTAssertNil(try XCTUnwrap(repo.keptSettings(for: id).first).configuration)
+        XCTAssertThrowsError(try repo.useKeptSettings(name, for: id))
+        XCTAssertThrowsError(try repo.removeKeptSettings(name, for: id))
+        XCTAssertEqual(try Data(contentsOf: repo.configURL(for: id)), before)
+        XCTAssertEqual(try Data(contentsOf: repo.directory(for: id).appendingPathComponent(name)), future)
+        XCTAssertEqual(repo.keptSettings(for: id).map(\.file), [name])
+    }
+
     // MARK: R2
 
     /// The test that confirmed R2 in the audit (appendix B): an old config.bin put back from a

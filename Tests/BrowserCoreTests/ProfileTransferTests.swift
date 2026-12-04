@@ -165,6 +165,42 @@ final class ProfileTransferTests: XCTestCase {
         XCTAssertThrowsError(try ProfileTransfer.manifest(of: file, password: "pw"))
     }
 
+    func testDamagedArchiveAfterPreviewKeepsExistingProfileAndAllowsRetry() throws {
+        var existing = ProfileConfiguration()
+        existing.notes = "Already here\n\nKeep me"
+        let local = try target.create(name: "Notes", configuration: existing)
+        let index = target.currentIndex()
+        let localFile = target.configURL(for: local.id)
+        let localBytes = try Data(contentsOf: localFile)
+        var incoming = ProfileConfiguration()
+        incoming.notes = "Из копии\n\nПоследняя строка 📝\n"
+        let saved = try source.create(name: "Notes", configuration: incoming)
+        let file = root.appendingPathComponent("notes.pbprofile")
+        try ProfileTransfer.export(saved.id, from: source, to: file, password: "fixture", kdf: fastKDF)
+        let original = try Data(contentsOf: file)
+        var changed = original
+        changed[changed.count - 1] ^= 1
+        for damaged in [changed, Data(original.dropLast())] {
+            try original.write(to: file)
+            _ = try ProfileTransfer.manifest(of: file, password: "fixture")
+            try damaged.write(to: file)
+            XCTAssertThrowsError(try ProfileTransfer.importProfile(from: file, password: "fixture", into: target))
+            XCTAssertEqual(try Data(contentsOf: file), damaged)
+            XCTAssertEqual(try Data(contentsOf: localFile), localBytes)
+            XCTAssertEqual(target.currentIndex(), index)
+            let reopened = try ProfileRepository.openedAtUnlock(vault: target.vault)
+            XCTAssertEqual(reopened.list().map(\.id), [local.id])
+            XCTAssertEqual(try reopened.loadConfiguration(local.id).notes, existing.notes)
+        }
+        try original.write(to: file)
+        let added = try ProfileTransfer.importProfile(from: file, password: "fixture", into: target)
+        let reopened = try ProfileRepository.openedAtUnlock(vault: target.vault)
+        XCTAssertEqual(Set(reopened.list().map(\.id)), [local.id, added.id])
+        XCTAssertEqual(try reopened.loadConfiguration(added.id).notes, incoming.notes)
+        XCTAssertEqual(try reopened.loadConfiguration(local.id).notes, existing.notes)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
     func testPreviewRejectsAFileCutOffDuringTheDocumentSection() throws {
         let (id, _) = try makeProfile()
         let file = root.appendingPathComponent("partial.\(ProfileTransfer.fileExtension)")

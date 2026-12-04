@@ -150,6 +150,9 @@ struct ProfileInspectorView: View {
                         Label(L("profiles.row.launch"), systemImage: "play.fill")
                     }
                     .buttonStyle(.lumenPrimary)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.inspectorLaunch(row.id)))
+                    #endif
                     // R1: it does not start without its settings.
                     .disabled(row.exit == .unreadable)
                 case .starting, .sealing:
@@ -225,13 +228,19 @@ struct ProfileInspectorView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 4)
             }
-            if let ip = details.exitIP ?? check?.exitIP {
+            if row.exit == .privateRelay {
+                Text(L("inspector.exit.privateRelay"))
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 4)
+            } else if let ip = details.exitIP ?? check?.exitIP {
                 inspectorFact(L("inspector.exitIP"), ip, mono: true)
             }
             if let endpoint = details.proxyEndpoint {
                 inspectorFact(L("inspector.proxy"), [details.proxyKind, endpoint].compactMap { $0 }.joined(separator: " · "), mono: true)
             }
-            if let latency = check?.latencyMilliseconds, let checked = check?.checkedAt {
+            if let latency = check?.proxyConnectMilliseconds, let checked = check?.checkedAt {
                 inspectorFact(L("inspector.latency"), String(format: L("inspector.latency.value"), latency),
                      help: String(format: L("inspector.latency.checked"), checked.shownRelative))
             }
@@ -257,6 +266,7 @@ struct ProfileInspectorView: View {
 
     private func exitText(check: ProxyCheckResult?) -> String {
         switch row.exit {
+        case .privateRelay: return L("connection.privateRelay")
         case .direct:
             guard let code = row.directCountry else { return L("profiles.exit.direct") }
             return String(format: L("inspector.exit.directCountry"), CountryNames.name(for: code))
@@ -393,6 +403,9 @@ struct ProfileInspectorView: View {
             // A temporary profile keeps nothing to go back to.
             if !row.ephemeral {
                 InspectorLink(title: L("inspector.restorePoints"), count: counts?.restorePoints) { actions.restorePoints(row.id) }
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.points(row.id)))
+                    #endif
             }
             // No WebDriver address to show: one quiet row that says why and leads to where that is
             // settled. R1: a profile that does not start is not driven either.

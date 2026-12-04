@@ -38,6 +38,8 @@ final class BrowserChromeModel: ObservableObject {
         switch exit {
         case .direct:
             return String(format: L("chip.direct"), profileName)
+        case .privateRelay:
+            return profileName + " · " + L("connection.privateRelay")
         case let .proxy(endpoint, code?):
             return String(format: L("chip.exits"), profileName, CountryNames.name(for: code), endpoint)
         case let .proxy(endpoint, nil):
@@ -255,7 +257,7 @@ struct StartPageView: View {
                 }
                 .scrollIndicators(.never)
             }
-            if case .proxy = model.exit {
+            if model.exit != .direct && model.exit != .unreadable {
                 ExitPill(exit: model.exit).padding(16)
             }
         }
@@ -431,6 +433,9 @@ struct ExitPill: View {
             case let .proxy(endpoint, nil):
                 Image(systemName: "network").font(.system(size: 11))
                 Text(String(format: L("start.exit"), endpoint))
+            case .privateRelay:
+                Image(systemName: "icloud")
+                Text(L("profiles.exit.relayCheck"))
             case .direct, .unreadable:
                 EmptyView()
             }

@@ -7,7 +7,10 @@ final class RestorePointTests: XCTestCase {
     private var id: UUID!
 
     override func setUpWithError() throws {
-        base = FileManager.default.temporaryDirectory.appendingPathComponent("pb-restore-\(UUID().uuidString)")
+        // The crash child exits without tearDown. Keep its fixture under the parent's directory.
+        let temporary = ProcessInfo.processInfo.environment["LUMEN_POINT_CRASH_FIXTURE"]
+            .map { URL(fileURLWithPath: $0).deletingLastPathComponent() } ?? FileManager.default.temporaryDirectory
+        base = temporary.appendingPathComponent("pb-restore-\(UUID().uuidString)")
         repository = try ProfileRepository(vault: MasterVault.create(in: base.appendingPathComponent("A"), password: "pw", iterations: 1_000))
         id = try repository.create(name: "P", configuration: ProfileConfiguration()).id
     }
@@ -110,6 +113,287 @@ final class RestorePointTests: XCTestCase {
         XCTAssertEqual(read("history.bin"), "current history")
         XCTAssertEqual(repository.restorePoints(for: id).map(\.id), [point.id])
     }
+
+    func testSameLengthChangeFailsBeforeTakingAnUndoPoint() throws {
+        try write("history.bin", "saved")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        XCTAssertTrue(point.hasChecksums)
+        try write("history.bin", "current")
+        let copy = repository.restorePointDirectory(point.id, for: id).appendingPathComponent("history.bin")
+        try Data("other".utf8).write(to: copy)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        XCTAssertEqual(read("history.bin"), "current")
+        XCTAssertEqual(repository.restorePoints(for: id).map(\.id), [point.id])
+        XCTAssertEqual(try Data(contentsOf: copy), Data("other".utf8))
+    }
+
+    func testManySmallFilesSurviveIntegrityRefusalRestoreAndUndo() throws {
+        let groups = ProcessInfo.processInfo.environment["LUMEN_MANY_FILES"] == "1" ? 64 : 2
+        let perGroup = 64
+        let fm = FileManager.default
+        let key = try repository.profileKey(for: id)
+        let archive = repository.webDataArchiveURL(for: id)
+        let label = "WebKit|WebsiteDataStore|" + id.uuidString
+        func payload(_ version: String, _ group: Int, _ index: Int) -> Data {
+            index == 0 ? Data() : Data("\(version) / \(group) / \(index)".utf8)
+        }
+        func save(_ version: String) throws {
+            let tree = base.appendingPathComponent(version)
+            for group in 0..<groups {
+                let dir = tree.appendingPathComponent("\(version)-\(group)")
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                for i in 0..<perGroup {
+                    try payload(version, group, i).write(to: dir.appendingPathComponent(String(i)))
+                }
+            }
+            let stats = try EncryptedDirectoryArchive.seal(roots: [label: tree], to: archive, key: key)
+            XCTAssertEqual(stats.files, groups * perGroup)
+            try fm.removeItem(at: tree)
+        }
+        func verify(_ version: String) throws {
+            let tree = base.appendingPathComponent("restored")
+            let stats = try EncryptedDirectoryArchive.unseal(from: archive, key: key, destinations: [label: tree])
+            XCTAssertEqual(stats.files, groups * perGroup)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: tree.path).count, groups)
+            for group in 0..<groups {
+                let dir = tree.appendingPathComponent("\(version)-\(group)")
+                XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).count, perGroup)
+                for i in 0..<perGroup {
+                    XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(String(i))), payload(version, group, i))
+                }
+            }
+            try fm.removeItem(at: tree)
+        }
+        try save("first")
+        let point = try repository.createRestorePoint(for: id, name: "Small files")
+        try save("second")
+        let current = try Data(contentsOf: archive)
+        let copy = repository.restorePointDirectory(point.id, for: id).appendingPathComponent(archive.lastPathComponent)
+        let original = try Data(contentsOf: copy)
+        var changed = original
+        changed[changed.count - 1] ^= 1
+        try changed.write(to: copy, options: .atomic)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        XCTAssertEqual(try Data(contentsOf: archive), current)
+        XCTAssertEqual(repository.restorePoints(for: id).map(\.id), [point.id])
+        try original.write(to: copy, options: .atomic)
+        let undo = try repository.restore(point.id, for: id)
+        try verify("first")
+        try repository.restore(undo.id, for: id)
+        try verify("second")
+    }
+
+    func testOlderPointWithoutHashesStillRestoresAndIsLabelledAsLegacy() throws {
+        try write("tabs.bin", "saved")
+        var point = try repository.createRestorePoint(for: id, name: "Older")
+        point.fileDigests = nil
+        point.fileSizes = nil
+        try repository.restorePointFile(point.id, for: id).save(point)
+        XCTAssertFalse(try XCTUnwrap(repository.restorePoints(for: id).first).hasChecksums)
+        try write("tabs.bin", "current")
+        let undo = try repository.restore(point.id, for: id)
+        XCTAssertTrue(undo.hasChecksums)
+        XCTAssertEqual(read("tabs.bin"), "saved")
+    }
+
+    func testFailureAtEveryRenameRollsBackReplacedAddedAndRemovedFiles() throws {
+        try write("history.bin", "saved")
+        try write("tabs.bin", "saved tabs")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        try write("history.bin", "current")
+        try write("webdata.pbsa", "current archive")
+        try FileManager.default.removeItem(at: file("tabs.bin"))
+        for stop in 1...4 {
+            XCTAssertThrowsError(try repository.restore(point.id, for: id, at: Date()) { move in
+                if move == stop { throw POSIXError(.ENOSPC) }
+            }) {
+                XCTAssertEqual($0 as? RestorePointProblem, .insufficientSpace)
+            }
+            XCTAssertEqual(read("history.bin"), "current")
+            XCTAssertEqual(read("webdata.pbsa"), "current archive")
+            XCTAssertNil(read("tabs.bin"))
+            XCTAssertFalse(try RestoreWork(repository: repository, id: id).needsRecovery())
+        }
+        try repository.restore(point.id, for: id)
+        XCTAssertEqual(read("history.bin"), "saved")
+        XCTAssertEqual(read("tabs.bin"), "saved tabs")
+        XCTAssertNil(read("webdata.pbsa"))
+    }
+
+    func testUnrecognisedScratchContentsAreNeverDeleted() throws {
+        let scratch = repository.restorePointsDirectory(for: id).appendingPathComponent(".lumen-preparing")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let unrelated = scratch.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        try repository.recoverInterruptedRestore(for: id)
+        let folders = try FileManager.default.contentsOfDirectory(at: scratch.deletingLastPathComponent(),
+                                                                  includingPropertiesForKeys: nil)
+        let preserved = try XCTUnwrap(folders.first { $0.lastPathComponent.hasPrefix(".lumen-preserved-") })
+        XCTAssertEqual(try Data(contentsOf: preserved.appendingPathComponent("keep.txt")), Data("keep".utf8))
+        try repository.createRestorePoint(for: id, name: "Still usable")
+    }
+
+    func testRollbackCanResumeAfterAnObstructionIsRemoved() throws {
+        try write("history.bin", "saved")
+        try write("tabs.bin", "saved tabs")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        try write("history.bin", "current")
+        try write("tabs.bin", "current tabs")
+        let pending = repository.restorePointsDirectory(for: id).appendingPathComponent(".lumen-applying")
+        let fm = FileManager.default
+        let obstruction = file("history.bin")
+        let displaced = file("aside.bin")
+        XCTAssertThrowsError(try repository.restore(point.id, for: id, at: Date()) { move in
+            if move == 4 {
+                try fm.moveItem(at: obstruction, to: displaced)
+                try fm.createDirectory(at: obstruction, withIntermediateDirectories: false)
+                throw POSIXError(.EIO)
+            }
+        }) { XCTAssertEqual($0 as? RestorePointProblem, .recoveryNeeded) }
+        XCTAssertEqual(read("tabs.bin"), "current tabs")
+        XCTAssertTrue(fm.fileExists(atPath: pending.path))
+        XCTAssertThrowsError(try repository.recoverInterruptedRestore(for: id))
+        try fm.removeItem(at: obstruction)
+        try fm.moveItem(at: displaced, to: obstruction)
+        try repository.recoverInterruptedRestore(for: id)
+        XCTAssertEqual(read("history.bin"), "current")
+        XCTAssertEqual(read("tabs.bin"), "current tabs")
+        XCTAssertFalse(fm.fileExists(atPath: pending.path))
+    }
+
+    func testMultiBlockDamageAndIncompleteManifestLeaveCurrentStateIntact() throws {
+        let bytes = Data(repeating: 7, count: (2 << 20) + 17)
+        try bytes.write(to: file("history.bin"))
+        var point = try repository.createRestorePoint(for: id, name: "Large")
+        try write("history.bin", "current")
+        let saved = repository.restorePointDirectory(point.id, for: id).appendingPathComponent("history.bin")
+        var changed = bytes
+        changed[changed.count - 1] = 9
+        try changed.write(to: saved)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        try bytes.write(to: saved)
+        point.fileSizes = nil
+        try repository.restorePointFile(point.id, for: id).save(point)
+        XCTAssertThrowsError(try repository.restore(point.id, for: id)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .damaged)
+        }
+        XCTAssertEqual(read("history.bin"), "current")
+        XCTAssertEqual(repository.restorePoints(for: id).count, 1)
+    }
+
+    func testCleanupAfterCommitNeverRevertsTheCommittedState() throws {
+        try write("history.bin", "committed")
+        let folder = repository.restorePointsDirectory(for: id)
+        let previous = folder.appendingPathComponent(".lumen-finished/previous")
+        try FileManager.default.createDirectory(at: previous, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: previous.appendingPathComponent("history.bin"))
+        let reopened = try ProfileRepository.openedAtUnlock(vault: repository.vault)
+        XCTAssertFalse(try RestoreWork(repository: reopened, id: id).needsRecovery())
+        XCTAssertEqual(read("history.bin"), "committed")
+    }
+
+    func testUnreadableActivePlanBlocksUnlockAndSyncAndKeepsBothVersions() async throws {
+        try write("history.bin", "replacement")
+        let fm = FileManager.default
+        let work = repository.restorePointsDirectory(for: id).appendingPathComponent(".lumen-applying")
+        for folder in ["previous", "incoming"] {
+            try fm.createDirectory(at: work.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        let prior = work.appendingPathComponent("previous/history.bin")
+        let plan = work.appendingPathComponent("plan.bin")
+        try Data("original".utf8).write(to: prior)
+        try Data("interrupted".utf8).write(to: plan)
+        XCTAssertThrowsError(try ProfileRepository.openedAtUnlock(vault: repository.vault)) {
+            XCTAssertEqual($0 as? RestorePointProblem, .recoveryNeeded)
+        }
+        let transport = LocalDirectorySyncTransport(directory: base.appendingPathComponent("sync"))
+        let engine = try SyncEngine(repository: repository, transport: transport)
+        do {
+            _ = try await engine.sync()
+            XCTFail("A partial restore must not be synced")
+        } catch {
+            XCTAssertEqual(error as? RestorePointProblem, .recoveryNeeded)
+        }
+        let uploaded = try await transport.listObjects()
+        XCTAssertTrue(uploaded.isEmpty)
+        XCTAssertEqual(read("history.bin"), "replacement")
+        XCTAssertEqual(try Data(contentsOf: prior), Data("original".utf8))
+        XCTAssertEqual(try Data(contentsOf: plan), Data("interrupted".utf8))
+    }
+
+    func testASecondWriterCannotRecoverAnActiveTransaction() throws {
+        try write("history.bin", "saved")
+        let point = try repository.createRestorePoint(for: id, name: "Before")
+        try write("history.bin", "current")
+        _ = try repository.restore(point.id, for: id, at: Date()) { _ in
+            XCTAssertThrowsError(try repository.recoverInterruptedRestore(for: id)) {
+                XCTAssertEqual($0 as? RestorePointProblem, .busy)
+            }
+            XCTAssertThrowsError(try repository.removeRestorePoint(point.id, for: id))
+        }
+        XCTAssertEqual(read("history.bin"), "saved")
+    }
+
+    #if os(macOS)
+    /// The child exits with no stack unwinding. Reopening must recover from disk alone.
+    func testUnlockRecoversAtEveryInterruptedRestoreRename() throws {
+        let env = ProcessInfo.processInfo.environment
+        if let root = env["LUMEN_POINT_CRASH_FIXTURE"], let value = env["LUMEN_POINT_CRASH_STEP"],
+           let step = Int(value) {
+            let directory = URL(fileURLWithPath: root)
+            let vault = try MasterVault.create(in: directory, password: "fixture", iterations: 1_000)
+            let repo = try ProfileRepository(vault: vault)
+            var config = ProfileConfiguration()
+            config.notes = "one\n\ntwo"
+            let profile = try repo.create(name: "Crash fixture", configuration: config).id
+            let folder = repo.directory(for: profile)
+            try Data("saved".utf8).write(to: folder.appendingPathComponent("history.bin"))
+            try Data("saved tabs".utf8).write(to: folder.appendingPathComponent("tabs.bin"))
+            let point = try repo.createRestorePoint(for: profile, name: "Before")
+            try Data("current".utf8).write(to: folder.appendingPathComponent("history.bin"))
+            try Data("current archive".utf8).write(to: folder.appendingPathComponent("webdata.pbsa"))
+            try FileManager.default.removeItem(at: folder.appendingPathComponent("tabs.bin"))
+            _ = try repo.restore(point.id, for: profile, at: Date()) { move in
+                if move == step { _exit(73) }
+            }
+            return XCTFail("Child did not stop during replacement")
+        }
+
+        for step in 1...4 {
+            let directory = base.appendingPathComponent("interrupted-\(step)")
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            child.arguments = ["xctest", "-XCTest", "BrowserCoreTests.RestorePointTests/testUnlockRecoversAtEveryInterruptedRestoreRename",
+                               Bundle(for: Self.self).bundlePath]
+            var environment = env
+            environment["LUMEN_POINT_CRASH_FIXTURE"] = directory.path
+            environment["LUMEN_POINT_CRASH_STEP"] = String(step)
+            child.environment = environment
+            child.standardOutput = FileHandle.nullDevice
+            try child.run()
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationStatus, 73)
+            let vault = try MasterVault.unlock(in: directory, password: "fixture")
+            let reopened = try ProfileRepository.openedAtUnlock(vault: vault)
+            let profile = try XCTUnwrap(reopened.list().first?.id)
+            let folder = reopened.directory(for: profile)
+            XCTAssertEqual(try reopened.loadConfiguration(profile).notes, "one\n\ntwo")
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("history.bin")), Data("current".utf8))
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("webdata.pbsa")), Data("current archive".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("tabs.bin").path))
+            XCTAssertFalse(try RestoreWork(repository: reopened, id: profile).needsRecovery())
+            let saved = try XCTUnwrap(reopened.restorePoints(for: profile).first { $0.kind == .manual })
+            try reopened.restore(saved.id, for: profile)
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("history.bin")), Data("saved".utf8))
+        }
+    }
+    #endif
 
     func testUnexpectedDirectoryInTheProfileIsPreserved() throws {
         try write("history.bin", "old")

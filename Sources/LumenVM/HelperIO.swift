@@ -43,7 +43,7 @@ enum HelperIO {
     /// The app's lines after the request — `stop`, `kill` — and the end of its input (the app is
     /// gone), each given to `handler` on the main queue. The end of input reads as `stop`: a
     /// machine does not outlive the app that started it.
-    static func readCommands(_ handler: @escaping (String) -> Void) {
+    static func readCommands(_ handler: @escaping @MainActor (String) -> Void) {
         let thread = Thread {
             while let line = readLine(strippingNewline: true) {
                 let command = line.trimmingCharacters(in: .whitespaces)

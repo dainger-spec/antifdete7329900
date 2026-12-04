@@ -92,13 +92,37 @@ final class SafariHomeVault {
         repository.directory(for: profileID).appendingPathComponent("home.sealed")
     }
 
-    /// What a seal's deletion left of the home (`sealedMarkerURL`): removed, with the marker. True
-    /// when there was such a marker. Throws when it cannot be removed — never then used.
-    private nonisolated func discardResidueOfASeal(profileID: UUID) throws -> Bool {
+    private struct RecoveryFailure: LocalizedError {
+        let detail: String
+        var errorDescription: String? { String(format: L("recovery.homeArchiveUnavailable"), detail) }
+    }
+
+    /// A marker records a completed seal, but the archive may have disappeared
+    /// or become unreadable since then. Authenticate the entire stream before
+    /// deleting the last local files. Ordinary launches have no marker to check.
+    private nonisolated func discardResidueOfASeal(profileID: UUID, key: SymmetricKey) throws -> Bool {
         let marker = sealedMarkerURL(for: profileID)
-        guard FileManager.default.fileExists(atPath: marker.path) else { return false }
+        let record: Data
+        do { record = try Data(contentsOf: marker) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
         let home = homeDirectory(for: profileID)
-        if FileManager.default.fileExists(atPath: home.path) {
+        guard record.isEmpty else { throw CoreError.corruptData("unexpected Safari seal marker") }
+        // A permissions or I/O failure must leave the marker in place. Otherwise
+        // a later unlock could seal an incomplete home over the intact archive.
+        let hasHome: Bool
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: home.path)
+            hasHome = true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            hasHome = false
+        }
+        if hasHome {
+            do {
+                let labels = try EncryptedDirectoryArchive.labels(in: archiveURL(for: profileID), key: key)
+                guard labels == [Self.label] else { throw CoreError.corruptData("unexpected Safari archive contents") }
+            } catch {
+                throw RecoveryFailure(detail: error.localizedDescription)
+            }
             log.notice("Discarding what a deletion left of Safari's sealed home of \(profileID.uuidString, privacy: .public)")
             try FileManager.default.removeItem(at: home)
         }
@@ -106,12 +130,10 @@ final class SafariHomeVault {
         return true
     }
 
-    /// Safari's home of the profile is on disk unsealed (a run that did not get to seal): the next
-    /// launch uses it rather than the archive (`prepareForLaunch`). What a seal's deletion left
-    /// (`sealedMarkerURL`) is already in the archive, and does not count.
+    /// A stopped profile with remaining files needs recovery before its
+    /// archive can be copied or replaced by a restore point.
     func holdsUnsealedHome(profileID: UUID) -> Bool {
-        guard !FileManager.default.fileExists(atPath: sealedMarkerURL(for: profileID).path) else { return false }
-        return Self.holdsAnyFile(homeDirectory(for: profileID))
+        Self.holdsAnyFile(homeDirectory(for: profileID))
     }
 
     private nonisolated func archiveURL(for profileID: UUID) -> URL {
@@ -135,8 +157,9 @@ final class SafariHomeVault {
             try excludeFromCopies(home)
             return .localHome
         }
-        // What a seal's deletion left part of is not the profile's state: gone first.
-        _ = try discardResidueOfASeal(profileID: profileID)
+        _ = try await Task.detached(priority: .userInitiated) {
+            try self.discardResidueOfASeal(profileID: profileID, key: key)
+        }.value
         // A restore that fails leaves no directory behind: an empty one would be sealed over the
         // archive at the next stop or unlock — the profile's Safari state replaced by nothing for a
         // restore that did not happen (a full disk, a damaged chunk, a newer version's archive:
@@ -181,7 +204,7 @@ final class SafariHomeVault {
         case .restoredArchive:
             try await Task.detached(priority: .userInitiated) {
                 try Data().write(to: self.sealedMarkerURL(for: profileID), options: .atomic)
-                _ = try self.discardResidueOfASeal(profileID: profileID)
+                _ = try self.discardResidueOfASeal(profileID: profileID, key: key)
             }.value
         }
     }
@@ -189,15 +212,19 @@ final class SafariHomeVault {
     /// Archives the directory and removes the plaintext. Call once the profile's process has
     /// exited: while it runs, Safari's frameworks are writing in there.
     func seal(profileID: UUID, key: SymmetricKey) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            try await self.sealFiles(profileID: profileID, key: key)
-        }.value
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try await self.sealFiles(profileID: profileID, key: key)
+            }.value
+        } catch where StorageSpace.exhausted(by: error) {
+            throw ProfileSealFailure.outOfSpace
+        }
     }
 
     private nonisolated func sealFiles(profileID: UUID, key: SymmetricKey) async throws {
         let home = homeDirectory(for: profileID)
         // What a seal's deletion left part of is already in the archive: discarded, not sealed.
-        if try discardResidueOfASeal(profileID: profileID) { return }
+        if try discardResidueOfASeal(profileID: profileID, key: key) { return }
         guard FileManager.default.fileExists(atPath: home.path) else { return }
         if isEphemeral(profileID, key: key) {
             discard(profileID: profileID)
@@ -217,19 +244,19 @@ final class SafariHomeVault {
             return
         }
         let started = Date()
-        let stats = try EncryptedDirectoryArchive.seal(roots: [Self.label: home], to: archive, key: key)
+        let stats: EncryptedDirectoryArchive.Stats
+        if AppEnvironment.isLocalPreview {
+            stats = try EncryptedDirectoryArchive.sealRecording(roots: [Self.label: home], to: archive, key: key, profile: profileID)
+        } else {
+            stats = try EncryptedDirectoryArchive.seal(roots: [Self.label: home], to: archive, key: key)
+        }
         let seconds = Date().timeIntervalSince(started)
         await MainActor.run { Self.seals.add(seconds) }
         // The archive holds the state now: a deletion that stops part-way leaves part of it, which
         // the marker, written first, keeps from being sealed over the archive or used. Without the
         // marker nothing is deleted: the whole home is sealed again by the next stop or unlock.
         let marker = sealedMarkerURL(for: profileID)
-        do {
-            try Data().write(to: marker, options: .atomic)
-        } catch {
-            log.error("Sealed Safari's home for \(profileID.uuidString, privacy: .public), but its marker could not be written (\(error.logKind, privacy: .public)): the home is kept whole until the next seal")
-            return
-        }
+        try Data().write(to: marker, options: .atomic)
         try FileManager.default.removeItem(at: home)
         try? FileManager.default.removeItem(at: marker)
         log.notice("Sealed Safari's home for \(profileID.uuidString, privacy: .public): \(stats.files, privacy: .public) files, \(stats.bytes, privacy: .public) bytes")

@@ -10,6 +10,15 @@ public enum ProfileTags {
     /// `maximumLength` characters; empty ones dropped; of tags that differ only in case, the
     /// first kept; at most `maximumCount`, in the order given.
     public static func normalized(_ tags: [String]) -> [String] {
+        cleaned(tags, limit: maximumCount)
+    }
+
+    /// A selection can span more distinct tags than a single profile holds.
+    public static func batchNames(_ tags: [String]) -> [String] {
+        cleaned(tags, limit: Int.max)
+    }
+
+    private static func cleaned(_ tags: [String], limit: Int) -> [String] {
         var kept: [String] = []
         var seen = Set<String>()
         for tag in tags {
@@ -18,7 +27,7 @@ public enum ProfileTags {
                 .trimmingCharacters(in: .whitespaces)
             guard !cleaned.isEmpty, seen.insert(cleaned.lowercased()).inserted else { continue }
             kept.append(cleaned)
-            if kept.count == maximumCount { break }
+            if kept.count == limit { break }
         }
         return kept
     }
@@ -26,6 +35,55 @@ public enum ProfileTags {
     /// Tags written in one field, separated by commas or new lines.
     public static func parse(_ text: String) -> [String] {
         normalized(text.components(separatedBy: CharacterSet(charactersIn: ",\n")))
+    }
+
+    /// Never silently truncate text from an open editor. Keep it editable until
+    /// all the requested tags fit, even when Save is pressed before Return.
+    public static func committing(_ text: String, to tags: [String]) -> [String]? {
+        let parts = text.components(separatedBy: CharacterSet(charactersIn: ",\n"))
+        guard parts.allSatisfy({ $0.split(whereSeparator: \.isWhitespace).joined(separator: " ").count <= maximumLength }) else { return nil }
+        let result = batchNames(tags + parts)
+        return result.count <= maximumCount ? result : nil
+    }
+
+    public struct Group: Equatable, Sendable {
+        public let name: String
+        public let count: Int
+    }
+
+    /// Count each profile once per tag. Only sort distinct spellings, keeping
+    /// the same display spelling as sorting the whole list before deduplication.
+    /// A selected tag stays reachable even after its last member moves out.
+    public static func groups<S: Sequence>(in rows: S, selected: String? = nil) -> [Group] where S.Element == [String] {
+        var counts: [String: Int] = [:]
+        var titles: [String: String] = [:]
+        var keys: [String: String] = [:]
+        for tags in rows {
+            var seen = Set<String>()
+            for tag in tags {
+                let key: String
+                if let cached = keys[tag] {
+                    key = cached
+                } else {
+                    key = tag.folding(options: .caseInsensitive, locale: nil)
+                    keys[tag] = key
+                    if let title = titles[key] {
+                        if tag.localizedStandardCompare(title) == .orderedAscending { titles[key] = tag }
+                    } else { titles[key] = tag }
+                }
+                if seen.insert(key).inserted { counts[key, default: 0] += 1 }
+            }
+        }
+        var result = titles.map { Group(name: $0.value, count: counts[$0.key, default: 0]) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if let selected {
+            if let index = result.firstIndex(where: { $0.name.caseInsensitiveCompare(selected) == .orderedSame }) {
+                result[index] = Group(name: selected, count: result[index].count)
+            } else {
+                result.append(Group(name: selected, count: 0))
+            }
+        }
+        return result
     }
 
     /// Whether `tags` has `tag`, whatever the case.
@@ -39,9 +97,9 @@ public enum ProfileTags {
     /// `maximumCount`: the tags there was no room for are `notAdded` — said, never dropped
     /// silently. A tag in both lists is added: the removal is of what the profile had.
     public static func changing(_ tags: [String], adding: [String], removing: [String]) -> (tags: [String], notAdded: [String]) {
-        let dropped = normalized(removing)
+        let dropped = batchNames(removing)
         let kept = normalized(tags).filter { !contains(dropped, $0) }
-        let wanted = normalized(adding).filter { !contains(kept, $0) }
+        let wanted = batchNames(adding).filter { !contains(kept, $0) }
         let room = max(0, maximumCount - kept.count)
         return (kept + wanted.prefix(room), Array(wanted.dropFirst(room)))
     }

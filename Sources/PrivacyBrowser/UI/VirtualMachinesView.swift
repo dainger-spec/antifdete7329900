@@ -30,8 +30,10 @@ struct VirtualMachinesScreen: View {
     @State private var deleting: VMProfile?
     /// The machine whose network panel is open; and the sleeping one the person asked to start anew.
     @State private var networkOf: VMProfile?
-    @State private var startingAnew: VMProfile?
+    @State private var startingAnew: (id: UUID, name: String, confirmed: VMConfirmedState)?
     @State private var showingStorage = false
+    @State private var showingTemplates = false
+    @State private var chosenTemplate: VMMachineTemplate?
     @State private var selectedID: UUID?
     @State private var error: String?
 
@@ -81,6 +83,15 @@ struct VirtualMachinesScreen: View {
         .sheet(item: $editing) { draft in
             VMEditorView(center: center, proxies: proxyList?.entries ?? [], draft: draft)
         }
+        .sheet(isPresented: $showingTemplates, onDismiss: {
+            defer { chosenTemplate = nil }
+            guard let template = chosenTemplate, allowed, center.loadError == nil, center.isReady else { return }
+            let names = Set(center.profiles.map(\.name))
+            let name = names.contains(template.name) ? VMProfile.nameForDuplicate(of: template.name, taken: names) : template.name
+            editing = VMEditorView.Draft(profile: template.machine(named: name), isNew: true)
+        }) {
+            VMTemplatesView(center: center) { chosenTemplate = $0; showingTemplates = false }
+        }
         .sheet(isPresented: $showingStorage) {
             VMStorageView(center: center)
         }
@@ -91,7 +102,7 @@ struct VirtualMachinesScreen: View {
                             isPresented: Binding(get: { startingAnew != nil }, set: { if !$0 { startingAnew = nil } }),
                             titleVisibility: .visible) {
             Button(L("vm.startAnew.confirm"), role: .destructive) {
-                if let profile = startingAnew { center.startAnewBecauseThePersonAsked(profile.id) }
+                if let choice = startingAnew { center.startAnewBecauseThePersonAsked(choice.id, confirmed: choice.confirmed) }
                 startingAnew = nil
             }
         } message: {
@@ -164,6 +175,8 @@ struct VirtualMachinesScreen: View {
 
     private var moreMenu: some View {
         MoreMenu {
+            Button(L("vm.templates.title")) { showingTemplates = true }
+                .disabled(center.loadError != nil || !allowed || !center.isReady)
             Button(L("vm.storage.open")) { showingStorage = true }
             Button(L("vm.base.open")) { center.openBase() }
                 .disabled(center.activity != nil || !allowed || !center.isReady)
@@ -171,6 +184,9 @@ struct VirtualMachinesScreen: View {
         }
         .help(L("profiles.menu.more"))
         .accessibilityLabel(L("profiles.menu.more"))
+        #if DEBUG
+        .background(SettingsFlowCheck.mark(.machineMenu))
+        #endif
     }
 
     // MARK: What is shown
@@ -294,14 +310,18 @@ struct VirtualMachinesScreen: View {
     private func row(for profile: VMProfile, compact: Bool = false) -> VMRow {
         VMRow(profile: profile, state: center.running[profile.id], problem: center.problems[profile.id],
               exit: center.exits[profile.id], guest: center.guests[profile.id],
-              disk: center.diskUsage[profile.id],
+              disk: center.diskUsage[profile.id], forecast: center.forecast(for: profile),
               asleep: center.asleep.contains(profile.id), wakeNote: center.wakeNotes[profile.id],
               canStart: allowed && center.runningCount < VMRequirements.runningLimit,
               startRefusal: allowed ? nil : L("vm.error.notInPlan"),
               start: { center.start(profile.id) }, stop: { center.stop(profile.id) },
               forceStop: { center.forceStop(profile.id) },
               shutDown: { center.shutDown(profile.id) },
-              startAnew: { startingAnew = profile },
+              startAnew: {
+                  if let confirmed = center.stateForConfirmation(profile.id) {
+                      startingAnew = (profile.id, profile.name, confirmed)
+                  }
+              },
               network: { networkOf = profile },
               guestFullScreen: { center.toggleGuestFullScreen(profile.id) },
               edit: { editing = VMEditorView.Draft(profile: profile, isNew: false) },
@@ -313,7 +333,7 @@ struct VirtualMachinesScreen: View {
     }
 
     private func inspector(_ profile: VMProfile) -> some View {
-        VMInspector(row: row(for: profile), proxyEntry: profile.proxy.flatMap { proxyList?.list.entry(for: $0) },
+        VMInspector(row: row(for: profile), library: center.library, proxyEntry: profile.proxy.flatMap { proxyList?.list.entry(for: $0) },
                     dismiss: { selectedID = nil })
             .id(profile.id)
     }
@@ -531,6 +551,7 @@ private struct VMRow: View {
     let exit: ProxyCheckResult?
     let guest: VMGuestStatus?
     let disk: Int64?
+    var forecast: VMResources.Forecast?
     /// The machine sleeps: a saved state waits for its next start (instant wake).
     var asleep = false
     /// Why it was started anew at this start instead of woken.
@@ -584,6 +605,12 @@ private struct VMRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .help(allDetails)
+                }
+                if let forecast, forecast.tight, canStart {
+                    Label(forecast.balance, systemImage: "exclamationmark.triangle")
+                        .font(.lumenSecondary).foregroundStyle(Theme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(L("vm.budget.advice"))
                 }
                 if !profile.notes.isEmpty {
                     Text(profile.notes)
@@ -749,7 +776,7 @@ private struct VMRow: View {
             if let country { parts.append(CountryNames.name(for: country)) }
         }
         parts.append(profile.display.name)
-        parts.append(String(format: L("vm.row.memory"), profile.memoryGB))
+        parts.append(String(format: L("vm.row.memory"), state?.allocation?.memoryGB ?? profile.memoryGB))
         if let guest, let system = guest.systemVersion, !system.isEmpty {
             if let safari = guest.safariVersion, !safari.isEmpty {
                 parts.append(String(format: L("vm.row.system.safari"), system, safari))
@@ -761,17 +788,26 @@ private struct VMRow: View {
         return parts.joined(separator: " · ")
     }
 
+    private var startHint: String {
+        let hint = L(asleep ? "vm.row.wake.help" : "vm.row.start.help")
+        guard let forecast else { return hint }
+        return [hint, forecast.summary, forecast.balance].joined(separator: "\n")
+    }
+
     @ViewBuilder
     fileprivate var action: some View {
         switch state?.phase {
         case nil:
-            // One mark for both: a sleeping machine's row already says "opens at once" beside its name
+            // The sleeping machine already has a saved-state label beside its name.
             // (the owner, 15 November: no lightning on Open).
             Button(action: start) { Label(L(asleep ? "vm.row.wake" : "vm.row.start"), systemImage: "play.fill") }
                 .buttonStyle(.lumenSecondary)
                 .disabled(!canStart)
-                .help(canStart ? L(asleep ? "vm.row.wake.help" : "vm.row.start.help")
+                .help(canStart ? startHint
                     : startRefusal ?? String(format: L("vm.limit.reached"), VMRequirements.runningLimit))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.machineStart(profile.id)))
+                #endif
         case .checkingProxy?, .starting?:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -831,6 +867,7 @@ private struct VMRow: View {
 
 private struct VMInspector: View {
     let row: VMRow
+    let library: VMLibrary
     let proxyEntry: ProxyListEntry?
     let dismiss: () -> Void
     private var profile: VMProfile { row.profile }
@@ -859,6 +896,13 @@ private struct VMInspector: View {
                 if !profile.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     InspectorNoteSection(notes: profile.notes)
                 }
+                if let state = row.state, state.phase == .running {
+                    VMGuestUsageView(files: library.machine(for: profile.id), toolsVersion: row.guest?.toolsVersion)
+                        .id(state.launchID)
+                }
+                if let forecast = row.forecast {
+                    VMResourceView(forecast: forecast, library: library, id: profile.id, openStorage: row.openStorage)
+                }
                 inspectorSection(L("inspector.network")) {
                     if let proxy = profile.proxy {
                         if let label = proxyEntry?.label, !label.isEmpty { inspectorFact(L("inspector.proxy"), label) }
@@ -877,7 +921,12 @@ private struct VMInspector: View {
                 }
                 inspectorSection(L("vm.editor.section.system")) {
                     inspectorFact(L("inspector.device"), profile.display.name)
-                    inspectorFact(L("vm.editor.memory"), String(format: L("vm.row.memory"), profile.memoryGB))
+                    if let allocation = row.state?.allocation {
+                        inspectorFact(L("vm.editor.memory"), String(format: L("vm.row.memory"), allocation.memoryGB))
+                        inspectorFact(L("vm.editor.cores"), String(format: L("vm.editor.cores.count"), allocation.cores))
+                    } else if row.forecast == nil {
+                        inspectorFact(L("vm.editor.memory"), String(format: L("vm.row.memory"), profile.memoryGB))
+                    }
                     if let system = row.guest?.systemVersion { inspectorFact("macOS", system) } // l10n: not text
                     if let disk = row.disk, disk > 0 { inspectorFact(L("vm.inspector.disk"), VMText.bytes(disk)) }
                     inspectorFact(L("vm.inspector.created"), date(profile.createdAt))
@@ -1231,6 +1280,9 @@ struct VMEditorView: View {
                     .buttonStyle(.lumenPrimary)
                     .editorShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.machineSave))
+                    #endif
             }
         }
         .sheetFrame(width: 760, height: 686)
@@ -1328,11 +1380,23 @@ struct VMEditorView: View {
         return options + proxies.map { ($0.id.uuidString, Self.title(of: $0)) }
     }
 
+    private var proxyCountries: [String: String] {
+        var countries: [String: String] = [:]
+        for entry in proxies where entry.lastCheck?.isAlive == true {
+            countries[entry.id.uuidString] = entry.lastCheck?.countryCode
+        }
+        if proxyChoice == "current" { countries["current"] = draft.profile.countryCode }
+        return countries
+    }
+
     private var proxyField: some View {
         EditorField(L("vm.editor.proxy")) {
             EditorChoice(label: L("vm.editor.proxy"), selection: $proxyChoice,
                          symbol: { $0.isEmpty ? "arrow.right" : "network" },
-                         options: proxyOptions)
+                         options: proxyOptions, countries: proxyCountries)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.machineProxy))
+                #endif
             note(proxyChoice.isEmpty ? L("vm.editor.proxy.direct.note") : L("vm.editor.proxy.note"), warns: proxyChoice.isEmpty)
             note(udpNote)
             if proxies.isEmpty {
@@ -1441,7 +1505,13 @@ struct VMEditorView: View {
                            options: VMRequirements.memoryChoices
                                .filter { memoryChoices.contains($0) || $0 == memoryGB }
                                .map { (value: $0, title: String(format: L("vm.row.memory"), $0)) })
-            note(memoryNote, warns: memoryIsTight || memoryIsLow)
+            let forecast = nextLaunch
+            note(forecast.balance, warns: forecast.tight)
+            if forecast.tight {
+                note(L("vm.budget.advice"), warns: true)
+            } else if memoryIsLow {
+                note(String(format: L("vm.editor.memory.low"), memoryGB, recommendedMemoryGB), warns: true)
+            }
         }
         EditorField(L("vm.editor.cores")) {
             LumenSegmented(selection: $cores, options: [(value: 0, title: L("vm.editor.cores.mac"))]
@@ -1556,8 +1626,11 @@ struct VMEditorView: View {
         return "\(entry.displayName) — \(CountryNames.name(for: country.uppercased()))"
     }
 
-    private var memoryIsTight: Bool {
-        Int64(clamping: ProcessInfo.processInfo.physicalMemory) - Int64(memoryGB) * VMRequirements.gibibyte < 4 * VMRequirements.gibibyte
+    private var nextLaunch: VMResources.Forecast {
+        var profile = draft.profile
+        profile.memoryGB = memoryGB
+        profile.cores = cores == 0 ? nil : cores
+        return center.nextLaunch(of: profile)
     }
 
     /// What this Mac is offered for a machine's memory.
@@ -1571,14 +1644,6 @@ struct VMEditorView: View {
 
     /// Less than this Mac can spare a machine, and little for macOS with Safari: it will stutter.
     private var memoryIsLow: Bool { memoryGB < recommendedMemoryGB }
-
-    private var memoryNote: String {
-        if memoryIsTight {
-            return String(format: L("vm.editor.memory.tight"), VMText.bytes(Int64(clamping: ProcessInfo.processInfo.physicalMemory)))
-        }
-        if memoryIsLow { return String(format: L("vm.editor.memory.low"), memoryGB, recommendedMemoryGB) }
-        return L("vm.editor.memory.note")
-    }
 
     private func note(_ text: String, warns: Bool = false) -> some View {
         Text(text)

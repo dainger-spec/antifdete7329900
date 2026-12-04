@@ -187,6 +187,18 @@ func installErrorTranslation() {
 /// the reason the code gives, in English — follows in parentheses; the sentence itself is
 /// translated. Nil for errors that are not the core's.
 func translatedErrorText(_ error: Error) -> String? {
+    if error is BrowserCore.FileLock.FolderBusy { return L("sync.error.folderBusy") }
+    if error is LocalDirectorySyncTransport.InvalidObject { return L("sync.error.invalidFolderFile") }
+    if let problem = error as? RestorePointProblem {
+        switch problem {
+        case .full(let count): return String(format: L("restorePoints.error.full"), count)
+        case .notFound: return L("restorePoints.error.notFound")
+        case .damaged: return L("restorePoints.error.damaged")
+        case .busy: return L("restorePoints.error.busy")
+        case .recoveryNeeded: return L("restorePoints.error.recovery")
+        case .insufficientSpace: return L("restorePoints.error.space")
+        }
+    }
     if let error = error as? CoreError {
         switch error {
         case .authenticationFailed: return L("error.core.authenticationFailed")

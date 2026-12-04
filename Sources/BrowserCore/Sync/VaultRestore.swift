@@ -13,7 +13,7 @@ import Foundation
 /// - **Never half a vault.** The vault is built in a folder of its own inside the vault's folder
 ///   (`restore-staging/<vault id>/`), by the engine's own run, and moved into place only once all of
 ///   it is there — by renames written down first (`move.json`), `vault.json` the last: a move cut
-///   short is finished at the app's next start (`finishInterruptedMoves`), before it looks for a vault.
+///   short is checked again at startup (`recoverInterruptedMove`) before setup or unlock.
 /// - **Not from the beginning again.** The folder keeps the engine's own records (`sync-state.bin`):
 ///   the same restore asked again — after a lost connection, after the app was quit — fetches only
 ///   what is not here yet. What was brought goes only by the person's own Discard
@@ -45,6 +45,8 @@ public enum VaultRestore {
         /// The vault at the place changed under the run — its data deleted, or put back from a copy —
         /// and what the run brought is not all of it. What is here is kept; the next run goes on.
         case changedMeanwhile
+        case damagedStaging
+        case movePending
         /// The person stopped it. What is here is kept.
         case stopped
     }
@@ -109,16 +111,21 @@ public enum VaultRestore {
         // Only now, the password known to open it, is anything written.
         let url = MasterVault.headerURL(in: directory)
         try checkStagingDirectories(directory, in: root)
+        guard try !hasMoveRecord(in: directory) else { throw Problem.movePending }
         let headerType = try entryType(url)
         guard headerType == nil || headerType == S_IFREG else { throw Problem.notThisVault }
         let continued = headerType != nil
-        if continued {
-            // The header as the place has it now: the master password may have been changed on
-            // another device since this restore began (the same key, wrapped anew).
-            let encoded = try JSONCoding.encoder.encode(header)
-            if (try? SecureFile.read(url)) != encoded { try SecureFile.write(encoded, to: url) }
-        } else {
-            try MasterVault.createHeader(header, in: directory)
+        do {
+            if continued {
+                // The header as the place has it now: the master password may have been changed on
+                // another device since this restore began (the same key, wrapped anew).
+                let encoded = try JSONCoding.encoder.encode(header)
+                if (try? SecureFile.read(url)) != encoded { try SecureFile.write(encoded, to: url) }
+            } else {
+                try MasterVault.createHeader(header, in: directory)
+            }
+        } catch {
+            throw translate(error, at: root)
         }
         return Staged(vault: vault, continued: continued)
     }
@@ -166,6 +173,7 @@ public enum VaultRestore {
         public var bytes: Int64
         /// Files a restore begun before had brought: not fetched again.
         public var alreadyHere: Int
+        public var verifying = false
 
         public init(listed: Int, fetched: Int, bytes: Int64, alreadyHere: Int) {
             self.listed = listed
@@ -202,6 +210,7 @@ public enum VaultRestore {
                                 target: DeviceSettings.SyncTarget?,
                                 progress: (@Sendable (Progress) -> Void)? = nil) async throws -> Outcome {
         do {
+            try beginDownload(in: staged.root)
             let repository = try ProfileRepository(vault: staged)
             if let target {
                 var settings = try DeviceSettings.load(from: staged)
@@ -231,6 +240,11 @@ public enum VaultRestore {
             settings.lastSync = DeviceSettings.SyncStatus(report: shown)
             if let target { settings.syncTarget = target }
             try settings.save(to: staged)
+            let counts = readOnly.counts
+            var checking = Progress(listed: counts.listed, fetched: counts.fetched, bytes: counts.bytes, alreadyHere: here)
+            checking.verifying = true
+            progress?(checking)
+            try recordDownload(repository, transport: readOnly)
             return Outcome(profiles: repository.list(), withoutSettings: look.withoutSettings,
                            bytes: readOnly.counts.bytes, withheld: readOnly.withheld.count)
         } catch {
@@ -251,7 +265,7 @@ public enum VaultRestore {
 
     /// After a run: the files the place lists for the index's profiles that are not here (`missing`),
     /// and the profiles whose settings the place does not list at all.
-    private static func whatIsNotHere(_ repository: ProfileRepository,
+    static func whatIsNotHere(_ repository: ProfileRepository,
                                       listed: [RemoteObjectInfo]) throws -> (missing: Int, withoutSettings: [ProfileSummary]) {
         let codec = try SyncCodec(vault: repository.vault)
         let there = Set(listed.map(\.objectID))
@@ -272,6 +286,9 @@ public enum VaultRestore {
     static func translate(_ error: Error, at directory: URL) -> Error {
         if error is Problem { return error }
         if error is CancellationError { return Problem.stopped }
+        // Foundation can report ENOSPC directly and remove the partial file before
+        // we sample free space. A quota can also be exhausted on a non-full volume.
+        if StorageSpace.exhausted(by: error) { return Problem.diskFull }
         guard let core = error as? CoreError else { return error }
         switch core {
         case .newerFormat(let what, _, _):
@@ -293,43 +310,76 @@ public enum VaultRestore {
         var format = 1
         /// What is moved, in this order; `vault.json` the last — with it there, this Mac has the vault.
         var names: [String]
+        // Format 1 journals from earlier versions have no digest.
+        var checksum: Data? = nil
+    }
+
+    /// Keep verification on the generic executor while inheriting the caller's cancellation.
+    public static func install(_ staged: UnlockedVault, root: URL,
+                               committing: @Sendable () -> Void) async throws -> UnlockedVault {
+        do { return try moveIntoPlace(staged, root: root, committing: committing) }
+        catch { throw translate(error, at: staged.root) }
     }
 
     /// Moves the staged vault into the vault's folder and gives it back open there. Refuses, before
     /// anything is moved, where a vault is, or where anything the staging holds has a namesake in the
     /// vault's folder: the staging then stays whole, to be moved once the way is clear.
-    public static func moveIntoPlace(_ staged: UnlockedVault, root: URL) throws -> UnlockedVault {
+    public static func moveIntoPlace(_ staged: UnlockedVault, root: URL,
+                                     committing: () -> Void = {}) throws -> UnlockedVault {
         let directory = stagingDirectory(for: staged.vaultID, in: root)
         guard directory.standardizedFileURL.path == staged.root.standardizedFileURL.path else { throw Problem.notThisVault }
         try FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
             guard !MasterVault.exists(in: root) else { throw Problem.vaultHere }
-            try completeMove(staged.vaultID, from: directory, to: root, mayBegin: true)
+            try completeMove(staged.vaultID, from: directory, to: root, mayBegin: true, committing: committing)
         }
         return try staged.moved(to: root)
     }
 
-    private static let vaultFileName = "vault.json"
+    static let vaultFileName = "vault.json"
 
-    /// Only a journal written before the first rename permits recovery on startup.
+    /// A lightweight startup check. Do not open a different vault's abandoned
+    /// journal over a vault already present on this Mac.
+    private static func pendingMoves(in root: URL) throws -> [(UUID, URL)] {
+        let staging = stagingRoot(in: root)
+        guard try entryType(staging) == S_IFDIR else { return [] }
+        let moves: [(UUID, URL)] = try FileManager.default.contentsOfDirectory(atPath: staging.path).compactMap { name in
+            guard let id = UUID(uuidString: name) else { return nil }
+            let directory = staging.appendingPathComponent(name, isDirectory: true)
+            guard try entryType(directory) == S_IFDIR,
+                  try hasMoveRecord(in: directory) else { return nil }
+            return (id, directory)
+        }
+        guard !moves.isEmpty, MasterVault.exists(in: root) else { return moves }
+        let installed = try MasterVault.readHeader(in: root).vaultID
+        return moves.filter { $0.0 == installed }
+    }
+
+    public static func needsMoveRecovery(in root: URL) -> Bool {
+        (try? !pendingMoves(in: root).isEmpty) ?? true
+    }
+
+    /// Keep the historical Boolean API for callers only interested in success.
     @discardableResult
     public static func finishInterruptedMoves(in root: URL) -> Bool {
-        let staging = stagingRoot(in: root)
-        guard (try? entryType(staging)) == S_IFDIR,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: staging.path),
-              !names.isEmpty else { return false }
-        return (try? FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
-            var finished = false
-            for name in names {
-                guard let id = UUID(uuidString: name) else { continue }
-                let directory = staging.appendingPathComponent(name, isDirectory: true)
-                if (try? completeMove(id, from: directory, to: root, mayBegin: false)) != nil { finished = true }
-            }
-            return finished
-        }) ?? false
+        (try? recoverInterruptedMove(in: root)) ?? false
+    }
+
+    /// Startup must distinguish a failed move from a fresh Mac. In particular
+    /// it must not offer to create another vault over a partially moved copy.
+    @discardableResult
+    public static func recoverInterruptedMove(in root: URL) throws -> Bool {
+        guard needsMoveRecovery(in: root) else { return false }
+        return try FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
+            let moves = try pendingMoves(in: root)
+            guard let (id, directory) = moves.first else { return false }
+            guard moves.count == 1 else { throw Problem.movePending }
+            try completeMove(id, from: directory, to: root, mayBegin: false)
+            return true
+        }
     }
 
     /// lstat keeps absence distinct from an unreadable entry and never follows the final link.
-    private static func entryType(_ url: URL) throws -> mode_t? {
+    static func entryType(_ url: URL) throws -> mode_t? {
         var info = stat()
         if lstat(url.path, &info) == 0 { return info.st_mode & S_IFMT }
         if errno == ENOENT { return nil }
@@ -342,24 +392,18 @@ public enum VaultRestore {
         }
     }
 
-    private static func completeMove(_ id: UUID, from directory: URL, to root: URL, mayBegin: Bool) throws {
+    private static func completeMove(_ id: UUID, from directory: URL, to root: URL, mayBegin: Bool,
+                                     committing: () -> Void = {}) throws {
         guard try entryType(stagingRoot(in: root)) == S_IFDIR, try entryType(directory) == S_IFDIR else {
             throw CoreError.vaultNotFound
         }
         let journalURL = directory.appendingPathComponent(journalName)
         let journalType = try entryType(journalURL)
-        let journal: Journal
-        if journalType == S_IFREG {
-            journal = try JSONDecoder().decode(Journal.self, from: SecureFile.read(journalURL))
-        } else if journalType == nil && mayBegin {
-            let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            guard entries.contains(vaultFileName) else { throw CoreError.vaultNotFound }
-            journal = Journal(names: entries.filter { !$0.hasPrefix(".") && $0 != vaultFileName }.sorted() + [vaultFileName])
-        } else {
-            throw CoreError.corruptData("missing or unreadable restore journal")
-        }
+        let records = try moveRecords(in: directory, mayBegin: mayBegin)
+        let journal = records.journal
         let names = journal.names
-        guard journal.format == 1, names.last == vaultFileName,
+        guard (journal.format == 1 && journal.checksum == nil) || (journal.format == 2 && journal.checksum?.count == 32),
+              names.last == vaultFileName,
               Set(names.map { $0.lowercased() }).count == names.count,
               names.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("/") && !$0.contains("\0")
                   && $0.lowercased() != journalName && $0.lowercased() != stagingName }) else {
@@ -378,7 +422,7 @@ public enum VaultRestore {
                 pending.append(name)
                 if targetType != nil && (targetType != S_IFDIR || blocks(destination)) { conflicts.append(name) }
             } else {
-                guard journalType != nil, pending.isEmpty, targetType == S_IFREG || targetType == S_IFDIR else {
+                guard records.source != .download, pending.isEmpty, targetType == S_IFREG || targetType == S_IFDIR else {
                     throw CoreError.corruptData("restore entry is missing or out of order: \(name)")
                 }
             }
@@ -387,8 +431,31 @@ public enum VaultRestore {
         let headerRoot = pending.isEmpty ? root : directory
         guard try entryType(MasterVault.headerURL(in: headerRoot)) == S_IFREG,
               try MasterVault.readHeader(in: headerRoot).vaultID == id else { throw Problem.notThisVault }
-        if journalType == nil {
+        if let checksum = journal.checksum {
+            let remaining = Set(pending)
+            let actual = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                .filter { !$0.hasPrefix(".") && $0 != journalName }
+            guard Set(actual) == remaining else { throw Problem.damagedStaging }
+            let found = try digest(id, names: names) { name in
+                (remaining.contains(name) ? directory : root).appendingPathComponent(name)
+            }
+            guard checksum == found else { throw Problem.damagedStaging }
+        }
+        if records.source == .download || records.source == .mirror {
+            if journalType != nil {
+                // Keep unreadable metadata outside both the move set and temp cleanup.
+                // The verified committed receipt still blocks setup if we stop here.
+                let saved = directory.appendingPathComponent(".damaged-move-" + UUID().uuidString)
+                try FileManager.default.moveItem(at: journalURL, to: saved)
+            } else if records.source == .download {
+                try Task.checkCancellation()
+                committing()
+                try Task.checkCancellation()
+            }
             try SecureFile.write(JSONEncoder().encode(journal), to: journalURL)
+        }
+        if journal.format == 2, records.source == .download || records.source == .primary, !pending.isEmpty {
+            try writeCommittedReceipt(journal, in: directory)
         }
         for name in pending {
             let source = directory.appendingPathComponent(name), destination = root.appendingPathComponent(name)
@@ -397,10 +464,12 @@ public enum VaultRestore {
             }
             try FileManager.default.moveItem(at: source, to: destination)
         }
-        // All of it is in place. What is left is the journal and, at most, temporary files an
-        // interrupted write of this restore left (`SecureFile`): the restore's own, holding nothing
-        // that is not in place. The folders go only when empty.
-        unlink(directory.appendingPathComponent(journalName).path)
+        // Leave move.json as the final commit marker, including on a cleanup failure.
+        // Any damaged metadata kept for inspection stays in the staging directory.
+        if unlink(directory.appendingPathComponent(receiptName).path) != 0 && errno != ENOENT {
+            throw CoreError.io("finish restore receipt")
+        }
+        guard unlink(journalURL.path) == 0 else { throw CoreError.io("finish restore journal") }
         for leftover in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         where leftover.hasPrefix(".") && leftover.hasSuffix(".tmp") {
             unlink(directory.appendingPathComponent(leftover).path)
@@ -442,19 +511,24 @@ public enum VaultRestore {
     /// on this Mac. Nothing at the sync location is touched, and nothing of a vault this Mac has.
     /// Never one whose move into place has begun (it is finished instead, `finishInterruptedMoves`).
     public static func discardStagingBecauseThePersonAsked(_ vaultID: UUID, in root: URL) throws {
-        let restoreStaging = stagingDirectory(for: vaultID, in: root)
-        try checkStagingDirectories(restoreStaging, in: root)
-        guard FileManager.default.fileExists(atPath: restoreStaging.path) else { return }
-        guard try entryType(restoreStaging.appendingPathComponent(journalName)) == nil else {
-            throw CoreError.io("this restore is being moved into place; it is finished at the next start, not discarded")
+        guard try entryType(root) != nil else { return }
+        // Never race the transition from a download to a committed move.
+        // Discard runs from the UI, so report a busy install immediately.
+        try FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore"), ifBusy: Problem.movePending) {
+            let restoreStaging = stagingDirectory(for: vaultID, in: root)
+            try checkStagingDirectories(restoreStaging, in: root)
+            guard FileManager.default.fileExists(atPath: restoreStaging.path) else { return }
+            guard try !hasMoveRecord(in: restoreStaging) else {
+                throw CoreError.io("this restore is being moved into place; it is finished at the next start, not discarded")
+            }
+            do {
+                // The one removal of a restore's staging (scripts/check_deletion_paths.py).
+                try FileManager.default.removeItem(at: restoreStaging)
+            } catch {
+                throw CoreError.io("remove the unfinished restore: \(error)")
+            }
+            rmdir(stagingRoot(in: root).path)
         }
-        do {
-            // The one removal of a restore's staging (scripts/check_deletion_paths.py).
-            try FileManager.default.removeItem(at: restoreStaging)
-        } catch {
-            throw CoreError.io("remove the unfinished restore: \(error)")
-        }
-        rmdir(stagingRoot(in: root).path)
     }
 
     // MARK: Room on the disk
@@ -579,6 +653,8 @@ extension VaultRestore.Problem: CustomStringConvertible {
         case .filesInTheWay(let names): return "The vault's folder holds a vault's files (\(names.joined(separator: ", "))); nothing is written over them"
         case .notEnoughSpace(let free, let needed): return "Not enough free space to bring the vault (\(free) bytes free, \(needed) needed)"
         case .diskFull: return "The disk is full; what was brought is kept"
+        case .damagedStaging: return "The downloaded vault copy could not be verified"
+        case .movePending: return "The vault transfer has already begun"
         case .changedMeanwhile: return "The vault at the sync location changed while it was being brought; what was brought is kept"
         case .stopped: return "Stopped; what was brought is kept"
         }

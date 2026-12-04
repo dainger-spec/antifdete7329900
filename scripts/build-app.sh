@@ -151,6 +151,9 @@ PROFILE_EXECUTABLE="$APP/Contents/MacOS/LumenProfile"
 copy_swift_executable "$BIN_DIR/PrivacyBrowser" "$PROFILE_EXECUTABLE"
 sed "s/\$(BUNDLE_ID)/$BUNDLE_ID/g" Resources/Info.plist > "$APP/Contents/Info.plist"
 PLIST="$APP/Contents/Info.plist"
+if [[ "$BUNDLE_ID" == io.lumenbrowser.Lumen.LocalPreview ]]; then
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Lumen Preview' "$PLIST"
+fi
 [[ -z "${APP_VERSION:-}" ]] || /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$PLIST"
 [[ -z "${APP_BUILD:-}" ]] || /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$PLIST"
 # What the app trusts for updates (docs/UPDATES.md §2): the feed, the keys of its signatures, and

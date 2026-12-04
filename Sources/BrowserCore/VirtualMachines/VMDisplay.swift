@@ -66,6 +66,7 @@ public enum VMRequirements {
     /// The processors a profile may ask for instead of a Mac's eight: fewer spare this Mac.
     public static let coreChoices = [4, 6, 8]
     public static let standardMemoryGB = 4
+    public static let hostReserveBytes: Int64 = 4 * gibibyte
 
     /// The memory a new machine gets on a Mac that has `hostMemory` bytes. macOS with Safari runs
     /// in 4 GB and stutters there as soon as a few pages are open (it is then short of memory and
@@ -87,7 +88,7 @@ public enum VMRequirements {
     /// a Mac with 8 GB take all of it, and the Mac and both machines then work from the disk. A
     /// warning, never a refusal: the person may know better.
     public static func isMemoryTight(hostMemory: Int64, runningGB: [Int]) -> Bool {
-        !runningGB.isEmpty && memoryLeft(hostMemory: hostMemory, runningGB: runningGB) < 4 * gibibyte
+        !runningGB.isEmpty && memoryLeft(hostMemory: hostMemory, runningGB: runningGB) < hostReserveBytes
     }
 
     /// Safari reports at most 8 cores, and no Mac with Apple silicon has fewer: a machine with
@@ -123,7 +124,7 @@ public enum VMRequirements {
         let needed = setupBytes(downloadBytes: downloadBytes)
         if freeDisk < needed { problems.append(.notEnoughDisk(needed: needed, free: freeDisk)) }
         let machine = Int64(machineMemoryGB) * gibibyte
-        if hostMemory - machine < 4 * gibibyte { problems.append(.littleMemory(machine: machine, host: hostMemory)) }
+        if hostMemory - machine < hostReserveBytes { problems.append(.littleMemory(machine: machine, host: hostMemory)) }
         return problems
     }
 

@@ -374,6 +374,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
     /// mode and its reason are read, not only found in the toolbar (`SimplifiedModeNotice`).
     func windowDidBecomeKey(_ notification: Notification) {
         guard !isForWarmUp else { return }
+        session?.requestTabSave()
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let chip = self.simplifiedChip else { return }
@@ -412,6 +413,32 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
 
     // MARK: Tabs
 
+    /// Build the strip once, in saved order, before the window is shown. A click
+    /// starts its page immediately, even while the background slots are busy.
+    func restoreTabs(_ saved: OpenTabs.Window) {
+        guard let session, tabs.isEmpty, saved.tabs.indices.contains(saved.selected) else { return }
+        tabs = saved.tabs.map { address in
+            let tab = BrowserTab(configuration: session.makeWebViewConfiguration(), context: session.tabContext)
+            tab.host = self
+            tab.webView.pageZoom = BrowsingPreferences.current.pageZoom
+            tab.queueRestore(address)
+            return tab
+        }
+        selectTab(at: saved.selected)
+        let pacing = RestoredPagePacing(first: selectedTab?.webView)
+        Task { @MainActor [weak self] in
+            while self?.advanceRestore(pacing) == true {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private func advanceRestore(_ pacing: RestoredPagePacing) -> Bool {
+        guard !isClosing, let next = tabs.first(where: { $0.awaitingRestore }) else { return false }
+        if pacing.allowsBackground(tabs.lazy.map { $0.webView }) { next.startRestoreIfNeeded() }
+        return true
+    }
+
     /// Adds a tab. `configuration` is only passed for popups (WebKit supplies it); otherwise the
     /// session's standard configuration is used. `afterSelected` nil: where the app's settings put
     /// a new tab (next to the current one, or after the last); the tab's pages open at the zoom the
@@ -435,6 +462,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
             if url == nil && configuration == nil { focusAddressBar() }
         } else {
             refreshChrome()
+            if !isForWarmUp { session.requestTabSave() }
         }
         return tab
     }
@@ -444,6 +472,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
         guard tabs.indices.contains(index) else { return }
         selectedTab?.passwords.closeSuggestions()
         selectedIndex = index
+        if !isForWarmUp { session?.requestTabSave() }
+        tabs[index].startRestoreIfNeeded()
         let webView = tabs[index].webView
         if webView.superview !== webContainer {
             webContainer.subviews.forEach { $0.removeFromSuperview() }
@@ -467,7 +497,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
             return
         }
         let tab = tabs.remove(at: index)
-        if let url = tab.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+        if let url = tab.restorableURL, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
             recentlyClosed.append(url)
             if recentlyClosed.count > 25 { recentlyClosed.removeFirst() }
         }
@@ -565,6 +595,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
     // MARK: Chrome
 
     private static func profileExit(of session: BrowserSession) -> ProfileExit {
+        if session.configuration.checkPrivateRelayAtLaunch { return .privateRelay }
         guard let proxy = session.configuration.proxy else { return .direct }
         return .proxy(endpoint: "\(proxy.host):\(proxy.port)", countryCode: session.exitLocation?.countryCode)
     }
@@ -737,7 +768,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSTex
     /// The window's tabs as a start can open them again (Settings → Startup → restore tabs): every
     /// tab's address, and the one shown.
     var openTabs: OpenTabs.Window {
-        OpenTabs.Window(tabs: tabs.map { $0.url ?? Self.blankPage }, selected: selectedIndex)
+        OpenTabs.Window(tabs: tabs.map { $0.restorableURL ?? Self.blankPage }, selected: selectedIndex)
     }
 
     /// `openTabs` as it was when the window closed: its tabs are gone after.
@@ -766,6 +797,7 @@ extension BrowserWindowController: BrowserTabHost {
 
     func tabDidChange(_ tab: BrowserTab) {
         guard !isClosing else { return }
+        if !isForWarmUp { session?.requestTabSave() }
         refreshChrome()
     }
 

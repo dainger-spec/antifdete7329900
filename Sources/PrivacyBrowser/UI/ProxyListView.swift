@@ -75,7 +75,12 @@ struct ProxyListPanel: View {
     @State private var exporting = false
     @State private var assigning: ProxyAssignView.Request?
     @State private var editing: ProxyListEntry?
-    @State private var confirmingDelete = false
+    // A background check can move rows into or out of the active filter
+    // while the confirmation is open. Only remove the original selection.
+    @State private var pendingRemoval: Set<UUID>?
+    private var confirmingDelete: Binding<Bool> {
+        Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } })
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -104,10 +109,10 @@ struct ProxyListPanel: View {
             if selectedVisible.isEmpty, let first = visible.first { selection = [first.id] }
         }
         .sheet(item: $adding) { request in
-            ProxyAddSheet(proxies: proxies, request: request) { added in selection = [added] }
+            ProxyAddSheet(proxies: proxies, request: request) { added in reveal([added]) }
         }
         .sheet(isPresented: $importing) {
-            ProxyImportView(proxies: proxies) { added in selection = Set(added) }
+            ProxyImportView(proxies: proxies) { added in reveal(Set(added)) }
         }
         .sheet(isPresented: $exporting) {
             ProxyExportView(proxies: proxies, selection: selectedVisible)
@@ -120,14 +125,14 @@ struct ProxyListPanel: View {
                 ProxyEditView(proxies: proxies, entry: entry, profileCount: profileCount(entry))
             }
         }
-        .confirmationDialog(String(format: L("proxies.delete.title"), selectedVisible.count), isPresented: $confirmingDelete,
-                            titleVisibility: .visible) {
+        .alert(String(format: L("proxies.delete.title"), pendingRemoval?.count ?? 0),
+               isPresented: confirmingDelete, presenting: pendingRemoval) { ids in
+            Button(L("common.cancel"), role: .cancel) {}.keyboardShortcut(.defaultAction)
             Button(L("proxies.delete.confirm"), role: .destructive) {
-                proxies.remove(selectedVisible)
-                selection = []
+                if proxies.remove(ids) { selection.subtract(ids) }
             }
-        } message: {
-            Text(deleteMessage)
+        } message: { ids in
+            Text(deleteMessage(ids))
         }
     }
 
@@ -162,7 +167,7 @@ struct ProxyListPanel: View {
                 }
             }
             .overlay(alignment: .trailing) {
-                if inspectorOver {
+                if inspectorOver && !selectedVisible.isEmpty {
                     inspector(top: 8, opaque: true)
                         .shadow(color: .black.opacity(0.55), radius: 30, x: -6)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -251,13 +256,22 @@ struct ProxyListPanel: View {
         }
     }
 
+    private func reveal(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        if !ids.isSubset(of: Set(shown.map(\.id))) {
+            search = ""
+            filter = .all
+        }
+        selection = ids
+    }
+
     private func profileCount(_ entry: ProxyListEntry) -> Int {
         profileCounts[ProxyList.identity(of: entry.proxy)] ?? 0
     }
 
     /// Profiles keep their own copy of a proxy: removing it from the list takes it from none.
-    private var deleteMessage: String {
-        let used = proxies.entries.filter { selectedVisible.contains($0.id) }.reduce(0) { $0 + profileCount($1) }
+    private func deleteMessage(_ ids: Set<UUID>) -> String {
+        let used = proxies.entries.filter { ids.contains($0.id) }.reduce(0) { $0 + profileCount($1) }
         guard used > 0 else { return L("proxies.delete.message") }
         return L("proxies.delete.message") + " " + String(format: L("proxies.delete.used"), used)
     }
@@ -285,6 +299,9 @@ struct ProxyListPanel: View {
             }
             LumenSearchField(text: $search, prompt: L("proxies.search"))
                 .frame(maxWidth: 240)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.proxySearch))
+                #endif
             Button {
                 showsInspector.wrappedValue.toggle()
             } label: {
@@ -371,7 +388,7 @@ struct ProxyListPanel: View {
             Button(L("proxies.export")) { exporting = true }
                 .disabled(proxies.entries.isEmpty)
             Divider()
-            Button(L("proxies.delete"), role: .destructive) { confirmingDelete = true }
+            Button(L("proxies.delete"), role: .destructive) { pendingRemoval = selectedVisible }
                 .disabled(selectedVisible.isEmpty)
         }
         .help(L("profiles.menu.more"))
@@ -408,18 +425,30 @@ struct ProxyListPanel: View {
                         .listStyle(.plain)
                         .overlay {
                             if visible.isEmpty {
-                                Text(L("proxies.noMatches")).font(.lumenBody).foregroundStyle(Theme.textSecondary)
+                                VStack(spacing: 12) {
+                                    Text(L("proxies.noMatches")).font(.lumenBody).foregroundStyle(Theme.textSecondary)
+                                    Button(L("profiles.showAll")) {
+                                        search = ""
+                                        filter = .all
+                                    }
+                                    .buttonStyle(.lumenSecondary)
+                                    #if DEBUG
+                                    .background(SettingsFlowCheck.mark(.resetProxyFilter))
+                                    #endif
+                                }
                             }
                         }
                         .scrollContentBackground(.hidden)
                         .contextMenu(forSelectionType: UUID.self) { ids in
-                            if !ids.isEmpty { menu(for: ids) }
+                            let targets = ids.intersection(shown.map(\.id))
+                            if !targets.isEmpty { menu(for: targets) }
                         } primaryAction: { ids in
                             // Double-click: check them again.
-                            if !proxies.isChecking { proxies.check(ids) }
+                            let targets = ids.intersection(shown.map(\.id))
+                            if !targets.isEmpty && !proxies.isChecking { proxies.check(targets) }
                         }
                         .onDeleteCommand {
-                            if !selectedVisible.isEmpty { confirmingDelete = true }
+                            if !selectedVisible.isEmpty { pendingRemoval = selectedVisible }
                         }
                         .onAppear {
                             // Opened for one proxy (a profile's): it is in view.
@@ -452,15 +481,15 @@ struct ProxyListPanel: View {
         Divider()
         Button(L("proxies.menu.delete"), role: .destructive) {
             selection = ids
-            confirmingDelete = true
+            pendingRemoval = ids
         }
     }
 
     // MARK: The inspector
 
-    /// Shown: turned on, and there are proxies.
+    /// Keep an empty search and its reset button visible at narrow widths.
     private var inspectorShown: Bool {
-        showsInspector.wrappedValue && !proxies.entries.isEmpty
+        showsInspector.wrappedValue && !shown.isEmpty
     }
 
     /// `top`: where its content starts (`ProfilesScreen.inspector(top:)`).
@@ -482,7 +511,7 @@ struct ProxyListPanel: View {
                 ProxySelectionInspectorView(count: selectedVisible.count, checking: proxies.isChecking,
                                             check: { proxies.check(selectedVisible) },
                                             assign: { assigning = ProxyAssignView.Request(profileIDs: [], proxyIDs: selectedVisible) },
-                                            delete: { confirmingDelete = true })
+                                            delete: { pendingRemoval = selectedVisible })
             } else {
                 LumenEmptyHint(symbol: "sidebar.right", text: L("inspector.proxy.empty"))
                     .padding(24)
@@ -522,11 +551,13 @@ struct ProxyColumns {
 
     /// The table beside the inspector under the header: the proxy, where it exits as a country's
     /// code, its state — the type and the latency are the inspector's.
-    /// The column's title whole («ВЫХ…» at 40), and the longest state beside it. Together no wider
-    /// than 242: a 1024-point window keeps the table beside the inspector (wider, it went under it).
-    static let compactExit: CGFloat = 56
+    /// Leave room for COUNTRY and its sort arrow, without moving the inspector
+    /// over the table at the minimum window width. Long addresses elide in the middle.
+    static let compactExit: CGFloat = 76
     static let compactState: CGFloat = 184
-    static let minimumCompactWidth: CGFloat = 2 * 12 + 2 * Self.inset + 2 * 8 + 150 + Self.compactExit + Self.compactState + 2 * Self.gap
+    static let minimumCompactName: CGFloat = 130
+    static let minimumCompactWidth: CGFloat = 2 * 12 + 2 * Self.inset + 2 * 8 + Self.minimumCompactName
+        + Self.compactExit + Self.compactState + 2 * Self.gap
 
     let showsIP: Bool
     let compact: Bool
@@ -689,13 +720,12 @@ private struct ProxyRow: View {
     }
 }
 
-/// How long it takes to get through a proxy (the design's latency): a short bar against 500 ms and
-/// the milliseconds, amber when slower than a page should wait; "—" without a measure.
+/// TCP connection time, on the same scale as the number in the inspector.
 struct ProxyLatency: View {
     let check: ProxyCheckResult?
 
     var body: some View {
-        if let check, check.isAlive, let latency = check.latencyMilliseconds {
+        if let check, check.isAlive, let latency = check.proxyConnectMilliseconds {
             let slow = ProxyCheckText.isSlow(check)
             HStack(spacing: 8) {
                 ZStack(alignment: .leading) {
@@ -711,10 +741,12 @@ struct ProxyLatency: View {
                     .monospacedDigit()
                     .lineLimit(1)
             }
+            .help(L("proxies.tcp.help"))
         } else {
             Text(verbatim: "—")
                 .font(.lumenBody)
                 .foregroundStyle(Theme.textTertiary)
+                .help(L("proxies.tcp.missing"))
         }
     }
 }
@@ -811,12 +843,12 @@ enum ProxyCheckText {
     /// "120 ms"; empty without one, and for a proxy that does not work.
     static func latency(_ check: ProxyCheckResult?) -> String {
         guard let check, check.isAlive else { return "" }
-        return check.latencyMilliseconds.map { String(format: L("proxies.latency"), $0) } ?? ""
+        return check.proxyConnectMilliseconds.map { String(format: L("proxies.latency"), $0) } ?? ""
     }
 
-    /// Slower than a page should wait for its first byte.
+    /// Apply the warning to the displayed TCP measurement.
     static func isSlow(_ check: ProxyCheckResult?) -> Bool {
-        check?.isAlive == true && (check?.latencyMilliseconds ?? 0) >= 1500
+        check?.isAlive == true && (check?.proxyConnectMilliseconds ?? 0) >= 1500
     }
 
     /// One line for a menu item (which shows text only): the flag, the name, the address and how
@@ -828,7 +860,7 @@ enum ProxyCheckText {
         guard let check = entry.lastCheck else { return title }
         if !state.isWorking { return title + " · " + state.shortText } // l10n: not text
         if let code = check.countryCode, let flag = CountryFlag.emoji(for: code) { title = flag + " " + title }
-        if let latency = check.latencyMilliseconds { title += " · " + String(format: L("proxies.latency"), latency) } // l10n: not text
+        if let latency = check.proxyConnectMilliseconds { title += " · " + String(format: L("proxies.latency"), latency) } // l10n: not text
         return title
     }
 
@@ -841,7 +873,7 @@ enum ProxyCheckText {
         return entries.enumerated().sorted { a, b in
             let (ra, rb) = (rank(a.element), rank(b.element))
             if ra != rb { return ra < rb }
-            let (la, lb) = (a.element.lastCheck?.latencyMilliseconds ?? .max, b.element.lastCheck?.latencyMilliseconds ?? .max)
+            let (la, lb) = (a.element.lastCheck?.proxyConnectMilliseconds ?? .max, b.element.lastCheck?.proxyConnectMilliseconds ?? .max)
             if la != lb { return la < lb }
             return a.offset < b.offset
         }.map(\.element)
@@ -877,11 +909,22 @@ struct ProxyEditView: View {
 
     @State private var label: String
     @State private var line: ProxyLine
-    @State private var checking = false
+    @State private var checkTask: Task<Void, Never>?
+    private var checking: Bool { checkTask != nil }
     @State private var error: String?
     /// The provider's IP-change link as typed, and whether a launch changes the IP first.
     @State private var changeLink: String
     @State private var changesOnLaunch: Bool
+
+    // A pending Save belongs to the exact draft the user submitted.
+    private struct Draft: Equatable {
+        let address, name, link: String
+        let onLaunch: Bool
+    }
+
+    private var draft: Draft {
+        Draft(address: line.text, name: label, link: changeLink, onLaunch: changesOnLaunch)
+    }
 
     /// `line`: what the field starts with (the screenshots' samples); by default the entry's proxy.
     init(proxies: ProxyListModel, entry: ProxyListEntry?, profileCount: Int, line: ProxyLine? = nil,
@@ -914,6 +957,9 @@ struct ProxyEditView: View {
                 EditorField(L("proxies.edit.name")) {
                     TextField(L("proxies.edit.name"), text: $label, prompt: Text(verbatim: ""))
                         .lumenField(entry?.address ?? L("proxies.edit.name.placeholder"), isEmpty: label.isEmpty)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.proxyDraftName))
+                        #endif
                 }
                 EditorField(L(entry == nil ? "proxies.add.field" : "proxies.edit.proxy")) {
                     ProxyLineField(line: $line, checking: checking, onCheck: check,
@@ -938,18 +984,35 @@ struct ProxyEditView: View {
                         .font(.lumenSecondary)
                         .foregroundStyle(Theme.danger)
                         .fixedSize(horizontal: false, vertical: true)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.proxyDraftError))
+                        #endif
                 }
             }
             SheetFooter {
-                Button(L("common.cancel")) { dismiss() }
+                Button(L("common.cancel")) {
+                    cancelCheck()
+                    dismiss()
+                }
                     .buttonStyle(LumenButtonStyle(kind: .ghost, height: Theme.buttonHeight))
                     .keyboardShortcut(.cancelAction)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.proxyDraftCancel))
+                    #endif
                 Button(L(entry == nil ? "proxies.add.action" : "common.save"), action: save)
                     .buttonStyle(.lumenPrimary)
                     .keyboardShortcut(.defaultAction)
                     .disabled(checking || proxies.loadError != nil)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.proxyDraftSave))
+                    #endif
             }
         }
+        .onChange(of: draft) { _, _ in
+            cancelCheck()
+            error = nil
+        }
+        .onDisappear { cancelCheck() }
         .sheetFrame(width: 560)
         .editorSurface()
         .overlay {
@@ -1015,14 +1078,36 @@ struct ProxyEditView: View {
         .padding(.vertical, 2)
     }
 
-    /// Check: the proxy the line names, on its own; what it finds goes to the list with Save.
+    private func cancelCheck() {
+        checkTask?.cancel()
+        checkTask = nil
+    }
+
     private func check() {
+        startCheck(saveOnSuccess: false)
+    }
+
+    private func startCheck(saveOnSuccess: Bool) {
         guard !checking, let proxy = line.checkable else { return }
-        checking = true
-        Task {
+        let submitted = draft
+        error = nil
+        checkTask = Task {
             let result = await ProxyChecker.check(proxy)
-            checking = false
+            // A cancelled request can still finish after another check has started.
+            guard !Task.isCancelled else { return }
+            checkTask = nil
+            guard submitted == draft else { return }
             line.check = ProxyLine.Check(proxy: proxy, result: result)
+            guard saveOnSuccess else { return }
+            if case .kindUnknown = line.reading {
+                error = L("editor.proxy.error.kindNotFound")
+                return
+            }
+            guard result.isAlive else {
+                error = L("editor.proxy.error.notWorking")
+                return
+            }
+            save()
         }
     }
 
@@ -1045,22 +1130,7 @@ struct ProxyEditView: View {
         case .kindUnknown(let read):
             if let entry, entry.kindKnown {
                 // Known before: profiles may use it. Never made unknown — checked first.
-                guard let checkable = line.checkable else { return }
-                checking = true
-                Task {
-                    let result = await ProxyChecker.check(checkable)
-                    checking = false
-                    line.check = ProxyLine.Check(proxy: checkable, result: result)
-                    if case .kindUnknown = line.reading {
-                        if line.currentCheck?.proxy == checkable { error = L("editor.proxy.error.kindNotFound") }
-                        return
-                    }
-                    guard result.isAlive else {
-                        error = L("editor.proxy.error.notWorking")
-                        return
-                    }
-                    save()
-                }
+                startCheck(saveOnSuccess: true)
                 return
             }
             proxy = read

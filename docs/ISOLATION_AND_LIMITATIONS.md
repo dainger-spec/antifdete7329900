@@ -39,6 +39,7 @@ since):
 | Nothing handed outside the profile | in a profile's tab of ours: no link preview, even when asked for; no Services requestor for the selection; the context menu keeps Copy and the link items and loses Search with Google, Look Up, Translate, Share, Quick Note, Writing Tools and Services; WebKit's directories of this app are excluded from Time Machine (the build without the sandbox; a SKIP in the sandboxed one) |
 | Certificates with a proxy | the self-test proxy answers every TLS handshake in its tunnels with a certificate whose chain is complete only for a client that fetches the intermediate from the address the certificate names (`pbaiacanary.leak.example.com`): in a proxied profile's tab the certificate is checked without a fetch and refused at the handshake, through the proxy; the same kind of certificate (`pbaiacontrol`) loaded without a proxy is the control, which the system does fetch and the capture must see (§4a) |
 | Profile export and import | a profile whose sealed WebKit store holds a cookie is exported to a `.pbprofile` file (in which neither the cookie nor the profile's name is readable; a wrong password opens nothing), imported as a new profile, and the new profile's first request carries the cookie |
+| Interrupted or damaged profile file | `ProfileTransferTests` changes or truncates the last byte after preview. Import refuses both copies. The existing same-name profile, notes and index survive. Retrying with the intact file creates a separate profile. |
 | Proxy: 407 without credentials | the launch is refused ("needs credentials") and the data is sealed again; nothing opens, directly or otherwise |
 | Proxy: `Accept-Language` | the header the proxy sees is the language the app decided at its first launch (`de-DE,de;q=0.9` in the self-test) |
 | Time zone from the proxy | a profile with a proxy and *Time zone of the proxy's location* runs in the time zone the lookup through the proxy returned, cached per profile |
@@ -866,8 +867,10 @@ and to nothing else, in two parts:
    connections; with the login it has, it asks for a tunnel to the first geolocation service (at a
    profile's launch: to its start page's site). The target is a name the proxy resolves (SOCKS5
    ATYP 3, `CONNECT host:port`): this Mac never resolves it and never connects to it. The tunnel
-   is closed as soon as the proxy says it is open; two more are opened for the latency (the median
-   of three is shown). Each way of failing is its own verdict, so that the report can say what to
+   is closed as soon as the proxy says it is open. The list normally uses the median TCP
+   connection time across three successful samples. TLS proxies have one connection sample.
+   Tunnel setup and IP service response include extra work. Neither is a substitute for a
+   missing TCP measurement. Each way of failing is its own verdict, so that the report can say what to
    do: the name does not exist, or the resolver failed; the port refuses the connection, cannot be
    reached, or never answers it; the port takes the connection and then says nothing — the most
    common case, what a proxy whose IP whitelist does not have this Mac's address does, or one
@@ -1800,9 +1803,31 @@ sign-up, a warm-up or a cookie import, and back again if it went wrong. Not its 
 passwords, codes or bookmarks: a restore never takes away what the person set up. The files are
 copied as they are on disk, still encrypted under the profile's key (on APFS a copy is a clone), into
 `restore-points/<id>/` in the profile's folder, with a description sealed under the profile's key
-(`point.bin`). At most 20 per profile. A restore keeps the state it replaces as a point first
-("Before a restore"), so it can be undone, then puts each file back atomically; a file the point
-did not have (say no open tabs then) is removed — its copy is in the point just made.
+(`point.bin`). At most 20 per profile. A restore needs one free slot for the state it
+replaces. An absent file in the selected point is absent again after restoration. The undo
+point retains its previous contents.
+
+New points record the size and SHA-256 of each saved file in the sealed description. Creation
+compares the copy with the source before publishing the directory. Restoration reads the staged
+copies in 1 MiB blocks and checks the full file list, sizes and hashes before touching live data.
+This detects changes since the point was made. It cannot repair data already damaged at creation.
+The sheet explains the weaker check on older points. They get a full read and any recorded size
+checks. No reference digest is invented for them.
+
+The app keeps point creation and restoration apart from sync. A per-profile lock serializes
+point writers. The selected files and the undo point must both fit before replacement begins.
+This allows clones on a nearly full APFS volume. On other volumes Lumen checks the available
+capacity as well. The size in the sheet is the logical total, so disk usage can differ.
+
+A sealed plan records the original and replacement names. Renaming the preparation directory
+to `.lumen-applying` starts replacement. Original files move aside on the same volume. A second
+rename to `.lumen-finished` commits the result. On process interruption, unlock, launch and
+sync check for unfinished work. If replacement was interrupted, Lumen rolls it back by moving
+the originals into place. An interrupted rollback can be retried. If the plan or files cannot
+be reconciled, keep the entire profile directory intact for recovery. Complete recovery in the
+current version before downgrading. Older builds cannot interpret an in-progress transaction.
+This protocol addresses process exits. Power loss, media failure and external changes during
+restoration are outside the tested guarantee.
 
 Points are made and restored only while the profile is stopped and its data sealed: a profile
 whose last session did not end properly (data still unsealed on disk) is to be launched and
@@ -1981,6 +2006,8 @@ sent the profile's connections — such a program is out of scope (above).
   inside `terminate:` failed on ⌘Q because WebKit still held the focused page. A second ⌘Q
   during that wait doesn't start a second shutdown. If WebKit never lets go of a store, the
   quit forces the seal (archive + delete, `webdata.forced` marker) and logs it.
+  The marker also precedes ordinary WebKit removal. See [interrupted cleanup](PROFILE_SEAL.md)
+  for recovery, uncertain errors and low disk space.
 - Clicking the Dock icon with no window open shows the Profiles window again.
 - **Settings → Startup** can ask before quitting: the question comes once the event that called
   `terminate:` has returned, before anything is stopped, and "no" leaves everything running
@@ -1994,9 +2021,18 @@ sent the profile's connections — such a program is out of scope (above).
   since 15 November (`SafariTabs`; before, the setting did nothing there and every Mac profile
   started on its start page): Safari's own way back to a session is its saved window state, which
   a profile's window does not have, so the tabs are read from Safari's windows as they stand —
-  every few seconds while the person is in them, as a window closes and as the profile stops —
-  and opened again by Safari's own File › New Tab at End and the tab's `loadURL:`, the tab that
-  was shown brought in front with Window › Show Next/Previous Tab. Kept there: the pages of the
+  on selection and address changes, periodically in the foreground, when a window closes
+  and when the profile stops. Both interfaces save changed layouts in the background.
+  After an unexpected exit the most recent edits can be missing if the write had not
+  finished. A Safari build exposing only the front page keeps its stop-only fallback. Where Safari exposes the native
+  tab strip, Lumen assembles it before revealing the window, selects the saved tab directly
+  and starts that page first. Other tabs begin loading gradually. Selecting a queued tab
+  gives it priority. A large strip can still take time to construct, and titles appear as
+  pages load. Older Safari implementations without the expected strip use the sequential
+  menu path. In Lumen's own window the strip is also built before display. In either window
+  a pending address belongs to a tab identity, so stopping during background loading can
+  preserve the queue and two identical addresses remain separate. See [local checks](TAB_RESTORE.md).
+  Kept there: the pages of the
   person's windows, in order, and the tab shown. Not kept: a pinned tab's pin, tab groups other
   than the one shown, a window opened for a scenario's run or a WebDriver session, and a tab left
   on an address that became a download. Windows that held no page at the end leave nothing open.

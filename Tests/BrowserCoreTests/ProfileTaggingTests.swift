@@ -112,3 +112,104 @@ final class ProfileTaggingTests: XCTestCase {
         XCTAssertEqual(try repository.loadConfiguration(profile.id).tags, almost + ["one"])
     }
 }
+
+extension ProfileTaggingTests {
+    func testBatchListsMaySpanMoreTagsThanOneProfileCanHold() throws {
+        let tags = (1...25).map { "Tag \($0)" }
+        let result = ProfileTags.changing(["TAG 24", "keep"], adding: [], removing: tags)
+        XCTAssertEqual(result.tags, ["keep"])
+        let added = ProfileTags.changing([], adding: tags, removing: [])
+        XCTAssertEqual(added.tags, Array(tags.prefix(20)))
+        XCTAssertEqual(added.notAdded, Array(tags.dropFirst(20)))
+    }
+}
+
+extension ProfileTaggingTests {
+    private func batchRepository() throws -> ProfileRepository {
+        try ProfileRepository(vault: MasterVault.create(in: root, password: "pw", iterations: 1_000))
+    }
+
+    func testMoveDeduplicatesSelectionAndUndoPreservesOtherSettingsAndOriginalSpelling() throws {
+        let repo = try batchRepository()
+        let a = try repo.create(name: "A", configuration: ProfileConfiguration(tags: ["North", "South", "other"])).id
+        let b = try repo.create(name: "B", configuration: ProfileConfiguration(tags: ["north", "keep"])).id
+        var batch = ProfileTagBatch(ids: [a, b, a], adding: ["south"], removing: ["NORTH"], source: "north")
+        XCTAssertEqual(batch.outstanding, [a, b])
+        XCTAssertTrue(batch.apply(a, in: repo))
+        XCTAssertEqual(batch.outstanding, [b])
+        XCTAssertFalse(batch.apply(a, in: repo))
+        XCTAssertTrue(batch.apply(b, in: repo))
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, ["South", "other"])
+        XCTAssertEqual(try repo.loadConfiguration(b).tags, ["keep", "south"])
+        var latest = try repo.loadConfiguration(b)
+        latest.notes = "later"
+        try repo.saveConfiguration(latest, for: b)
+        batch.beginUndo()
+        for id in batch.outstanding { XCTAssertTrue(batch.apply(id, in: repo)) }
+        XCTAssertTrue(batch.outstanding.isEmpty)
+        XCTAssertEqual(batch.restored, 2)
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, ["North", "South", "other"])
+        XCTAssertEqual(try repo.loadConfiguration(b).tags, ["north", "keep"])
+        XCTAssertEqual(try repo.loadConfiguration(b).notes, "later")
+    }
+
+    func testUndoSkipsNewTagEditsAndMoveChecksSourceAtWriteTime() throws {
+        let repo = try batchRepository()
+        let a = try repo.create(name: "A", configuration: ProfileConfiguration(tags: ["from"])).id
+        let b = try repo.create(name: "B", configuration: ProfileConfiguration(tags: ["different"])).id
+        var batch = ProfileTagBatch(ids: [a,b], adding: ["to"], removing: ["from"], source: "from")
+        XCTAssertTrue(batch.apply(a, in: repo))
+        XCTAssertFalse(batch.apply(b, in: repo))
+        XCTAssertEqual(batch.issues[b], .edited)
+        XCTAssertEqual(try repo.loadConfiguration(b).tags, ["different"])
+        repo.changeTags(of: [a], adding: ["later"], removing: [])
+        batch.beginUndo()
+        XCTAssertEqual(batch.outstanding, [a])
+        XCTAssertFalse(batch.apply(a, in: repo))
+        XCTAssertEqual(batch.issues[a], .edited)
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, ["to", "later"])
+        repo.changeTags(of: [a], adding: [], removing: ["later"])
+        XCTAssertTrue(batch.apply(a, in: repo))
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, ["from"])
+    }
+
+    func testFullAndUnreadableRemainIntactAndRetryDoesNotTouchSuccess() throws {
+        let repo = try batchRepository()
+        let full = (0..<20).map { "t\($0)" }
+        let a = try repo.create(name: "A", configuration: ProfileConfiguration(tags: full)).id
+        let b = try repo.create(name: "B", configuration: ProfileConfiguration()).id
+        let c = try repo.create(name: "C", configuration: ProfileConfiguration()).id
+        let file = repo.configURL(for: b)
+        let bytes = try Data(contentsOf: file)
+        try Data([0]).write(to: file)
+        var batch = ProfileTagBatch(ids: [a,b,c], adding: ["x","y"], removing: ["t0"])
+        for id in batch.outstanding { batch.apply(id, in: repo) }
+        XCTAssertEqual(batch.outstanding, [a,b])
+        XCTAssertEqual(batch.issues[a], .full)
+        XCTAssertNotNil(batch.issues[b])
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, full)
+        XCTAssertEqual(try Data(contentsOf: file), Data([0]))
+        try bytes.write(to: file)
+        repo.changeTags(of: [a], adding: [], removing: ["t1"])
+        repo.changeTags(of: [c], adding: ["later"], removing: ["x"])
+        for id in batch.outstanding { XCTAssertTrue(batch.apply(id, in: repo)) }
+        XCTAssertEqual(batch.changedCount, 3)
+        XCTAssertEqual(batch.issues, [:])
+        XCTAssertEqual(try repo.loadConfiguration(c).tags, ["y","later"])
+        XCTAssertEqual(try repo.loadConfiguration(b).tags, ["x","y"])
+        batch.beginUndo()
+        for id in batch.outstanding { batch.apply(id, in: repo) }
+        XCTAssertEqual(batch.outstanding, [c])
+        XCTAssertEqual(try repo.loadConfiguration(a).tags, full.filter { $0 != "t1" })
+    }
+}
+
+extension ProfileTaggingTests {
+    func testSaveIncludesPendingTagAndNeverSilentlyTruncates() {
+        XCTAssertEqual(ProfileTags.committing("one,  Two  words\nONE", to: ["Old"]), ["Old", "one", "Two words"])
+        XCTAssertNil(ProfileTags.committing(String(repeating: "x", count: 33), to: []))
+        let full = (1...20).map(String.init)
+        XCTAssertNil(ProfileTags.committing("another", to: full))
+        XCTAssertEqual(ProfileTags.committing("20", to: full), full)
+    }
+}

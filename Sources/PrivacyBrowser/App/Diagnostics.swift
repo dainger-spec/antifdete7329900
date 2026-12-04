@@ -43,12 +43,7 @@ enum Diagnostics {
 
     /// The app as it is now.
     static func snapshot(model: AppModel) -> Snapshot {
-        let vault: String
-        switch model.phase {
-        case .setup: vault = "not set up"
-        case .locked: vault = "locked"
-        case .unlocked: vault = "unlocked"
-        }
+        let vault = vaultState(model)
         var snapshot = Snapshot(vault: vault, updates: describe(model.updater?.state), networkGuard: describeGuard())
         snapshot.profiles = model.profiles.enumerated().map { index, profile in
             let state = model.isBusy(profile.id) ? "starting or encrypting" : model.isRunning(profile.id) ? "running" : "stopped"
@@ -68,25 +63,61 @@ enum Diagnostics {
         return snapshot
     }
 
-    /// The checks the app can make of itself here and now.
+    private static func vaultState(_ model: AppModel) -> String {
+        let vault: String
+        switch model.phase {
+        case .recovering: vault = "recovering"
+        case .setup: vault = "not set up"
+        case .locked: vault = "locked"
+        case .unlocked: vault = "unlocked"
+        }
+        return vault
+    }
+
+    /// The short report needs only counts and fixed status labels. Avoid
+    /// loading every profile's configuration just to display a preview.
+    private struct Facts {
+        let vault: String
+        let profiles: Int
+        let running: Int
+        let proxies: Int
+        let working: Int
+        let networkGuard: String
+        let updates: String
+    }
+
+    static func preview(model: AppModel) async -> String {
+        let proxies = model.proxyList?.entries ?? []
+        let facts = Facts(vault: vaultState(model), profiles: model.profiles.count,
+                          running: model.profiles.filter { !model.isBusy($0.id) && model.isRunning($0.id) }.count,
+                          proxies: proxies.count, working: proxies.filter { $0.lastCheck?.isAlive == true }.count,
+                          networkGuard: describeGuard(), updates: describe(model.updater?.state))
+        return shortReport(checks: await checks(facts))
+    }
+
     static func checks(_ snapshot: Snapshot) async -> [Check] {
+        await checks(Facts(vault: snapshot.vault, profiles: snapshot.profiles.count,
+                           running: snapshot.profiles.filter { $0.state == "running" }.count,
+                           proxies: snapshot.proxies.count, working: snapshot.proxies.filter { $0.lastCheck?.isAlive == true }.count,
+                           networkGuard: snapshot.networkGuard, updates: snapshot.updates))
+    }
+
+    private static func checks(_ snapshot: Facts) async -> [Check] {
         let ready: Void? = await beforeDeadline(.seconds(2)) { await ContentRules.prepare() }
         var checks: [Check] = [
             Check(passed: ready == nil ? nil : ContentRules.proxiedProfileRules != nil, text: ready == nil ? "Proxy rule status unavailable before export" : "Rule list of profiles with a proxy compiled (pings, dns-prefetch, this Mac)"),
             Check(passed: ready == nil ? nil : ContentRules.localNetworkRules != nil, text: ready == nil ? "Local rule status unavailable before export" : "Rule list of profiles that protect their local requests compiled"),
-            Check(passed: nil, text: "Vault: \(snapshot.vault); profiles: \(snapshot.profiles.count), running: \(snapshot.profiles.filter { $0.state == "running" }.count)"),
+            Check(passed: nil, text: "Vault: \(snapshot.vault); profiles: \(snapshot.profiles), running: \(snapshot.running)"),
         ]
-        let working = snapshot.proxies.filter { $0.lastCheck?.isAlive == true }.count
-        checks.append(Check(passed: nil, text: "Proxies in the list: \(snapshot.proxies.count), working at their last check: \(working)"))
+        checks.append(Check(passed: nil, text: "Proxies in the list: \(snapshot.proxies), working at their last check: \(snapshot.working)"))
         checks.append(Check(passed: nil, text: "Network guard (WebRTC through SOCKS5 proxies): \(snapshot.networkGuard)"))
         checks.append(Check(passed: nil, text: "Updates: \(snapshot.updates)"))
         checks.append(Check(passed: nil, text: "Profiles in processes of their own: \(ProfileProcess.isEnabled ? "on" : "off")"))
-        checks.append(Check(passed: nil, text: "Language websites see this run: \(WebContentLanguage.decided?.first ?? "not decided yet")"))
         return checks
     }
 
     /// Version, macOS, this Mac's Safari and WebKit, and the checks, as text to paste.
-    static func shortReport(_ snapshot: Snapshot, checks: [Check]) -> String {
+    static func shortReport(checks: [Check]) -> String {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))"
         let safariLine: String
@@ -117,7 +148,7 @@ enum Diagnostics {
                 entry["settings"] = "could not be read"
                 return entry
             }
-            entry["connection"] = c.proxy.map { $0.kind.rawValue } ?? "direct"
+            entry["connection"] = c.proxy.map { $0.kind.rawValue } ?? (c.checkPrivateRelayAtLaunch ? "privateRelay" : "direct")
             if let proxy = c.proxy {
                 let listed = snapshot.proxies.first { ProxyList.sameConnection($0.proxy, proxy) }
                 entry["proxyLastCheck"] = listed?.lastCheck.map { $0.isAlive ? "working" : "not working" } ?? "not checked"
@@ -232,7 +263,7 @@ enum Diagnostics {
         async let recentLog = systemLog(minutes: logMinutes)
         async let chromeCheck = safariChromeCheck()
         let checks = await checks(snapshot)
-        let report = shortReport(snapshot, checks: checks)
+        let report = shortReport(checks: checks)
         var entries = [
             StoredZip.Entry(path: "report.txt", data: Data(report.utf8)),
             StoredZip.Entry(path: "state.json", data: state(snapshot, checks: checks)),
@@ -309,17 +340,20 @@ enum Diagnostics {
         ]
     }
 
-    private static func describe(_ state: UpdateState?) -> String {
+    /// Do not interpolate a transport error, feed string or local path into
+    /// the report. The updater itself keeps the actionable message on screen.
+    static func describe(_ state: UpdateState?) -> String {
         switch state {
         case nil: return "not available"
         case .idle?: return "not asked yet"
-        case let .upToDate(date)?: return "up to date (asked \(date.formatted(.iso8601)))"
+        case .upToDate?: return "up to date"
         case .checking?: return "checking"
-        case let .available(item)?: return "\(item.version) available"
-        case let .downloading(item)?: return "downloading \(item.version)"
-        case let .ready(item)?: return "\(item.version) ready to install"
-        case let .blocked(item, block)?: return "\(item.version) blocked: \(block)"
-        case let .failed(reason)?: return "last check failed: \(reason)"
+        case .available?: return "update available"
+        case .downloading?: return "downloading"
+        case .ready?: return "ready to install"
+        case .blocked(_, .translocated)?: return "blocked (translocated)"
+        case .blocked(_, .notWritable)?: return "blocked (not writable)"
+        case .failed?: return "last check or download failed"
         }
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import BrowserCore
+import ProjectWindows
 import Foundation
 import os
 
@@ -249,6 +250,7 @@ enum ProfileSessionHost {
             // Cookies the launch put back: the manager keeps it in the profile's journal.
             manager.onCookiesRecovered = { _, report in ProfileSessionHost.send(.cookiesRecovered(report)) }
             // Where the proxy exits could not be found: the manager says so, where the user looks.
+            manager.requestProxyTiming = { ProfileSessionHost.send(.requestProxyTiming) }
             manager.onProxyLocationUnknown = { _ in ProfileSessionHost.send(.proxyLocationUnknown) }
             // ... and when it is found after all, so that the app's warning goes.
             manager.onProxyLocationFound = { _ in ProfileSessionHost.send(.proxyLocationFound) }
@@ -350,10 +352,21 @@ enum ProfileSessionHost {
             switch command {
             case .stop:
                 Self.stopFromManager()
+            case .capturePlacement(let request):
+                ProfileSessionHost.send(.placement(request, manager?.session(for: profileID)?.projectWindow?.projectPlacement))
+            case .restorePlacement(let placement):
+                manager?.session(for: profileID)?.projectWindow?.restoreProjectPlacement(placement)
             case .activate:
                 NSApp.activate(ignoringOtherApps: true)
                 guard let session = manager?.session(for: profileID) else { return }
-                if showedWindow { session.bringToFront() } else { openWindow(of: session) }
+                if !showedWindow {
+                    openWindow(of: session)
+                } else if let window = session.projectWindow {
+                    if window.isMiniaturized { window.deminiaturize(nil) }
+                    window.makeKeyAndOrderFront(nil)
+                } else {
+                    session.bringToFront()
+                }
             case .openWindow:
                 NSApp.activate(ignoringOtherApps: true)
                 guard let session = manager?.session(for: profileID) else { return }
@@ -432,6 +445,8 @@ enum ProfileSessionHost {
                 Task { @MainActor in
                     ProfileSessionHost.send(.networkReport(await ProfileNetworkGuard.report(probe: probe)))
                 }
+            case .lastProxyTiming(let timing):
+                manager?.session(for: profileID)?.safariConnection?.proxyTiming = timing
             case .connectionMeasurement(let location, let latency):
                 manager?.session(for: profileID)?.safariConnection?.received(location, latency: latency)
             case .preferences(let preferences):

@@ -140,6 +140,7 @@ final class VaultRestoreTests: XCTestCase {
         XCTAssertTrue(outcome.withoutSettings.isEmpty)
         XCTAssertGreaterThan(outcome.bytes, 0)
         XCTAssertEqual(seen.last?.fraction, 1)
+        XCTAssertEqual(seen.last?.verifying, true)
         XCTAssertFalse(MasterVault.exists(in: root), "still none in place: it is moved once all of it is here")
 
         let vault = try VaultRestore.moveIntoPlace(staged.vault, root: root)
@@ -361,6 +362,91 @@ final class VaultRestoreTests: XCTestCase {
         XCTAssertFalse(VaultRestore.finishInterruptedMoves(in: root), "nothing left to finish")
     }
 
+    func testChangedStagedBytesStopBeforeAnyMoveAndCanBeRetried() async throws {
+        let (source, profiles) = try await macWithTwoProfiles()
+        let place = try transport(source.vault.vaultID)
+        let root = base.appendingPathComponent("Destination")
+        let header = try await VaultRestore.header(at: place)
+        let staged = try VaultRestore.open(header, password: "pw", root: root).vault
+        _ = try await VaultRestore.download(into: staged, from: place, target: .account)
+        let repo = try ProfileRepository(vault: staged)
+        let file = repo.configURL(for: profiles[0].id)
+        let original = try Data(contentsOf: file)
+        var damaged = original
+        damaged[damaged.count / 2] ^= 1
+        try damaged.write(to: file)
+        XCTAssertThrowsError(try VaultRestore.moveIntoPlace(staged, root: root))
+        XCTAssertFalse(MasterVault.exists(in: root))
+        guard !MasterVault.exists(in: root) else { return }
+        XCTAssertTrue(VaultRestore.filesInTheWay(in: root).isEmpty)
+        XCTAssertFalse(VaultRestore.finishInterruptedMoves(in: root))
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
+        let retry = try VaultRestore.open(header, password: "pw", root: root)
+        XCTAssertTrue(retry.continued)
+        _ = try await VaultRestore.download(into: retry.vault, from: place, target: .account)
+        let installed = try VaultRestore.moveIntoPlace(retry.vault, root: root)
+        let reopened = try ProfileRepository.openedAtUnlock(vault: installed)
+        XCTAssertEqual(try Data(contentsOf: reopened.configURL(for: profiles[0].id)), original)
+        XCTAssertEqual(try bookmarks(reopened, profiles[1].id), ["two"])
+    }
+
+    func testIncompleteSecondDownloadCannotReusePreviousReceipt() async throws {
+        let (source, profiles) = try await macWithTwoProfiles()
+        let place = try transport(source.vault.vaultID)
+        let root = base.appendingPathComponent("Incomplete")
+        let header = try await VaultRestore.header(at: place)
+        let staged = try VaultRestore.open(header, password: "pw", root: root).vault
+        _ = try await VaultRestore.download(into: staged, from: place, target: .account)
+        let file = try ProfileRepository(vault: staged).configURL(for: profiles[0].id)
+        let original = try Data(contentsOf: file)
+        do {
+            _ = try await VaultRestore.download(into: staged, from: place, target: .account) { event in
+                if event.verifying { try? FileManager.default.removeItem(at: file) }
+            }
+            XCTFail("A listed file disappeared before verification")
+        } catch {
+            XCTAssertEqual(error as? VaultRestore.Problem, .damagedStaging)
+        }
+        // Even with identical bytes back in place the interrupted run must finish first.
+        try original.write(to: file)
+        XCTAssertThrowsError(try VaultRestore.moveIntoPlace(staged, root: root)) {
+            XCTAssertEqual($0 as? VaultRestore.Problem, .damagedStaging)
+        }
+        XCTAssertFalse(VaultRestore.needsMoveRecovery(in: root))
+        XCTAssertFalse(MasterVault.exists(in: root))
+        _ = try await VaultRestore.download(into: staged, from: place, target: .account)
+        _ = try VaultRestore.moveIntoPlace(staged, root: root)
+    }
+
+    @MainActor
+    func testInstallCanStopBeforeCommitAndRetryOffMain() async throws {
+        let (source, _) = try await macWithTwoProfiles()
+        let place = try transport(source.vault.vaultID)
+        let root = base.appendingPathComponent("Cancelled")
+        let header = try await VaultRestore.header(at: place)
+        let staged = try VaultRestore.open(header, password: "pw", root: root).vault
+        XCTAssertThrowsError(try VaultRestore.moveIntoPlace(staged, root: root))
+        _ = try await VaultRestore.download(into: staged, from: place, target: .account)
+        let task = Task {
+            try await VaultRestore.install(staged, root: root) {
+                XCTAssertFalse(Thread.isMainThread)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled install committed")
+        } catch {
+            XCTAssertEqual(error as? VaultRestore.Problem, .stopped)
+        }
+        XCTAssertFalse(MasterVault.exists(in: root))
+        XCTAssertFalse(VaultRestore.needsMoveRecovery(in: root))
+        let installed = try await VaultRestore.install(staged, root: root) {
+            XCTAssertFalse(Thread.isMainThread)
+        }
+        XCTAssertEqual(installed.vaultID, source.vault.vaultID)
+    }
+
     // MARK: Nothing written over
 
     func testRetryKeepsTheOriginalMoveJournalWhenAFileIsMissing() throws {
@@ -464,6 +550,15 @@ final class VaultRestoreTests: XCTestCase {
         let staged = try VaultRestore.open(try await VaultRestore.header(at: transport(vaultID)), password: "pw", root: root)
         _ = try await VaultRestore.download(into: staged.vault, from: transport(vaultID), target: .account)
         let there = GenerationStubServer.snapshot()[vaultID.uuidString.lowercased()]?.objects.mapValues { $0.blob }
+
+        XCTAssertFalse(VaultRestore.needsMoveRecovery(in: root))
+        XCTAssertFalse(try VaultRestore.recoverInterruptedMove(in: root))
+        try FileLock.withExclusiveLock(on: root.appendingPathComponent(".vault-restore")) {
+            XCTAssertThrowsError(try VaultRestore.discardStagingBecauseThePersonAsked(vaultID, in: root)) {
+                XCTAssertEqual($0 as? VaultRestore.Problem, .movePending)
+            }
+        }
+        XCTAssertTrue(MasterVault.exists(in: staged.vault.root))
 
         try SecureFile.write(JSONEncoder().encode(VaultRestore.Journal(names: ["vault.json"])), to: staged.vault.root.appendingPathComponent(VaultRestore.journalName))
         XCTAssertThrowsError(try VaultRestore.discardStagingBecauseThePersonAsked(vaultID, in: root))
@@ -613,6 +708,58 @@ final class VaultRestoreTests: XCTestCase {
         XCTAssertEqual(none, .noVaultThere)
     }
 
+    func testDamagedFolderDownloadStaysUninstalledAndCanResume() async throws {
+        let source = try newVault("Source")
+        var config = ProfileConfiguration()
+        config.notes = "First paragraph\n\nSecond paragraph\n"
+        let id = try source.create(name: "Notebook", configuration: config).id
+        let folder = base.appendingPathComponent("Folder")
+        let remote = LocalDirectorySyncTransport(directory: folder)
+        _ = try await SyncEngine(repository: source, transport: remote).sync()
+        let original = contents(of: folder)
+        let codec = try SyncCodec(vault: source.vault)
+        let objectID = codec.objectID(for: "profile/\(id.uuidString)/config")
+        let file = folder.appendingPathComponent(objectID + ".json")
+        let complete = try Data(contentsOf: file)
+        let header = try await VaultRestore.header(at: remote)
+
+        // Cover an incomplete folder download and a readable wrapper whose
+        // encrypted contents were cut short. Both must stop before installation.
+        struct Object: Codable { var revision: Int; var blob: Data }
+        var object = try JSONDecoder().decode(Object.self, from: complete)
+        object.blob = Data(object.blob.prefix(object.blob.count / 2))
+        let cases = [Data(complete.prefix(complete.count / 2)), try JSONEncoder().encode(object)]
+        for (index, damaged) in cases.enumerated() {
+            let root = base.appendingPathComponent("Destination-\(index)")
+            try damaged.write(to: file, options: .atomic)
+            let partial = contents(of: folder)
+            let staged = try VaultRestore.open(header, password: "pw", root: root)
+            do {
+                _ = try await VaultRestore.download(into: staged.vault, from: remote, target: nil)
+                XCTFail("A damaged copy was reported ready for installation")
+            } catch {
+                if index == 0 {
+                    XCTAssertTrue(error is LocalDirectorySyncTransport.InvalidObject, "Expected an incomplete folder object")
+                } else {
+                    XCTAssertTrue(error is DecodingError, "Expected an incomplete sync envelope")
+                }
+            }
+            XCTAssertFalse(VaultRestore.finishInterruptedMoves(in: root))
+            XCTAssertFalse(MasterVault.exists(in: root))
+            XCTAssertEqual(contents(of: folder), partial)
+
+            try complete.write(to: file, options: .atomic)
+            let resumed = try VaultRestore.open(header, password: "pw", root: root)
+            XCTAssertTrue(resumed.continued)
+            let outcome = try await VaultRestore.download(into: resumed.vault, from: remote, target: nil)
+            XCTAssertTrue(outcome.withoutSettings.isEmpty)
+            _ = try VaultRestore.moveIntoPlace(resumed.vault, root: root)
+            let reopened = try ProfileRepository.openedAtUnlock(vault: MasterVault.unlock(in: root, password: "pw"))
+            XCTAssertEqual(try reopened.loadConfiguration(id).notes, config.notes)
+            XCTAssertEqual(contents(of: folder), original)
+        }
+    }
+
     /// A server of one's own keeps no generation and lists no vaults: the vault's ID is typed, and a
     /// wrong one finds nothing.
     func testAVaultComesBackFromAServerOfOnesOwnByItsID() async throws {
@@ -658,6 +805,13 @@ final class VaultRestoreTests: XCTestCase {
         // A write that failed with room left is the error it is; what a run knows by name is a state.
         let io = CoreError.io("write config.bin: failed")
         XCTAssertEqual(VaultRestore.translate(io, at: folder) as? CoreError, io)
+        let quota = NSError(domain: NSPOSIXErrorDomain, code: Int(EDQUOT))
+        let wrapped = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                              userInfo: [NSUnderlyingErrorKey: quota])
+        XCTAssertEqual(VaultRestore.translate(wrapped, at: folder) as? VaultRestore.Problem, .diskFull)
+        XCTAssertEqual(VaultRestore.translate(CocoaError(.fileWriteOutOfSpace), at: folder) as? VaultRestore.Problem, .diskFull)
+        let denied = CocoaError(.fileWriteNoPermission)
+        XCTAssertEqual((VaultRestore.translate(denied, at: folder) as NSError).code, denied.errorCode)
         XCTAssertEqual(VaultRestore.translate(CancellationError(), at: folder) as? VaultRestore.Problem, .stopped)
         XCTAssertEqual(VaultRestore.translate(CoreError.newerFormat(what: "passwords.bin", found: 9, supported: 3), at: folder) as? VaultRestore.Problem,
                        .newerApp(what: "passwords.bin"))

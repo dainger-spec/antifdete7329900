@@ -1,15 +1,15 @@
 import Foundation
 
-/// The tabs a profile had open when it last stopped, window by window, for its next start to open
+/// The most recently saved tabs of a profile, window by window, for its next start to open
 /// again (the app's Settings → Startup → restore tabs).
 ///
 /// This Mac's only — never synced, never exported — and encrypted with the profile's key
 /// (`tabs.bin`, `ProfileRepository.saveOpenTabs`). Only web addresses are kept (http and https),
 /// and only so many: what was open, nothing of the pages themselves.
 public struct OpenTabs: Codable, Equatable, Sendable {
-    /// At most this many windows, and tabs in each.
     public static let maximumWindows = 20
-    public static let maximumTabs = 100
+    /// The original 20 × 100 resource budget, shared by all windows.
+    public static let maximumTotalTabs = 2_000
 
     public struct Window: Codable, Equatable, Sendable {
         public var tabs: [URL]
@@ -20,26 +20,61 @@ public struct OpenTabs: Codable, Equatable, Sendable {
             self.tabs = tabs
             self.selected = selected
         }
+
+        /// Prioritise the visible page and its neighbours without moving any tabs.
+        /// Safari may have created only a prefix of the strip. Keep duplicate
+        /// addresses distinct by returning positions, never a set of URLs.
+        public func loadOrder(restoredCount: Int) -> [Int] {
+            let count = min(tabs.count, restoredCount)
+            guard count > 0 else { return [] }
+            let front = min(max(selected, 0), count - 1)
+            var order = [front]
+            order.reserveCapacity(count)
+            for distance in 1..<count {
+                if front + distance < count { order.append(front + distance) }
+                if front >= distance { order.append(front - distance) }
+            }
+            return order
+        }
     }
 
     var format = 1
     public private(set) var windows: [Window]
     public var savedAt: Date
 
-    /// Keeps of `windows` what can be opened again: http and https addresses, at most
-    /// `maximumTabs` per window and `maximumWindows` windows; a window left with no tab is dropped,
-    /// and the selected tab is the one shown, or the first.
+    /// Filter before allocating space, so empty windows and internal pages
+    /// never displace web pages. Keep duplicates and preserve the selection.
     public init(windows: [Window], savedAt: Date = Date()) {
         self.savedAt = savedAt
-        self.windows = windows.prefix(Self.maximumWindows).compactMap { window in
-            var kept: [URL] = []
-            var selected = 0
-            for (index, url) in window.tabs.enumerated() where Self.isRestorable(url) && kept.count < Self.maximumTabs {
-                if index == window.selected { selected = kept.count }
-                kept.append(url)
+        var kept: [Window] = []
+        for window in windows {
+            var pages = Window(tabs: [])
+            for (index, url) in window.tabs.enumerated() where Self.isRestorable(url) {
+                if index == window.selected { pages.selected = pages.tabs.count }
+                pages.tabs.append(url)
             }
-            return kept.isEmpty ? nil : Window(tabs: kept, selected: selected)
+            guard !pages.tabs.isEmpty else { continue }
+            kept.append(pages)
+            if kept.count == Self.maximumWindows { break }
         }
+        // Only oversized sessions need quotas. Small windows get their full
+        // size first, leaving the rest for larger ones without reordering.
+        if kept.reduce(0, { $0 + $1.tabs.count }) > Self.maximumTotalTabs {
+            var remaining = Self.maximumTotalTabs
+            let order = kept.indices.sorted { kept[$0].tabs.count < kept[$1].tabs.count }
+            for (offset, index) in order.enumerated() {
+                let limit = remaining / (order.count - offset)
+                let window = kept[index]
+                if window.tabs.count > limit {
+                    // Keep the selected page even when it lies beyond the cut.
+                    var pages = Array(window.tabs.prefix(limit))
+                    if window.selected >= limit { pages[limit - 1] = window.tabs[window.selected] }
+                    kept[index] = Window(tabs: pages, selected: min(window.selected, limit - 1))
+                }
+                remaining -= kept[index].tabs.count
+            }
+        }
+        self.windows = kept
     }
 
     /// An address a start can open again: a web page, not a file, a script or an internal page.
@@ -88,16 +123,20 @@ extension OpenTabs {
     /// in the order given and the one shown. A tab without a page keeps its place until the pages
     /// are filtered (`init(windows:)`), so the tab shown stays the right one.
     public static func windows(of tabs: [ObservedTab]) -> [Window] {
-        var order: [Int] = []
-        var byWindow: [Int: Window] = [:]
+        // Mutate each strip in place. Copying a Window out of a dictionary
+        // before appending can copy its entire array on every observed tab.
+        var windows: [Window] = []
+        var indexByWindow: [Int: Int] = [:]
         for tab in tabs {
-            var window = byWindow[tab.window] ?? Window(tabs: [])
-            if byWindow[tab.window] == nil { order.append(tab.window) }
-            if tab.isSelected { window.selected = window.tabs.count }
-            window.tabs.append(tab.url ?? noPage)
-            byWindow[tab.window] = window
+            let index = indexByWindow[tab.window] ?? windows.count
+            if index == windows.count {
+                indexByWindow[tab.window] = index
+                windows.append(Window(tabs: []))
+            }
+            if tab.isSelected { windows[index].selected = windows[index].tabs.count }
+            windows[index].tabs.append(tab.url ?? noPage)
         }
-        return order.compactMap { byWindow[$0] }
+        return windows
     }
 
     /// How a window whose tab `current` is shown gets to tab `wanted` with the two commands every

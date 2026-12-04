@@ -15,6 +15,38 @@ public struct ProfileSummary: Codable, Equatable, Identifiable, Sendable {
     public var revision: Int
 }
 
+// Vault ISO dates have whole-second precision. Keep that field for older
+// readers and preserve the exact instant for ordering rapid consecutive launches.
+// Only use the optional refinement if it agrees with the original timestamp.
+extension ProfileSummary {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, createdAt, lastLaunchedAt, revision, exactLaunchTime
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        revision = try c.decode(Int.self, forKey: .revision)
+        lastLaunchedAt = try c.decodeIfPresent(Date.self, forKey: .lastLaunchedAt)
+        if let date = lastLaunchedAt, let exact = try? c.decode(Double.self, forKey: .exactLaunchTime),
+           exact.rounded(.down) == date.timeIntervalSinceReferenceDate.rounded(.down) {
+            lastLaunchedAt = Date(timeIntervalSinceReferenceDate: exact)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(revision, forKey: .revision)
+        try c.encodeIfPresent(lastLaunchedAt, forKey: .lastLaunchedAt)
+        try c.encodeIfPresent(lastLaunchedAt?.timeIntervalSinceReferenceDate, forKey: .exactLaunchTime)
+    }
+}
+
 /// On-disk index entry: summary + the profile key wrapped under the vault's key-wrap key.
 struct ProfileIndexEntry: Codable, Equatable {
     var summary: ProfileSummary
@@ -158,6 +190,7 @@ public final class ProfileRepository: @unchecked Sendable {
         let repository = try ProfileRepository(vault: vault)
         repository.removeOrphanedDirectories()
         repository.takeInProfilesFromKeyCopies()
+        try repository.recoverInterruptedRestores()
         repository.writeMissingKeyCopies()
         return repository
     }
@@ -360,8 +393,9 @@ public final class ProfileRepository: @unchecked Sendable {
     public func keptDeletedProfiles() -> [KeptDeletedProfile] {
         guard vault.grant == nil, indexState == .read else { return [] }
         let (listed, deleted) = lock.withLock { (Set(index.entries.map(\.summary.id)), Set(index.deletedProfileIDs)) }
-        return profileFolderIDs()
-            .filter { deleted.contains($0) && !listed.contains($0) && !FileManager.default.fileExists(atPath: deletionMarkURL(for: $0).path) }
+        guard !deleted.isEmpty else { return [] }
+        return profileFolderIDs(where: { deleted.contains($0) && !listed.contains($0) })
+            .filter { !FileManager.default.fileExists(atPath: deletionMarkURL(for: $0).path) }
             .map { id in
                 let copy = readKeyCopy(id)
                 var isDirectory: ObjCBool = false
@@ -410,9 +444,15 @@ public final class ProfileRepository: @unchecked Sendable {
 
     /// The profile folders on disk (folders of `profiles/` named by a UUID).
     public func profileFolderIDs() -> [UUID] {
+        profileFolderIDs(where: { _ in true })
+    }
+
+    // On every list refresh, check the filesystem only for candidate names.
+    // Still enumerate fresh names and verify that each candidate is a directory.
+    private func profileFolderIDs(where include: (UUID) -> Bool) -> [UUID] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: profilesDirectory.path)) ?? []
         return names.compactMap { name -> UUID? in
-            guard let id = UUID(uuidString: name) else { return nil }
+            guard let id = UUID(uuidString: name), include(id) else { return nil }
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: profilesDirectory.appendingPathComponent(name).path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { return nil }
@@ -425,7 +465,7 @@ public final class ProfileRepository: @unchecked Sendable {
     public func unlistedProfileFolders() -> [UUID] {
         guard vault.grant == nil else { return [] }
         let (listed, deleted) = lock.withLock { (Set(index.entries.map(\.summary.id)), Set(index.deletedProfileIDs)) }
-        return profileFolderIDs().filter { !listed.contains($0) && !deleted.contains($0) }
+        return profileFolderIDs(where: { !listed.contains($0) && !deleted.contains($0) })
     }
 
     // MARK: Keys and configuration
@@ -481,10 +521,15 @@ public final class ProfileRepository: @unchecked Sendable {
     /// edit was made without them — the editor's form, opened on defaults — and the profile would
     /// start without its proxy. They are read first, and their error stops the save.
     public func saveConfiguration(_ configuration: ProfileConfiguration, for id: UUID) throws {
+        try saveConfiguration(configuration, for: id, observing: nil)
+    }
+
+    func saveConfiguration(_ configuration: ProfileConfiguration, for id: UUID,
+                           observing copy: SecureFile.Observation?) throws {
         try configuration.validate()
         let key = try profileKey(for: id)
         _ = try loadConfiguration(id, key: key)
-        try writeConfiguration(configuration, id: id, key: key)
+        try writeConfiguration(configuration, id: id, key: key, observing: copy)
         try bumpRevision(id)
     }
 
@@ -715,7 +760,7 @@ public final class ProfileRepository: @unchecked Sendable {
                               aad: "open-tabs:v1:\(id.uuidString)")
     }
 
-    /// The tabs the profile left open when it last stopped (`OpenTabs`), or nil when none were kept.
+    /// The last saved tab layout (`OpenTabs`), or nil when none was kept.
     public func openTabs(for id: UUID) throws -> OpenTabs? {
         try openTabsFile(for: id).load()
     }
@@ -735,11 +780,12 @@ public final class ProfileRepository: @unchecked Sendable {
         lock.withLock { index }
     }
 
-    func replaceIndex(_ incoming: ProfileIndex) throws {
+    func replaceIndex(_ incoming: ProfileIndex, replacing expected: ProfileIndex? = nil) throws {
         guard incoming.format <= Self.indexFormat else {
             throw CoreError.newerFormat(what: "index.bin", found: incoming.format, supported: Self.indexFormat)
         }
         try lock.withLock {
+            if let expected, index != expected { throw SecureFile.Changed() }
             try saveIndex(incoming)
             index = incoming
             // A missing index the sync just put back from the server is this vault's index again.
@@ -957,13 +1003,16 @@ public final class ProfileRepository: @unchecked Sendable {
 
     // MARK: Private
 
-    private func writeConfiguration(_ configuration: ProfileConfiguration, id: UUID, key: SymmetricKey) throws {
+    private func writeConfiguration(_ configuration: ProfileConfiguration, id: UUID, key: SymmetricKey,
+                                    observing copy: SecureFile.Observation? = nil) throws {
         // Never over a newer version's file — whatever the caller read, or failed to read, first.
         try DocumentFormat.guardOverwrite(of: configURL(for: id), supported: Self.configurationFormat, what: "config.bin") {
             try AEAD.open($0, key: key, aad: Self.configAAD(id))
         }
         let plaintext = try JSONCoding.encoder.encode(configuration)
-        try SecureFile.write(AEAD.seal(plaintext, key: key, aad: Self.configAAD(id)), to: configURL(for: id))
+        let sealed = try AEAD.seal(plaintext, key: key, aad: Self.configAAD(id))
+        if let copy { try copy.write(sealed) }
+        else { try SecureFile.write(sealed, to: configURL(for: id)) }
     }
 
     private func mutateSummary(_ id: UUID, _ change: (inout ProfileSummary) -> Void) throws {
@@ -1058,7 +1107,7 @@ public final class ProfileRepository: @unchecked Sendable {
 }
 
 /// Per-profile encrypted files that are synced.
-enum ProfileSyncFile: String, CaseIterable {
+public enum ProfileSyncFile: String, CaseIterable, Sendable {
     case config, passwords, bookmarks, history, cookies
 
     /// Merged record by record (passwords login by login, since `passwords.bin` format 2).

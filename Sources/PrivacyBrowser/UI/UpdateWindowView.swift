@@ -15,8 +15,15 @@ enum UpdateWindowMode: Equatable {
     /// An update that did not happen, in calm words (`UpdateOutcome.kind`, the quit's gate):
     /// Install Now when the release is still here, else Try Again.
     case notice(String)
+    /// The previous bundle could not be put back. A retry is not a recovery action.
+    case recovery(String)
     /// The first launch of a new version: "Update installed — Lumen 0.1.x", what is new, Continue.
     case installed(InstalledUpdate)
+
+    static func failed(_ reason: UpdateOutcome.Reason, version: String) -> Self {
+        let text = String(format: L("updates.outcome.\(reason.rawValue)"), version)
+        return reason == .recoveryNeeded ? .recovery(text) : .notice(text)
+    }
 }
 
 /// The first launch of a new version: "Update installed — Lumen 0.1.x", and what is new.
@@ -88,6 +95,8 @@ struct UpdateWindowView: View {
                                       Task { await model.updater?.checkNow() }
                                   },
                                   close: { model.closeUpdateWindow() })
+            case .recovery(let text)?:
+                UpdateRecoveryPanel(text: text, support: BuildLinks.support, close: { model.closeUpdateWindow() })
             case .installed(let update)?:
                 UpdateInstalledPanel(update: update, dismiss: { model.closeUpdateWindow() })
             case .updater?, nil:
@@ -261,7 +270,7 @@ struct UpdaterStatePanel: View {
                     .keyboardShortcut(.defaultAction)
             }
         case .available(let item), .downloading(let item), .ready(let item):
-            UpdateFoundPanel(item: item, background: updater.downloadProgress.map { model.downloadDetail($0) },
+            UpdateFoundPanel(item: item, background: updater.downloadProgress.map { AppModel.downloadText($0) },
                              stops: model.updateStopsList(),
                              update: { Task { await model.updateAndRestart() } },
                              later: { model.closeUpdateWindow(later: true) })
@@ -384,6 +393,29 @@ struct UpdateNoticePanel: View {
                     .buttonStyle(.lumenPrimary)
                     .keyboardShortcut(.defaultAction)
             }
+        }
+    }
+}
+
+/// Keep Return safe even if another release has already downloaded.
+struct UpdateRecoveryPanel: View {
+    let text: String
+    let support: URL?
+    let close: () -> Void
+
+    var body: some View {
+        UpdateWindowFrame(title: L("updates.recovery.title"),
+                          subtitle: String(format: L("updates.recovery.running"), UpdatePanels.runningVersion)) {
+            UpdatePanelText(text)
+        } buttons: {
+            if let support {
+                Button(L("settings.about.support")) { SystemOpen.openWebsite(support) }
+                    .buttonStyle(.lumenSecondary)
+                    .accessibilityAddTraits(.isLink)
+            }
+            Button(L("common.close"), action: close)
+                .buttonStyle(.lumenPrimary)
+                .keyboardShortcut(.defaultAction)
         }
     }
 }

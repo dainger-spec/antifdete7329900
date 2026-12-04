@@ -91,34 +91,22 @@ extension AppModel {
 
     // MARK: Several profiles at once
 
-    /// Launches each of `ids` that is stopped, as Launch on each row would, at most four starting
-    /// at a time: each next one when one of those has its window up (`LaunchQueue`; two minutes at
-    /// most for one that does not), so that a large selection does not run the Mac's processors and
-    /// window server out (docs/SCALE.md).
-    func launchProfiles(_ ids: [UUID]) async {
-        // Thirty selected and Launch: four start, and the other rows said nothing until their turn.
-        let waiting = ids.filter { !isRunning($0) && !isBusy($0) }
-        launchQueued.formUnion(waiting)
-        defer { launchQueued.subtract(waiting) }
-        await LaunchQueue.run(ids, goesOn: { [weak self] in self?.phase == .unlocked }, start: { [weak self] id in
-            self?.launchQueued.remove(id)
-            guard let self, !self.isRunning(id), !self.isBusy(id) else { return }
-            await self.launch(id)
-        }, windowUp: { [weak self] id in
-            _ = await self?.manager?.waitForWindow(id, seconds: 120)
-        })
-    }
-
     /// Stops and seals each of `ids` that runs, all at once (as Lock does).
     func stopProfiles(_ ids: [UUID]) async {
         guard let manager else { return }
         await withTaskGroup(of: Void.self) { group in
-            for id in ids where manager.isRunning(id) {
+            var seen = Set<UUID>()
+            for id in ids where seen.insert(id).inserted && manager.isRunning(id) {
                 group.addTask { @MainActor in
                     do {
                         try await manager.stop(id)
+                        guard self.manager === manager else { return }
+                        self.stopFailures.removeValue(forKey: id)
                     } catch {
-                        self.showError(self.named(errorText(error), for: id))
+                        guard self.manager === manager else { return }
+                        let message = errorText(error)
+                        if self.canStartSelection { self.stopFailures[id] = message }
+                        self.showError(self.named(message, for: id))
                     }
                 }
             }
@@ -131,26 +119,6 @@ extension AppModel {
             guard phase == .unlocked else { return }
             await deleteProfile(id)
         }
-    }
-
-    /// Adds tags to, and removes tags from, each of `ids` — the selection's "Tags…"
-    /// (`ProfileRepository.changeTags`): saved as an edit of each profile, synced like one. Says,
-    /// once, which profiles could not be changed (their settings do not read: they are left as they
-    /// are), and how many had no room for every tag.
-    @discardableResult
-    func changeTags(of ids: [UUID], adding: [String], removing: [String]) -> TagChangeOutcome? {
-        guard let repository else { return nil }
-        let outcome = repository.changeTags(of: ids, adding: adding, removing: removing)
-        let failed = ids.filter { outcome.failed[$0] != nil }
-        if let first = failed.first {
-            let names = failed.map { id in profiles.first { $0.id == id }?.name ?? id.uuidString }
-            showError(String(format: L("profiles.tags.failed"), ProfileListView.listed(names), outcome.failed[first] ?? ""))
-        }
-        if !outcome.full.isEmpty {
-            showError(String(format: L("profiles.tags.full"), outcome.full.count, ProfileTags.maximumCount))
-        }
-        if !outcome.changed.isEmpty { refresh() }
-        return outcome
     }
 }
 

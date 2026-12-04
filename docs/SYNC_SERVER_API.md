@@ -45,6 +45,10 @@ GET /v1/vaults/{vault}/objects
 
 An empty or unknown vault returns `200` with `{"objects": []}`.
 
+**Optional account list validation.** A client can send `X-Lumen-List-Revision: check` with this GET. A supporting server returns the usual list plus a 64-character hex revision. Send that opaque value on a later list request for the same server and vault. After checking access and reading the current list, the server may return `204` with both the same list revision and the same `X-Lumen-Server-Generation`. Only then can the client reuse its in-memory list. A missing or inconsistent confirmation triggers one ordinary GET. Errors remain errors.
+
+The Mac keeps one successfully decoded list of up to 20,000 entries in memory for the unlocked account vault. It discards the cache at lock. Older servers and clients continue exchanging full lists. Individual object reads, writes, revision checks and deletion rules are unchanged.
+
 ### Fetch an object
 
 ```

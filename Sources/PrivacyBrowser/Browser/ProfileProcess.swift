@@ -262,6 +262,12 @@ final class ProfileProcess {
                                  cameraAllowed: Bool = true,
                                  systemCameraActive: Bool = false) throws -> [String: String] {
         var environment = parent.filter { inheritedEnvironment.contains($0.key) }
+        #if DEBUG
+        if parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
+            environment["LUMEN_WATCH_FIRST_TABS"] = "1"
+            environment["LUMEN_TEST_NATIVE_PREVIEWS"] = parent["LUMEN_TEST_NATIVE_PREVIEWS"]
+        }
+        #endif
         // The interface's language, by name: the child's `-AppleLanguages` is the websites' list,
         // and the two never decide each other (`InterfaceLanguage`; the child fixes it first thing,
         // `Localization.pinInterfaceLanguage`).

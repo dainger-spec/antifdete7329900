@@ -41,8 +41,9 @@ struct EncryptedDocumentFile<Document: Codable> {
     /// that does not open, which is moved aside instead (`makeWay`).
     func remove() throws {
         guard let url else { return }
+        let observed = try SecureFile.Observation(url)
         guard try makeWay(at: url) == nil else { return }
-        try? FileManager.default.removeItem(at: url)
+        try observed.removeIfPresent()
     }
 
     /// Before a write or a removal, the file there: a newer version's refuses it

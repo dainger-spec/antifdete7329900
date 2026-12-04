@@ -4,6 +4,25 @@ import Foundation
 import XCTest
 
 final class VMMachineDiskTests: XCTestCase {
+    func testLingeringImageLocksAreBusyAndMissingImagesAreErrors() throws {
+        let library = VMLibrary(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let files = library.machine(for: UUID())
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        let owner = try files.claim()
+        defer { withExtendedLifetime(owner) {} }
+        XCTAssertThrowsError(try files.storageAvailable())
+        for url in [files.disk, files.auxiliaryStorage] { try Data([42]).write(to: url) }
+        for url in [files.disk, files.auxiliaryStorage] {
+            let file = try FileHandle(forUpdating: url)
+            XCTAssertEqual(flock(file.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+            XCTAssertFalse(try files.storageAvailable())
+            try file.close()
+            XCTAssertTrue(try files.storageAvailable())
+            XCTAssertEqual(try Data(contentsOf: url), Data([42]))
+        }
+    }
+
     func testIndependentOwnersAndBaseCloneLock() throws {
         let library = VMLibrary(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: library.root) }

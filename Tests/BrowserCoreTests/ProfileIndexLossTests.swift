@@ -36,6 +36,24 @@ final class ProfileIndexLossTests: XCTestCase {
         return (repository, a, b)
     }
 
+    func testRefreshFindsOnlyNewDirectoriesEvenWhenTheIndexIsUnchanged() throws {
+        let (repository, a, b) = try vaultWithTwoProfiles()
+        let parent = repository.directory(for: a.id).deletingLastPathComponent()
+        let fresh = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        XCTAssertEqual(repository.unlistedProfileFolders(), [])
+        let file = parent.appendingPathComponent(UUID().uuidString)
+        try Data("keep".utf8).write(to: file)
+        for id in fresh.reversed() {
+            try FileManager.default.createDirectory(at: repository.directory(for: id), withIntermediateDirectories: false)
+        }
+        XCTAssertEqual(repository.unlistedProfileFolders(), fresh)
+        XCTAssertEqual(Set(repository.profileFolderIDs()), Set(fresh + [a.id, b.id]))
+        XCTAssertTrue(repository.keptDeletedProfiles().isEmpty)
+        try FileManager.default.removeItem(at: repository.directory(for: fresh[0]))
+        XCTAssertEqual(repository.unlistedProfileFolders(), [fresh[1]])
+        XCTAssertEqual(try Data(contentsOf: file), Data("keep".utf8))
+    }
+
     /// Every profile folder's `key.bin` gone: a vault from before the copies.
     private func removeKeyCopies() throws {
         let profiles = root.appendingPathComponent("profiles", isDirectory: true)

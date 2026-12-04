@@ -70,7 +70,10 @@ final class EncryptedChunkWriter {
     private var index: UInt64 = 0
     private var finished = false
 
-    init(handle: FileHandle, key: SymmetricKey, chunkSize: Int) throws {
+    private let observeBytes: ((Data) -> Void)?
+
+    init(handle: FileHandle, key: SymmetricKey, chunkSize: Int, observeBytes: ((Data) -> Void)? = nil) throws {
+        self.observeBytes = observeBytes
         precondition(chunkSize > 0 && chunkSize <= EncryptedChunkStream.maxChunkSize)
         self.handle = handle
         self.chunkSize = chunkSize
@@ -82,6 +85,7 @@ final class EncryptedChunkWriter {
         self.header = header
         self.key = EncryptedChunkStream.archiveKey(key, salt: salt)
         try handle.write(contentsOf: header)
+        observeBytes?(header)
     }
 
     func write(_ data: Data) throws {
@@ -110,6 +114,7 @@ final class EncryptedChunkWriter {
         record.append(box.ciphertext)
         record.append(box.tag)
         try handle.write(contentsOf: record)
+        observeBytes?(record)
         index += 1
     }
 }
@@ -206,7 +211,7 @@ final class EncryptedChunkReader {
     static func readExactly(_ handle: FileHandle, _ count: Int, context: String) throws -> Data {
         var result = Data()
         while result.count < count {
-            guard let piece = try handle.read(upToCount: count - result.count), !piece.isEmpty else {
+            guard let piece = try handle.readBlock(upToCount: count - result.count), !piece.isEmpty else {
                 throw CoreError.corruptData("truncated archive (\(context))")
             }
             result.append(piece)

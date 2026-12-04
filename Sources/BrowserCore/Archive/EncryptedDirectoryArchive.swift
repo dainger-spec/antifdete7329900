@@ -4,6 +4,11 @@ import CryptoKit
 import Crypto
 #endif
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// Packs one or more directory trees into a single encrypted file and restores them.
 /// Used by the app layer to keep WebKit's per-profile data store encrypted while the
@@ -41,36 +46,45 @@ public enum EncryptedDirectoryArchive {
     public static func seal(roots: [String: URL], to archiveURL: URL, key: SymmetricKey,
                             chunkSize: Int = defaultChunkSize) throws -> Stats {
         for label in roots.keys { try validateComponent(label) }
+        let pending = try SecureFile.PendingArchive(beside: archiveURL)
         try EncryptedChunkStream.guardOverwrite(of: archiveURL)
-        let temp = archiveURL.deletingLastPathComponent()
-            .appendingPathComponent(".\(archiveURL.lastPathComponent).\(UUID().uuidString).tmp")
-        try SecureFile.ensureDirectory(archiveURL.deletingLastPathComponent())
-        guard FileManager.default.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw CoreError.io("cannot create \(temp.path)")
+        let stats = try stream(roots, to: pending.handle, key: key, chunkSize: chunkSize)
+        try pending.handle.synchronize()
+        try pending.publish()
+        return stats
+    }
+
+    #if os(macOS)
+    /// Preview only. The caller holds its normal profile lock for the entire save.
+    @discardableResult
+    public static func sealRecording(roots: [String: URL], to archiveURL: URL, key: SymmetricKey,
+                                     profile: UUID) throws -> Stats {
+        for label in roots.keys { try validateComponent(label) }
+        return try ArchiveSaveJournal.save(to: archiveURL, profile: profile, using: key) { handle in
+            try EncryptedChunkStream.guardOverwrite(of: archiveURL)
+            var hash = SHA256()
+            let stats = try stream(roots, to: handle, key: key, chunkSize: defaultChunkSize) { hash.update(data: $0) }
+            return (stats, Data(hash.finalize()))
         }
+    }
+    #endif
+
+    private static func stream(_ roots: [String: URL], to handle: FileHandle, key: SymmetricKey,
+                               chunkSize: Int, observeBytes: ((Data) -> Void)? = nil) throws -> Stats {
         var stats = Stats()
         let stamp = DirectoryStampBuilder()
-        do {
-            let handle = try FileHandle(forWritingTo: temp)
-            defer { try? handle.close() }
-            let writer = try EncryptedChunkWriter(handle: handle, key: key, chunkSize: chunkSize)
-            for label in roots.keys.sorted() {
-                guard let root = roots[label] else { continue }
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                    continue
-                }
-                stamp.add(label, at: root.path)
-                try walk(directory: root.path, archivePath: label, writer: writer, stats: &stats, stamp: stamp)
+        let writer = try EncryptedChunkWriter(handle: handle, key: key, chunkSize: chunkSize, observeBytes: observeBytes)
+        for label in roots.keys.sorted() {
+            guard let root = roots[label] else { continue }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                continue
             }
-            try writer.write(Data([Kind.end.rawValue]))
-            try writer.finish()
-            try handle.synchronize()
-        } catch {
-            try? FileManager.default.removeItem(at: temp)
-            throw error
+            stamp.add(label, at: root.path)
+            try walk(directory: root.path, archivePath: label, writer: writer, stats: &stats, stamp: stamp)
         }
-        try SecureFile.replace(archiveURL, with: temp)
+        try writer.write(Data([Kind.end.rawValue]))
+        try writer.finish()
         stats.stamp = stamp.stamp
         return stats
     }
@@ -382,37 +396,40 @@ public enum EncryptedDirectoryArchive {
     @discardableResult
     public static func transcode(sources: [TranscodeSource], to destinations: [TranscodeDestination],
                                  route: (_ source: Int, _ label: String) throws -> (destination: Int, label: String)?) throws -> Stats {
+        try transcode(sources: sources, to: destinations, comparing: nil, route: route)
+    }
+
+    /// True only after authenticating the whole archive and checking every surviving
+    /// entry in a stable, offline tree. Missing archived entries are expected during cleanup.
+    public static func containsResidue(_ roots: [String: URL], in archive: URL, key: SymmetricKey) throws -> Bool {
+        guard let before = DirectoryStamp.of(roots: roots) else { return false }
+        do {
+            let residue = try ArchiveResidue(roots: roots)
+            _ = try transcode(sources: [.init(url: archive, key: key)], to: [], comparing: residue) { _, _ in nil }
+            return residue.complete && DirectoryStamp.of(roots: roots) == before
+        } catch is ArchiveResidue.Difference {
+            return false
+        }
+    }
+
+    private static func transcode(sources: [TranscodeSource], to destinations: [TranscodeDestination],
+                                  comparing residue: ArchiveResidue?,
+                                  route: (Int, String) throws -> (destination: Int, label: String)?) throws -> Stats {
         final class Output {
-            let temp: URL
-            let handle: FileHandle
+            let pending: SecureFile.PendingArchive
             let writer: EncryptedChunkWriter
             var used = false
-            init(temp: URL, handle: FileHandle, writer: EncryptedChunkWriter) {
-                self.temp = temp
-                self.handle = handle
-                self.writer = writer
+            init(destination: TranscodeDestination) throws {
+                pending = try SecureFile.PendingArchive(beside: destination.url)
+                try pending.handle.write(contentsOf: destination.prefix)
+                writer = try EncryptedChunkWriter(handle: pending.handle, key: destination.key, chunkSize: EncryptedDirectoryArchive.defaultChunkSize)
             }
         }
         var outputs: [Output] = []
-        let discard = {
-            for output in outputs {
-                try? output.handle.close()
-                try? FileManager.default.removeItem(at: output.temp)
-            }
-        }
         var stats = Stats()
         do {
             for destination in destinations {
-                try SecureFile.ensureDirectory(destination.url.deletingLastPathComponent())
-                let temp = destination.url.deletingLastPathComponent()
-                    .appendingPathComponent(".\(destination.url.lastPathComponent).\(UUID().uuidString).tmp")
-                guard FileManager.default.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                    throw CoreError.io("cannot create \(temp.path)")
-                }
-                let handle = try FileHandle(forWritingTo: temp)
-                try handle.write(contentsOf: destination.prefix)
-                let output = Output(temp: temp, handle: handle,
-                                    writer: try EncryptedChunkWriter(handle: handle, key: destination.key, chunkSize: defaultChunkSize))
+                let output = try Output(destination: destination)
                 // Finished and moved into place below even if nothing is routed to it.
                 output.used = destination.writtenWhenEmpty
                 outputs.append(output)
@@ -454,14 +471,18 @@ public enum EncryptedDirectoryArchive {
                     }
                     switch kind {
                     case .directory:
+                        _ = try residue?.match(path: path, size: nil)
                         if target != nil { stats.directories += 1 }
                     case .file:
                         let size = try readUInt(reader, bytes: 8)
+                        let existing = try residue?.match(path: path, size: size)
+                        defer { try? existing?.close() }
                         if let target { try writeUInt(size, bytes: 8, writer: outputs[target.destination].writer) }
                         var remaining = size
                         while remaining > 0 {
                             let piece = Int(min(remaining, UInt64(defaultChunkSize)))
                             let bytes = try reader.read(piece)
+                            if let existing { try ArchiveResidue.compare(bytes, with: existing) }
                             if let target { try outputs[target.destination].writer.write(bytes) }
                             remaining -= UInt64(piece)
                         }
@@ -478,20 +499,11 @@ public enum EncryptedDirectoryArchive {
             for output in outputs where output.used {
                 try output.writer.write(Data([Kind.end.rawValue]))
                 try output.writer.finish()
-                try output.handle.synchronize()
-                try output.handle.close()
+                try output.pending.handle.synchronize()
             }
-        } catch {
-            discard()
-            throw error
         }
-        for (output, destination) in zip(outputs, destinations) {
-            if output.used {
-                try SecureFile.replace(destination.url, with: output.temp)
-            } else {
-                try? output.handle.close()
-                try? FileManager.default.removeItem(at: output.temp)
-            }
+        for output in outputs where output.used {
+            try output.pending.publish()
         }
         return stats
     }
@@ -539,7 +551,7 @@ public enum EncryptedDirectoryArchive {
                 defer { try? input.close() }
                 var remaining = expectedSize
                 while remaining > 0 {
-                    let piece = try input.read(upToCount: Int(min(remaining, UInt64(defaultChunkSize)))) ?? Data()
+                    let piece = try input.readBlock(upToCount: Int(min(remaining, UInt64(defaultChunkSize)))) ?? Data()
                     guard !piece.isEmpty else {
                         // File shrank while being archived → the owner (WebKit) is still writing.
                         throw CoreError.io("\(childPath) changed while archiving")

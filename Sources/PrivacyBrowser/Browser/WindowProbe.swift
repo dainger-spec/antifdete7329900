@@ -1,4 +1,5 @@
 import AppKit
+import BrowserCore
 import Foundation
 import ObjCExceptions
 import WebKit
@@ -11,6 +12,15 @@ import WebKit
 /// and ended with Return. Sent by the self-test only, never by the app.
 enum WindowProbeAction: Codable, Equatable {
     case describe
+    #if DEBUG
+    /// Observe restoration without activating the window. Optionally select or close a test tab.
+    case clickFixtureClose(shortRead: Bool)
+    case appendLocalTab(String, checkSubmission: Bool, native: Bool)
+    case checkFocus(minimize: Bool)
+    case tabLayout(select: Int?, close: Bool, measure: Bool = false)
+    enum EditStep: String, Codable { case begin, otherWindow, check }
+    case restoreInput(EditStep)
+    #endif
     /// The control whose accessibility identifier this is.
     case press(String)
     /// ⌘ and this key, through the menu bar.
@@ -62,7 +72,66 @@ enum WindowProbeAction: Codable, Equatable {
     case safariStores
 }
 
+#if DEBUG
+/// Observe inside the disposable profile, before the parent can poll the window.
+/// Keep the earliest visible sample, either from a window notification or
+/// immediately after showing the strip. This measures state before compositing.
+@MainActor
+final class FirstTabPresentation: NSObject {
+    private static var current: FirstTabPresentation?
+    private var samples: [ObjectIdentifier: [Int]] = [:]
+    private var reading = false
+    private var times: [String: TimeInterval] = [:]
+    static var milestones: [String: TimeInterval]? { current?.times }
+
+    static func mark(_ name: String) {
+        guard let current, current.times[name] == nil else { return }
+        current.times[name] = ProcessInfo.processInfo.systemUptime
+    }
+    static var layouts: [[Int]] { current.map { Array($0.samples.values) } ?? [] }
+
+    static func watch() {
+        let center = NotificationCenter.default
+        if let current { center.removeObserver(current) }
+        let observer = FirstTabPresentation()
+        current = observer
+        mark("open")
+        for event in [NSWindow.didChangeOcclusionStateNotification,
+                      NSWindow.didBecomeKeyNotification, NSWindow.didUpdateNotification] {
+            center.addObserver(observer, selector: #selector(record(_:)), name: event, object: nil)
+        }
+    }
+
+    // The parent can stop the profile before AppKit posts its first update.
+    static func shown(_ window: NSWindow?) { current?.sample(window) }
+
+    @objc private func record(_ event: Notification) { sample(event.object as? NSWindow) }
+
+    private func sample(_ candidate: NSWindow?) {
+        guard !reading, let window = candidate, window.isVisible,
+              !window.isMiniaturized, window.alphaValue > 0 else { return }
+        let id = ObjectIdentifier(window)
+        guard samples[id] == nil else { return }
+        reading = true
+        defer { reading = false }
+        if let controller = window.windowController as? BrowserWindowController {
+            Self.mark("visible")
+            samples[id] = [controller.tabCount, controller.selectedTabIndex]
+        } else if SafariChromeHost.isBrowserWindow(window) {
+            Self.mark("visible")
+            let tabs = SafariTabs.tabs().filter { $0.window === window }
+            samples[id] = [tabs.count, tabs.firstIndex(where: \.isSelected) ?? -1]
+        }
+    }
+}
+#endif
+
 struct WindowLook: Codable, Equatable {
+    #if DEBUG
+    var firstTabLayouts: [[Int]]?
+    var tabProcesses: [pid_t]?
+    var tabMilestones: [String: TimeInterval]?
+    #endif
     var action = ""
     /// The action found what it acts on (the control, the menu item, the address bar).
     var found = false
@@ -85,6 +154,7 @@ struct WindowLook: Codable, Equatable {
     var hasAttachedSheet: Bool?
     /// The menu bar's items with a ⌘ shortcut: "⌘T New Tab".
     var menuItems: [String] = []
+    var panelProxyMilliseconds: Int?
     var picture: String?
 }
 
@@ -213,13 +283,205 @@ enum WindowProbe {
         return (failures.isEmpty, (checked + failures).joined(separator: "; "))
     }
 
+    #if DEBUG
+    private static weak var editingWindow: NSWindow?
+    private static var draft = ""
+
+    /// Only explicit fixture actions change focus. Polls read the current editor
+    /// without focusing it or putting lost text back.
+    private static func checkRestoreInput(_ step: WindowProbeAction.EditStep, session: BrowserSession?) async -> WindowLook {
+        var result = WindowLook()
+        guard FirstTabPresentation.milestones != nil else { return result }
+        let native = SafariChromeHost.isHosting
+        let controllers = session?.windowControllers ?? []
+        let windows = native ? NSApp.windows.filter { SafariChromeHost.isBrowserWindow($0) }
+                             : controllers.compactMap(\.window)
+        let visible = windows.filter { $0.isVisible && !$0.isMiniaturized && $0.alphaValue > 0 }
+        let safariTabs = native ? SafariTabs.tabs() : []
+        let urls = native ? safariTabs.map(\.url) : controllers.flatMap { $0.tabs.map(\.url) }
+        result.tabs = urls.count
+        result.urls = urls.compactMap { $0?.host == "127.0.0.1" ? $0?.absoluteString : nil }
+        if step != .check {
+            // The fixture selected the last tab of the first window before typing.
+            let target = visible.first { window in
+                if step == .otherWindow { return window !== editingWindow }
+                if let controller = window.windowController as? BrowserWindowController {
+                    return controller.selectedTabIndex == controller.tabCount - 1
+                }
+                return safariTabs.last(where: { $0.window === window })?.isSelected == true
+            }
+            guard let target, let field = addressField(in: target) else {
+                result.detail = "No target address field"
+                return result
+            }
+            editingWindow = target
+            draft = step == .begin ? "zqx" : "xqz"
+            // Model a click into this app once, even when the test was started
+            // from a different foreground application. Never reactivate on polls.
+            target.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            for _ in 0..<50 where !target.isKeyWindow { try? await Task.sleep(for: .milliseconds(20)) }
+            guard target.isKeyWindow else {
+                result.detail = "Could not activate the fixture window before typing"
+                return result
+            }
+            target.makeFirstResponder(field)
+            guard let editor = field.currentEditor() as? NSTextView else {
+                result.detail = "No field editor"
+                return result
+            }
+            editor.selectAll(nil)
+            for letter in draft {
+                for event in AddressBarTyping.keyEvents(letter, in: target) {
+                    if PBCatchException({ target.sendEvent(event) }) != nil {
+                        result.detail = "Address key event threw"
+                        return result
+                    }
+                }
+            }
+        }
+        guard let target = editingWindow, target.isKeyWindow else {
+            result.detail = "Another window took focus"
+            return result
+        }
+        guard let editor = addressField(in: target)?.currentEditor() as? NSTextView,
+              target.firstResponder === editor else {
+            result.detail = "Address field lost keyboard focus"
+            return result
+        }
+        guard editor.string == draft, editor.selectedRange() == NSRange(location: draft.utf16.count, length: 0) else {
+            result.detail = "Address draft or caret changed"
+            return result
+        }
+        if step != .check {
+            FirstTabPresentation.mark(step == .begin ? "typed" : "typedOther")
+            result.tabMilestones = FirstTabPresentation.milestones
+        }
+        result.found = true
+        return result
+    }
+    #endif
+
     static func perform(_ action: WindowProbeAction, session: BrowserSession?) async -> WindowLook {
         var look = WindowLook()
         let controller = session?.windowControllers.first { $0.window?.isVisible == true }
         let window = controller?.window ?? NSApp.windows.first { $0.isVisible && $0.canBecomeKey && !($0 is NSPanel) }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         switch action {
+        #if DEBUG
+        case .tabLayout, .restoreInput, .checkFocus: break
+        #endif
+        default:
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        switch action {
+        #if DEBUG
+        case .clickFixtureClose(let shortRead):
+            SafariTabs.shortenFinalReadForCheck = shortRead
+            guard let window, let button = window.standardWindowButton(.closeButton), button.isEnabled else { return look }
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+                else { return look }
+                NSApp.postEvent(event, atStart: false)
+            }
+            look.found = true
+            return look
+        case .appendLocalTab(let address, let checkSubmission, let native):
+            guard let window, let url = URL(string: address), url.host == "127.0.0.1", url.scheme == "http",
+                  SafariTabs.send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else { return look }
+            try? await Task.sleep(for: .milliseconds(100))
+            guard let field = addressField(in: window), window.makeFirstResponder(field),
+                  let editor = field.currentEditor() as? NSTextView else { return look }
+            editor.selectAll(nil)
+            editor.insertText(address, replacementRange: editor.selectedRange())
+            if checkSubmission {
+                // Read at the point where the early close sample would be taken.
+                // Text in an editor alone must not become a saved page.
+                let before = OpenTabs(windows: SafariTabs.snapshot().windows)
+                guard !before.windows.flatMap(\.tabs).contains(url) else { return look }
+                if native {
+                    editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                } else {
+                    AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: SafariChrome.searchProviders) {
+                        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                    }
+                }
+                let after = OpenTabs(windows: SafariTabs.snapshot().windows)
+                guard after.windows.first?.tabs.last == url else { return look }
+            } else {
+                editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            }
+            look.found = true
+            return look
+        case .checkFocus(let minimize):
+            let own = session?.windowControllers.compactMap { $0.window } ?? []
+            let browsers = NSApp.windows.filter {
+                (own.contains($0) || (SafariChromeHost.isBrowserWindow($0) && !SafariChromeHost.isAutomationWindow($0)))
+                    && ($0.isVisible || $0.isMiniaturized)
+            }
+            guard browsers.count == 1, let browser = browsers.first else { return look }
+            if minimize { browser.miniaturize(nil) }
+            look.detail = String(browser.windowNumber)
+            look.found = minimize ? browser.isMiniaturized : (browser.isKeyWindow && !browser.isMiniaturized)
+            return look
+        case .restoreInput(let step):
+            return await checkRestoreInput(step, session: session)
+        case .tabLayout(let select, let close, let measure):
+            var usage = rusage()
+            if getrusage(RUSAGE_SELF, &usage) == 0 {
+                let cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000
+                    + Int(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000
+                look.action = "profile_peak_rss_mib=\(usage.ru_maxrss / 1048576) profile_cpu_ms=\(cpu)"
+            }
+            look.hostsSafariChrome = SafariChromeHost.isHosting
+            func visible(_ window: NSWindow?) -> Bool {
+                guard let window else { return false }
+                return window.isVisible && !window.isMiniaturized && window.alphaValue > 0
+            }
+            if let controller = session?.frontmostWindow {
+                guard visible(controller.window) else { return look }
+                FirstTabPresentation.shown(controller.window)
+                if let select { controller.selectTab(at: select) }
+                if close && controller.tabCount > 1 { controller.closeSelectedTab() }
+                look.found = true
+                look.tabs = controller.tabCount
+                look.selected = controller.selectedTabIndex
+                if measure { look.tabProcesses = controller.tabs.map { TabRestoreMemory.pid(of: $0.webView) } }
+                look.urls = controller.tabs.map { $0.url?.absoluteString ?? "" }
+                look.detail = controller.selectedTab?.url?.absoluteString ?? ""
+                look.windowTitle = controller.selectedTab?.webView.title ?? ""
+            } else if SafariChromeHost.isHosting {
+                let all = SafariTabs.tabs()
+                let front = NSApp.keyWindow ?? all.first?.window
+                let own = all.filter { $0.window === front }
+                if measure, let store = session?.dataStore {
+                    look.tabProcesses = own.map { TabRestoreMemory.pid(of: SafariTabs.existingProfilePage(of: $0.item, in: store)) }
+                }
+                guard visible(front), !own.isEmpty else { return look }
+                FirstTabPresentation.shown(front)
+                if let select, own.indices.contains(select), let item = own[select].item as? NSTabViewItem {
+                    item.tabView?.selectTabViewItem(item)
+                }
+                if close, own.count > 1, let front {
+                    _ = SafariTabs.send(["closeCurrentTab:"], to: front)
+                }
+                look.found = true
+                let page = front.flatMap { SafariChromeHost.frontPage(in: $0) }
+                look.detail = page?.url?.absoluteString ?? ""
+                look.windowTitle = page?.title ?? ""
+                look.tabs = own.count
+                look.selected = own.firstIndex(where: \.isSelected) ?? -1
+                look.urls = own.map { $0.url?.absoluteString ?? "" }
+            }
+            // Reading Safari's strip can service AppKit events. Report the
+            // first visible layout and its timings from the same observation.
+            look.tabMilestones = FirstTabPresentation.milestones
+            look.firstTabLayouts = FirstTabPresentation.layouts
+            return look
+        #endif
         case .safariPreferences:
             look.action = "Safari Settings"
             if let window { (look.found, look.detail) = await checkPreferences(from: window, session: session) }
@@ -345,7 +607,13 @@ enum WindowProbe {
         case .connectionPanel(let width, let picture):
             look.action = "Safari connection panel"
             if let window, SafariChromeHost.isBrowserWindow(window) {
-                (look.found, look.detail, look.picture) = await connectionPanel(in: window, width: width, picture: picture)
+                // Sample while the panel is visible. The subsequent rapid open/close
+                // checks may finish before the manager replies to the last opening.
+                var displayed: Int?
+                (look.found, look.detail, look.picture) = await connectionPanel(in: window, width: width, picture: picture) {
+                    displayed = session?.safariConnection?.proxyTiming?.milliseconds
+                }
+                look.panelProxyMilliseconds = displayed
             }
         case .marker(let shown):
             look.action = shown ? "the profile's marker back" : "the profile's marker out"
@@ -423,7 +691,7 @@ enum WindowProbe {
     }
 
     /// Use the drawn toolbar control, then dismiss the popover and measure the same tab.
-    private static func connectionPanel(in window: NSWindow, width: Int, picture: Bool) async -> (Bool, String, String?) {
+    private static func connectionPanel(in window: NSWindow, width: Int, picture: Bool, onDisplay: () -> Void) async -> (Bool, String, String?) {
         let original = window.frame
         defer { window.setFrame(original, display: true) }
         var frame = original
@@ -452,6 +720,7 @@ enum WindowProbe {
         let fits = window.screen?.visibleFrame.insetBy(dx: -1, dy: -1).contains(panel.frame) == true
         let announcedOpen = button.isAccessibilityExpanded()
         let open = await measured(by: page)
+        onDisplay()
         let image = picture ? await pictureOfConnection(window) : nil
         button.performClick(nil)
         let closing = ContinuousClock.now + .seconds(2)

@@ -92,6 +92,8 @@ final class VMCenter: ObservableObject {
         enum Phase: Equatable { case checkingProxy, starting, running, stopping }
         let launchID = UUID()
         var phase: Phase
+        // Editing a running machine affects only its next launch.
+        var allocation: VMResources?
         var startedAt = Date()
         var bytesUp: UInt64 = 0
         var bytesDown: UInt64 = 0
@@ -119,14 +121,36 @@ final class VMCenter: ObservableObject {
     @Published private(set) var setupError: VMProblem?
     /// The macOS Apple offered when it was last asked.
     @Published private(set) var offeredImage: VMRestoreImage?
-    @Published private(set) var running: [UUID: Running] = [:]
+    var onProjectActivity: (() -> Void)?
+    var onPlacement: ((UUID, UUID, ProjectWindow?) -> Void)?
+
+    func capturePlacement(_ id: UUID, request: UUID) {
+        guard running[id]?.phase == .running, let helper = helpers[id] else {
+            onPlacement?(id, request, nil)
+            return
+        }
+        helper.send(.capturePlacement(request))
+    }
+
+    func restorePlacement(_ id: UUID, _ placement: ProjectWindow) {
+        guard running[id]?.phase == .running else { return }
+        helpers[id]?.send(.restorePlacement(placement))
+    }
+    @Published private(set) var running: [UUID: Running] = [:] {
+        didSet {
+            if oldValue.mapValues(\.phase) != running.mapValues(\.phase) { onProjectActivity?() }
+        }
+    }
     /// Why a profile's machine did not start, or ended, the last time; cleared by its next start.
-    @Published private(set) var problems: [UUID: VMProblem] = [:]
+    @Published private(set) var problems: [UUID: VMProblem] = [:] {
+        didSet { onProjectActivity?() }
+    }
     /// Where each profile's proxy came out at its last start (since unlock).
     @Published private(set) var exits: [UUID: ProxyCheckResult] = [:]
     /// What each machine's macOS said of itself the last time it ran (its version, Safari's).
     @Published private(set) var guests: [UUID: VMGuestStatus] = [:]
     /// What each machine's files take on disk; the base's under `VMCenter.baseID`.
+    @Published private(set) var basePrivateBytes: Int64?
     @Published private(set) var diskUsage: [UUID: Int64] = [:]
     /// The machines put to sleep (instant wake): each has a saved state for its next start.
     @Published private(set) var asleep: Set<UUID> = []
@@ -155,8 +179,14 @@ final class VMCenter: ObservableObject {
     let library: VMLibrary
     private let vault: UnlockedVault
     private let onError: (String) -> Void
-    private var helpers: [UUID: VMHelperProcess] = [:]
-    private var setupHelper: VMHelperProcess?
+    private let shutdownWait = VMShutdownWait()
+    private var closingLibrary = false
+    private var helpers: [UUID: VMHelperProcess] = [:] {
+        didSet { if !hasRunning { shutdownWait.finished() } }
+    }
+    private var setupHelper: VMHelperProcess? {
+        didSet { if !hasRunning { shutdownWait.finished() } }
+    }
     private var cancellingInstallation = false
     private var downloader: VMImageDownloader?
     /// A restore image the person already had, being checked (the helper's `inspect`) and then
@@ -200,6 +230,16 @@ final class VMCenter: ObservableObject {
 
     var profiles: [VMProfile] { list.profiles }
 
+    func machineTemplates() throws -> VMMachineTemplates { try VMMachineTemplates.load(from: vault) }
+
+    func saveTemplate(_ template: VMMachineTemplate, into items: inout VMMachineTemplates) throws {
+        try items.add(template, in: vault)
+    }
+
+    func removeTemplate(_ template: VMMachineTemplate, from items: inout VMMachineTemplates) throws {
+        try items.remove(template, in: vault)
+    }
+
     /// Machines that count against Apple's limit now: the profiles', and the base while it is
     /// being installed or set up.
     var runningCount: Int {
@@ -215,8 +255,11 @@ final class VMCenter: ObservableObject {
 
     /// The memory (GB) of every machine that holds some now: the profiles' that run or start, and
     /// the base while it is installed or set up.
-    var runningMemoryGB: [Int] {
-        var memory = running.keys.compactMap { list.profile($0)?.memoryGB }
+    private func runningMemoryGB(excluding edited: UUID? = nil) -> [Int] {
+        var memory = running.compactMap { id, state -> Int? in
+            guard id != edited else { return nil }
+            return state.allocation?.memoryGB ?? list.profile(id)?.memoryGB
+        }
         switch activity {
         case .installing?: memory.append(VMRequirements.standardMemoryGB)
         case .guestSetup?: memory.append(Self.setupMemoryGB)
@@ -230,7 +273,7 @@ final class VMCenter: ObservableObject {
     /// for one machine alone (the editor already says when one machine's memory is too much).
     var memoryTakenIfTight: Int64? {
         let host = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
-        let memory = runningMemoryGB
+        let memory = runningMemoryGB()
         guard memory.count >= 2, VMRequirements.isMemoryTight(hostMemory: host, runningGB: memory) else { return nil }
         return host - VMRequirements.memoryLeft(hostMemory: host, runningGB: memory)
     }
@@ -297,21 +340,27 @@ final class VMCenter: ObservableObject {
     /// refused a disk with hundreds of gigabytes free.
     var freeDisk: Int64 { startRoom.free ?? 0 }
 
-    /// The room on the library's volume as a machine's start goes by it (`VMStartRoom`), and
-    /// whether that volume clones files (APFS does). The room is the larger of the system's two
-    /// figures: the one "for important usage" counts what macOS can free at need, and is zero on
-    /// volumes that have no such thing (an external disk that is not APFS), where the plain one
-    /// is the answer. Nil where the system says neither: nothing is refused on a guess.
-    private var startRoom: (free: Int64?, clones: Bool?) {
-        var url = library.root
-        while !FileManager.default.fileExists(atPath: url.path), url.path != "/" { url.deleteLastPathComponent() }
-        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
-                                                              .volumeAvailableCapacityKey, .volumeSupportsFileCloningKey]) else {
-            return (nil, nil)
-        }
-        return (VMStartRoom.free(importantUsage: values.volumeAvailableCapacityForImportantUsage,
-                                 available: values.volumeAvailableCapacity.map { Int64($0) }),
-                values.volumeSupportsFileCloning)
+    private var startRoom: (free: Int64?, clones: Bool?) { library.volumeRoom }
+
+    func projectBudget(_ ids: Set<UUID>) -> VMResources.Forecast? {
+        let pending = profiles.filter { ids.contains($0.id) && running[$0.id] == nil }
+        guard let first = pending.first else { return nil }
+        let host = ProcessInfo.processInfo
+        return .init(machine: VMResources(profile: first, hostCores: host.activeProcessorCount),
+                     hostBytes: Int64(clamping: host.physicalMemory),
+                     otherMemoryGB: runningMemoryGB() + pending.dropFirst().map(\.memoryGB))
+    }
+
+    func forecast(for profile: VMProfile) -> VMResources.Forecast? {
+        guard running[profile.id] == nil else { return nil }
+        return nextLaunch(of: profile)
+    }
+
+    /// The edited machine will replace its current allocation on restart.
+    func nextLaunch(of profile: VMProfile) -> VMResources.Forecast {
+        let host = ProcessInfo.processInfo
+        return .init(machine: VMResources(profile: profile, hostCores: host.activeProcessorCount),
+                     hostBytes: Int64(clamping: host.physicalMemory), otherMemoryGB: runningMemoryGB(excluding: profile.id))
     }
 
     // MARK: The setup
@@ -870,10 +919,25 @@ final class VMCenter: ObservableObject {
 
     // MARK: Running
 
+    #if DEBUG
+    func isFrontmostForCheck(_ id: UUID) -> Bool { helpers[id]?.isFrontmostForCheck == true }
+    #endif
+
+    func showRunningMachine(_ id: UUID) {
+        guard running[id]?.phase == .running else { return }
+        helpers[id]?.bringToFront()
+    }
+
     /// Starts the profile's machine: its proxy is checked first (a machine whose proxy is down
     /// would reach nothing), its time zone and language follow where the proxy comes out when the
     /// profile says so, and the guest is told them through its shared folder.
-    func start(_ id: UUID) {
+    func start(_ id: UUID) { start(id, startAnew: nil) }
+
+    func startAnewBecauseThePersonAsked(_ id: UUID, confirmed: VMConfirmedState) {
+        start(id, startAnew: confirmed)
+    }
+
+    private func start(_ id: UUID, startAnew: VMConfirmedState?) {
         // A machine that has its disk starts without the base (the base may have been removed to
         // free the disk); one not made yet needs it, to be cloned from.
         guard running[id] == nil, helpers[id] == nil, let profile = list.profile(id) else { return }
@@ -901,11 +965,7 @@ final class VMCenter: ObservableObject {
         // Not onto a disk that is nearly full — a machine's macOS writes all the time, and writes
         // that fail are a failing disk to it — and not a copy of the base's whole disk where
         // there is no room for one: said now, with the numbers, not after minutes of copying.
-        let room = startRoom
-        let isMade = library.machine(for: id).isComplete
-        // What a whole copy would take is counted only where one would be made.
-        let baseDiskBytes = !isMade && room.clones == false ? VMLibrary.allocatedSize(of: library.baseDirectory) : 0
-        if let problem = VMStartRoom.problem(free: room.free, isMade: isMade, volumeClones: room.clones, baseDiskBytes: baseDiskBytes) {
+        if let problem = library.startEstimate(for: id).problem {
             problems[id] = Self.roomText(of: problem)
             return
         }
@@ -916,7 +976,7 @@ final class VMCenter: ObservableObject {
             // while the Mac's settings name a proxy, which the helper's connector then refuses.
             guard profile.asksWhereTheConnectionComesOut else {
                 running[id] = Running(phase: .starting, udp: .direct)
-                return launch(profile, through: nil, udp: .direct)
+                return launch(profile, through: nil, udp: .direct, startAnew: startAnew)
             }
             // The person's choice for this machine: its time zone and language are those of the
             // place this Mac's own connection comes out at (its VPN, when one is on) — asked now,
@@ -951,7 +1011,7 @@ final class VMCenter: ObservableObject {
                     return
                 }
                 self.running[id]?.phase = .starting
-                self.launch(profile, through: nil, udp: .direct)
+                self.launch(profile, through: nil, udp: .direct, startAnew: startAnew)
             }
             return
         }
@@ -1024,7 +1084,7 @@ final class VMCenter: ObservableObject {
                 return
             }
             self.running[id]?.phase = .starting
-            self.launch(profile, through: transport, udp: udp)
+            self.launch(profile, through: transport, udp: udp, startAnew: startAnew)
         }
     }
 
@@ -1063,7 +1123,7 @@ final class VMCenter: ObservableObject {
     }
 
     /// `udp`: where the machine's UDP goes in this run (`VMUDPRoute`); nil keeps it off.
-    private func launch(_ profile: VMProfile, through transport: ProxySettings?, udp: VMUDPRoute?) {
+    private func launch(_ profile: VMProfile, through transport: ProxySettings?, udp: VMUDPRoute?, startAnew: VMConfirmedState?) {
         let id = profile.id
         do {
             excludeFromBackups()
@@ -1075,8 +1135,9 @@ final class VMCenter: ObservableObject {
             if profile.transfersFiles {
                 words.merge(Self.fileTransferTexts(for: profile.language ?? guests[id]?.languageNow)) { _, new in new }
             }
+            let hostCores = ProcessInfo.processInfo.activeProcessorCount
             var request = VMHelperRequest.run(profile: routed, library: library,
-                                              hostCores: ProcessInfo.processInfo.activeProcessorCount, texts: words, udp: udp)
+                                              hostCores: hostCores, texts: words, udp: udp)
             if profile.transfersFiles, profile.language == nil {
                 request.fileTransferLocalizations = Dictionary(uniqueKeysWithValues: Localization.supported.map {
                     ($0, Self.fileTransferTexts(for: $0))
@@ -1088,6 +1149,8 @@ final class VMCenter: ObservableObject {
             request.guestSettingsText = VMGuestSettings(profile: profile).text
             request.guestToolsDirectory = Bundle.main.resourceURL?.appendingPathComponent("VMGuest").path
             request.placesWallpaper = profile.lumenWallpaper ? true : nil
+            request.startAnew = startAnew
+            running[id]?.allocation = VMResources(profile: profile, hostCores: hostCores)
             try helper.start(request)
             helpers[id] = helper
         } catch {
@@ -1144,12 +1207,16 @@ final class VMCenter: ObservableObject {
         case .hosts:
             // Only while the panel asks: an answer that comes after it was closed is dropped.
             if hosts[id] != nil { hosts[id] = event.hosts ?? [] }
+        case .stopped where event.notWoken == VMWakeRefusal.failed.rawValue:
+            problems[id] = .keyed(event.asleep == true ? "vm.row.wakeRetry" : "vm.row.wakeLost")
+        case .placement:
+            if let request = event.placementRequest { onPlacement?(id, request, event.placement) }
         case .notKept:
             // Instant wake could not keep the machine as it was — its state was not saved: its
             // macOS is shut down instead, which the row says from now on ("shutting down…", not
             // "saving…"), and why stays in the row until the machine's next start.
             running[id]?.shuttingDown = true
-            problems[id] = Self.notKeptText(kind: event.failureKind, message: event.message)
+            problems[id] = Self.notKeptText(kind: event.failureKind, message: event.message, lowSpace: event.lowSpaceAtSave == true)
         default:
             break
         }
@@ -1187,22 +1254,20 @@ final class VMCenter: ObservableObject {
         helpers[id]?.send(.shutdown)
     }
 
-    /// The person asked for a machine that sleeps to be started anew: its saved state — what was
-    /// open in it — is given up, and its macOS starts as after a shutdown that did not happen.
-    func startAnewBecauseThePersonAsked(_ id: UUID) {
-        guard running[id] == nil, helpers[id] == nil else { return }
+    /// Take the identity before showing the confirmation. Never remove anything
+    /// here. The helper will hold the machine lock when it acts on the choice.
+    func stateForConfirmation(_ id: UUID) -> VMConfirmedState? {
+        guard running[id] == nil, helpers[id] == nil else { return nil }
         let files = library.machine(for: id)
         do {
-            let access = try VMMachineAccess.claimIfPresent(files.directory)
+            let access = try files.claim()
             defer { withExtendedLifetime(access) {} }
-            for url in [files.state, files.stateInfo] { try? FileManager.default.removeItem(at: url) }
+            return try VMConfirmedState(files)
         } catch {
-            problems[id] = Self.failureText(kind: VMFailureKind.of(error), message: error.localizedDescription)
-            return
+            problems[id] = Self.failureText(kind: VMFailureKind.of(error) ?? .stateChanged, message: error.localizedDescription)
+            if !files.hasSavedState { asleep.remove(id) }
+            return nil
         }
-        asleep.remove(id)
-        if pendingInitialStates.contains(id) { readGuestStatus(of: id) }
-        start(id)
     }
 
     /// The network panel of a running machine was opened or closed: the helper says where the
@@ -1247,12 +1312,14 @@ final class VMCenter: ObservableObject {
     /// shut down as its own menu would.
     func stop(_ id: UUID) {
         guard let state = running[id] else { return }
+        // Publish the requested stop even when no helper exists yet, so
+        // observers can distinguish cancellation from startup failure.
+        running[id]?.phase = .stopping
         if state.phase == .checkingProxy {
             running[id] = nil
             XrayRelays.shared.stop(owner: state.launchID)
             return
         }
-        running[id]?.phase = .stopping
         helpers[id]?.stop()
     }
 
@@ -1265,7 +1332,11 @@ final class VMCenter: ObservableObject {
 
     /// Lock and Quit: every machine is shut down, the setup paused, and this waits until the
     /// helpers have ended — a machine that does not shut down in time is ended.
-    func stopAll() async {
+    func stopAll(mayExtendSave: @MainActor () -> Bool = { false }) async {
+        // This center belongs to the closing vault. Do not start another full
+        // disk inventory for every machine that finishes during shutdown.
+        closingLibrary = true
+        measureAgain = false
         switch activity {
         case .asking?:
             setupRun = nil
@@ -1279,18 +1350,38 @@ final class VMCenter: ObservableObject {
         case nil: break
         }
         for id in Array(running.keys) { stop(id) }
-        // The helper itself gives a guest a minute to shut down before it ends the machine.
-        let patience = Date().addingTimeInterval(75)
-        while hasRunning, Date() < patience {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+        // Only an ordinary Quit may give a progressing save extra time.
+        // Keep separate deadlines so one writer cannot prolong a stalled guest.
+        let start = ContinuousClock.now
+        var watches: [UUID: VMStateWriteWatch] = [:]
+        var samplers: [Task<Void, Never>] = []
+        defer { samplers.forEach { $0.cancel() } }
+        if mayExtendSave() {
+            for id in helpers.keys {
+                let watch = VMStateWriteWatch()
+                watches[id] = watch
+                samplers.append(watch.observe(library.machine(for: id).state))
+            }
         }
+        await shutdownWait.wait(upTo: .seconds(75)) { self.hasRunning }
         guard hasRunning else { return }
-        for helper in helpers.values { helper.kill() }
         setupHelper?.kill()
-        let end = Date().addingTimeInterval(12)
-        while hasRunning, Date() < end {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+        var ending = Set<UUID>()
+        while true {
+            let allow = mayExtendSave()
+            var writing = false
+            for (id, helper) in helpers where !ending.contains(id) {
+                if allow, watches[id]?.stillWriting(since: start) == true {
+                    writing = true
+                } else {
+                    ending.insert(id)
+                    helper.kill()
+                }
+            }
+            guard writing else { break }
+            await shutdownWait.wait(upTo: .seconds(2)) { self.hasRunning }
         }
+        await shutdownWait.wait(upTo: .seconds(12)) { self.hasRunning }
     }
 
     // MARK: What the machines say and take
@@ -1377,6 +1468,7 @@ final class VMCenter: ObservableObject {
     /// What each machine, and the base, takes on disk — counted off the main thread (a sparse
     /// disk's written blocks, not its length).
     func measureDisk() {
+        guard !closingLibrary else { return }
         lastMeasure = Date()
         if measuringDisk {
             measureAgain = true
@@ -1390,9 +1482,10 @@ final class VMCenter: ObservableObject {
         let downloadsID = Self.downloadsID
         Task.detached(priority: .utility) { [weak self] in
             var usage: [UUID: Int64] = [:]
-            // A machine's own blocks: what its macOS changed since it was cloned from the base.
+            // Count a machine’s private blocks where the filesystem reports them.
             for id in ids { usage[id] = VMLibrary.allocatedSize(of: library.machineDirectory(for: id), ownOnly: true) }
-            usage[baseID] = VMLibrary.allocatedSize(of: library.baseDirectory)
+            let base = VMLibrary.baseAllocation(of: library.baseDirectory)
+            usage[baseID] = base.total
             usage[downloadsID] = VMLibrary.allocatedSize(of: library.downloadsDirectory)
             var leftovers: [UUID: Int64] = [:]
             if listRead {
@@ -1404,13 +1497,14 @@ final class VMCenter: ObservableObject {
             }
             let counted = usage
             let found = leftovers
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.measuringDisk = false
                 if self.measureAgain {
                     self.measureAgain = false
                     self.measureDisk()
                 } else {
+                    self.basePrivateBytes = base.privateBytes
                     self.diskUsage = counted
                     self.leftovers = found
                 }
@@ -1459,12 +1553,13 @@ final class VMCenter: ObservableObject {
 
     /// What the row says of a machine with instant wake that was shut down instead of kept as it
     /// was, because its state could not be saved: a full disk by name, anything else as that.
-    static func notKeptText(kind: VMFailureKind?, message: String?) -> VMProblem {
+    static func notKeptText(kind: VMFailureKind?, message: String?, lowSpace: Bool = false) -> VMProblem {
         if kind == .noRoom { return .keyed("vm.row.notKept.noRoom", action: .storage) }
         if let message, !message.isEmpty {
             Logger(subsystem: "PrivacyBrowser", category: "VirtualMachines")
                 .error("A machine's state was not kept: \(message, privacy: .private)")
         }
+        if lowSpace { return .keyed("vm.row.notKept.lowSpace", action: .storage) }
         return .keyed("vm.row.notKept")
     }
 
@@ -1505,7 +1600,7 @@ final class VMCenter: ObservableObject {
         let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
         let bundle = code.flatMap { Localization.supported.contains($0) ? Bundle.main.path(forResource: $0, ofType: "lproj") : nil }
             .flatMap(Bundle.init(path:)) ?? Localization.bundle
-        let keys = ["drop", "dropDetail", "files", "fromVM", "toVM", "choose", "incoming", "unavailable", "receive", "empty", "save", "failed", "sent", "saved", "ready", "waiting", "old", "unmounted", "pending", "image"]
+        let keys = ["drop", "dropDetail", "files", "fromVM", "toVM", "choose", "incoming", "unavailable", "receive", "empty", "save", "failed", "sent", "saved", "ready", "waiting", "old", "unmounted", "pending", "image", "cancel", "cancelling", "cancelled", "retry", "close"]
         return Dictionary(uniqueKeysWithValues: keys.map { key in
             ("files." + key, bundle.localizedString(forKey: "vm.files." + key, value: nil, table: nil))
         })
@@ -1539,3 +1634,135 @@ final class VMCenter: ObservableObject {
          MachineCoverTexts.labelKey: L("vm.cover.label")]
     }
 }
+
+#if DEBUG
+extension VMCenter {
+    static func checkStorageDisplay(vault: UnlockedVault) async throws -> (VMCenter, VMProblem) {
+        typealias Failure = SettingsFlowCheck.Failure
+        let library = VMLibrary(vaultDirectory: vault.root)
+        let center = VMCenter(vault: vault, library: library) { _ in }
+        let profile = VMProfile(name: "Studio", opensSafari: false, instantWake: true)
+        let files = library.machine(for: profile.id)
+        for folder in [library.baseDirectory, files.directory] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try Data(repeating: 7, count: 16 << 20).write(to: library.base.disk)
+        guard clonefile(library.base.disk.path, files.disk.path, 0) == 0 else {
+            throw Failure(reason: "Need a clone-capable test volume")
+        }
+        try Data(repeating: 8, count: 2 << 20).write(to: library.base.auxiliaryStorage)
+        try center.save(profile)
+        center.measureDisk()
+        for _ in 0..<100 {
+            if !center.measuringDisk { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard center.basePrivateBytes == 2 << 20, center.diskUsage[baseID] == 18 << 20 else {
+            throw Failure(reason: "The base measurement did not separate shared blocks")
+        }
+        let failure = NSError(domain: VMFailureKind.virtualizationDomain, code: 11)
+        let event = VMHelperEvent.unsavedState(failure, available: 32 << 20)
+        center.take(event, of: profile.id)
+        center.ended(profile.id, failure: nil)
+        guard let problem = center.problems[profile.id], problem == .keyed("vm.row.notKept.lowSpace", action: .storage) else {
+            throw Failure(reason: "Low space action lost after shutdown")
+        }
+        return (center, problem)
+    }
+
+    /// Exercise the actual Lock/Quit deadline. Only the test child is suspended.
+    /// Its disk is a clone under a fresh, disposable settings fixture.
+    static func checkSaveTimeout(vault: UnlockedVault, base: URL, lateSave: Bool) async throws {
+        typealias Failure = SettingsFlowCheck.Failure
+        let library = VMLibrary(vaultDirectory: vault.root)
+        let center = VMCenter(vault: vault, library: library) { _ in }
+        try FileManager.default.createDirectory(at: library.machinesDirectory, withIntermediateDirectories: true)
+        let id = UUID()
+        let files = library.machine(for: id)
+        var request = VMHelperRequest(mode: .run, machineDirectory: files.directory.path,
+                                      baseDirectory: base.appendingPathComponent("base").path,
+                                      cores: 2, memoryBytes: 4 << 30, diskBytes: 64 << 30,
+                                      display: .init(pixelsWide: 1280, pixelsHigh: 800, pixelsPerInch: 110),
+                                      network: .closed, sound: false, keepsState: true,
+                                      stateStamp: "timeout-fixture", windowTitle: "Lumen VM save check")
+        request.libraryDirectory = library.root.path
+        request.sharesClipboard = false
+        request.transfersFiles = false
+        func wait(_ reason: String, until ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while !ready() {
+                guard ContinuousClock.now < deadline else { throw Failure(reason: reason) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func boot() async throws -> VMHelperProcess {
+            let helper = VMHelperProcess(onEvent: { [weak center] in center?.take($0, of: id) },
+                                         onEnd: { [weak center] in center?.ended(id, failure: $0) })
+            center.running[id] = Running(phase: .starting, udp: .direct)
+            try helper.start(request)
+            center.helpers[id] = helper
+            try await wait("No start event") { center.running[id]?.phase == .running || !center.isRunning(id) }
+            guard center.isRunning(id) else { throw Failure(reason: center.problems[id]?.text ?? "Test guest failed to start") }
+            return helper
+        }
+        defer {
+            if let helper = center.helpers[id] {
+                helper.resumeTestChild()
+                helper.kill()
+            }
+        }
+        let child = try await boot()
+        if lateSave, !child.pauseTestChild() { throw Failure(reason: "Could not delay the save") }
+        let start = ContinuousClock.now
+        let closing = Task { await center.stopAll(mayExtendSave: { true }) }
+        if lateSave {
+            // Exercise the real file writer near the deadline, then hold its
+            // completion past 75 seconds. Only suspend our own disposable helper.
+            try await Task.sleep(for: .seconds(60))
+            child.resumeTestChild()
+        }
+        try await wait("No save in progress") {
+            ((try? files.state.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+        }
+        guard child.pauseTestChild(), !files.hasSavedState else { throw Failure(reason: "Missed the save") }
+        if lateSave {
+            center.stop(id)
+            try await Task.sleep(until: start + .seconds(84), clock: .continuous)
+            guard center.isRunning(id), !files.hasSavedState else {
+                throw Failure(reason: "Late writer ended early or appeared saved while paused")
+            }
+            child.resumeTestChild()
+            await closing.value
+            guard !center.isRunning(id), center.asleep.contains(id), files.hasSavedState else {
+                throw Failure(reason: "Late save failed")
+            }
+            print("PASS repeated close and late save in", start.duration(to: .now))
+            _ = try await boot()
+            guard center.running[id]?.woke == true else { throw Failure(reason: "Late save did not wake") }
+            await center.stopAll()
+            guard !center.isRunning(id), files.hasSavedState else { throw Failure(reason: "Final save failed") }
+            print("PASS woke the late save and saved again")
+            return
+        }
+        print("Temporary guest paused during save. Waiting for the normal shutdown deadline.")
+        await closing.value
+        let elapsed = start.duration(to: .now)
+        guard elapsed >= .seconds(75), elapsed < .seconds(95), !center.isRunning(id),
+              !center.asleep.contains(id), !files.hasSavedState else {
+            throw Failure(reason: "Incorrect deadline or saved state after timeout")
+        }
+        print("PASS timed out after", elapsed, "without claiming a saved guest")
+        _ = try await boot()
+        guard center.running[id]?.woke == false, center.wakeNotes[id] == .stale else {
+            throw Failure(reason: "Missing stale-state notice")
+        }
+        await center.stopAll()
+        guard center.asleep.contains(id), files.hasSavedState else { throw Failure(reason: "Retry did not save") }
+        _ = try await boot()
+        guard center.running[id]?.woke == true else { throw Failure(reason: "Retry did not wake") }
+        await center.stopAll()
+        guard !center.isRunning(id), files.hasSavedState else { throw Failure(reason: "Final stop failed") }
+        print("PASS cold start with notice, fresh save, wake and final save")
+    }
+}
+#endif

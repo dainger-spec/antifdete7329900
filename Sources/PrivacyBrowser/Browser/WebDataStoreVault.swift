@@ -43,11 +43,17 @@ final class WebDataStoreVault {
 
     enum VaultError: LocalizedError {
         case storeStillInUse(UUID)
+        case cleanupPending
+        case uncertainRemoval
 
         var errorDescription: String? {
             switch self {
             case .storeStillInUse:
                 return L("webdata.error.stillInUse")
+            case .cleanupPending:
+                return L("webdata.error.cleanupPending")
+            case .uncertainRemoval:
+                return L("webdata.error.uncertainRemoval")
             }
         }
     }
@@ -64,14 +70,22 @@ final class WebDataStoreVault {
         var archivePassesSkipped = 0
     }
 
-    /// Written by `forceSeal`, and by every seal before it deletes what it sealed (removed once all
-    /// of it is gone): the archive is the profile's data, and WebKit directories found later are
-    /// residue — written after a forced seal, or left by a deletion that stopped part-way — to be
-    /// discarded, never sealed over the archive. A multi-root restore reuses this marker,
+    /// The empty record commits a forced or offline seal. Live WebKit removal uses a
+    /// pending record until cleanup finishes. Recovery compares any survivors with the
+    /// archive before discarding them. A multi-root restore reuses this marker,
     /// recording the identities of its own directories until every rename succeeds.
     func forcedSealMarkerURL(for profileID: UUID) -> URL {
         repository.directory(for: profileID).appendingPathComponent("webdata.forced")
     }
+
+    /// The callback may never arrive, or recording its failure may itself fail.
+    /// Offline recovery must compare surviving files before treating them as residue.
+    nonisolated static let pendingRemoval = Data("Lumen: pending WebKit removal".utf8)
+
+    /// An unrecognized removal failure plus changed files is ambiguous. Keep both
+    /// copies for review. A nonempty, non-installation record also stops older
+    /// readers that understand interrupted multi-root installations.
+    private nonisolated static let uncertainRemoval = Data("Lumen: uncertain WebKit removal".utf8)
 
     /// Layout of the running process (sandboxed or not).
     nonisolated static var layout: WebKitDataLayout {
@@ -256,9 +270,24 @@ final class WebDataStoreVault {
     /// usually not even initialized yet at that point; see `ensureWebKitInitialized`).
     @discardableResult
     func seal(profileID: UUID, key: SymmetricKey, activeStore: Bool = true) async throws -> SealResult {
+        do {
+            return try await sealFiles(profileID: profileID, key: key, activeStore: activeStore)
+        } catch where StorageSpace.exhausted(by: error) {
+            throw ProfileSealFailure.outOfSpace
+        }
+    }
+
+    private func sealFiles(profileID: UUID, key: SymmetricKey, activeStore: Bool) async throws -> SealResult {
         let archive = repository.webDataArchiveURL(for: profileID)
         let layout = Self.layout
+        let marker = forcedSealMarkerURL(for: profileID)
         var result = SealResult()
+        // A second stop must never pack a partial tree over the marked archive.
+        // Only launch or offline recovery can validate the archive and finish cleanup.
+        if activeStore, FileManager.default.fileExists(atPath: marker.path) {
+            if try Data(contentsOf: marker) == Self.uncertainRemoval { throw VaultError.uncertainRemoval }
+            throw VaultError.cleanupPending
+        }
         // Recovery after a forced seal: the directories are what WebKit wrote after that seal,
         // and the archive already holds the profile's data.
         if !activeStore, try await discardArchivedResidue(profileID: profileID, key: key) {
@@ -279,7 +308,7 @@ final class WebDataStoreVault {
             result.directories = directories
             do {
                 let roots = Dictionary(uniqueKeysWithValues: try directories.map { (try layout.label(for: $0), $0) })
-                let stats = try await archiveIfChanged(roots, to: archive, key: key, since: archived)
+                let stats = try await archiveIfChanged(roots, to: archive, profileID: profileID, key: key, since: archived)
                 if let stats {
                     result.stats = stats
                     result.archivePasses += 1
@@ -287,26 +316,23 @@ final class WebDataStoreVault {
                 } else {
                     result.archivePassesSkipped += 1
                 }
-                if activeStore {
-                    try await Self.removeStore(for: profileID)
-                }
             } catch {
+                if StorageSpace.exhausted(by: error) { throw error }
                 lastError = error
-                log.notice("Seal attempt \(result.attempts) for \(profileID.uuidString, privacy: .public) failed: \(error.logKind, privacy: .public) \(String(describing: error), privacy: .private)")
+                log.notice("Archive attempt \(result.attempts) failed: \(error.logKind, privacy: .public)")
                 continue
             }
-            // The archive holds the profile's data now. Whatever the sweep leaves, should it stop
-            // part-way, is part of that data: never sealed again over the archive — the next attempt
-            // used to, putting part of the profile in place of all of it — nor taken at the next
-            // launch for newer data. The marker says so, as after a forced seal, before anything is
-            // deleted; the next launch or unlock discards what is left. Without the marker nothing
-            // is deleted: whole plaintext is sealed again at the next unlock, as after a crash.
-            let marker = forcedSealMarkerURL(for: profileID)
-            do {
-                try Data().write(to: marker, options: .atomic)
-            } catch {
-                log.error("Sealed profile \(profileID.uuidString, privacy: .public), but its marker could not be written (\(error.logKind, privacy: .public)): its WebKit data is kept whole until the next unlock seals it")
-                return result
+            // WebKit itself can already remove part of the tree before its callback.
+            // Publish the marker before either remover touches a file. A failed marker
+            // write leaves the entire working copy available for a later seal.
+            try (activeStore ? Self.pendingRemoval : Data()).write(to: marker, options: .atomic)
+            if activeStore {
+                do {
+                    try await Self.removeStore(for: profileID)
+                } catch {
+                    lastError = try await removalFailure(error, profileID: profileID, archived: result.stats.stamp)
+                    continue
+                }
             }
             // Sweep the directories. `remove(forIdentifier:)` usually clears them for a live
             // store; recovered data is simply deleted here.
@@ -324,12 +350,43 @@ final class WebDataStoreVault {
             log.info("Sealed profile \(profileID.uuidString, privacy: .public): \(result.stats.files) files, \(result.stats.bytes) bytes (activeStore=\(activeStore)), archived \(result.archivePasses) time(s), unchanged at \(result.archivePassesSkipped) more attempt(s)")
             return result
         }
-        if activeStore && forceSealWhenStoreStaysInUse {
-            log.error("WebKit kept the data store of \(profileID.uuidString, privacy: .public) in use through \(result.attempts) attempts (\(lastError.map { $0.logKind } ?? "no error", privacy: .public) \(String(describing: lastError), privacy: .private)); forcing the seal before quitting")
+        guard let lastError else { throw VaultError.storeStillInUse(profileID) }
+        if case VaultError.storeStillInUse = lastError, activeStore && forceSealWhenStoreStaysInUse {
+            log.error("WebKit kept the data store of \(profileID.uuidString, privacy: .public) in use through \(result.attempts) attempts (\(lastError.logKind, privacy: .public) \(String(describing: lastError), privacy: .private)); forcing the seal before quitting")
             return try await forceSeal(profileID: profileID, key: key, result: result, archived: archived)
         }
-        log.error("Giving up sealing \(profileID.uuidString, privacy: .public): \(lastError.map { $0.logKind } ?? "no error", privacy: .public) \(String(describing: lastError), privacy: .private)")
-        throw VaultError.storeStillInUse(profileID)
+        log.error("Giving up sealing \(profileID.uuidString, privacy: .public): \(lastError.logKind, privacy: .public) \(String(describing: lastError), privacy: .private)")
+        throw lastError
+    }
+
+    /// A live view can cause WebKit to refuse before deleting anything. In that
+    /// case a later write still belongs to the working tree, so undo the marker.
+    /// The SDK has no distinct public in-use enum. For any unfamiliar response,
+    /// compare the entire tree before allowing another pass to replace the archive.
+    func removalFailure(_ error: Error, profileID: UUID, archived: DirectoryStamp?) async throws -> Error {
+        let marker = forcedSealMarkerURL(for: profileID)
+        let ns = error as NSError
+        let storeError = ns.domain == "WKWebSiteDataStore" && ns.code == 1
+        let refused = storeError && ns.userInfo[NSLocalizedDescriptionKey] as? String == "Data store is in use"
+        if !refused {
+            let layout = Self.layout
+            try await Task.detached(priority: .userInitiated) {
+                let current = layout.discoverDirectories(for: profileID)
+                // Nothing left to re-archive. Keep the committed marker until recovery.
+                guard !current.isEmpty else { throw VaultError.cleanupPending }
+                let roots = try? Dictionary(uniqueKeysWithValues: current.map { (try layout.label(for: $0), $0) })
+                guard let archived, let roots, DirectoryStamp.of(roots: roots) == archived else {
+                    // Files might be newer, or deletion might have stopped halfway.
+                    // Neither copy can safely replace the other.
+                    try Self.uncertainRemoval.write(to: marker, options: .atomic)
+                    throw VaultError.uncertainRemoval
+                }
+            }.value
+        }
+        try FileManager.default.removeItem(at: marker)
+        if StorageSpace.exhausted(by: error) { throw error }
+        if storeError { return VaultError.storeStillInUse(profileID) }
+        return error
     }
 
     /// Quitting, and WebKit still holds the store after every attempt (it lets go only when the
@@ -347,14 +404,15 @@ final class WebDataStoreVault {
         var result = result
         var archived = archived
         // Two tries: a file WebKit replaces while it is being read fails one archive pass.
-        for _ in 0..<2 {
+        var mayRetry = true
+        while true {
             result.attempts += 1
             let directories = layout.discoverDirectories(for: profileID)
             if directories.isEmpty { return result } // WebKit removed them after all
             result.directories = directories
             do {
                 let roots = Dictionary(uniqueKeysWithValues: try directories.map { (try layout.label(for: $0), $0) })
-                let stats = try await archiveIfChanged(roots, to: archive, key: key, since: archived)
+                let stats = try await archiveIfChanged(roots, to: archive, profileID: profileID, key: key, since: archived)
                 if let stats {
                     result.stats = stats
                     result.archivePasses += 1
@@ -376,10 +434,11 @@ final class WebDataStoreVault {
                 log.error("Force-sealed profile \(profileID.uuidString, privacy: .public): \(result.stats.files) files, \(result.stats.bytes) bytes, archived \(result.archivePasses) time(s), unchanged at \(result.archivePassesSkipped) more attempt(s)")
                 return result
             } catch {
+                guard mayRetry, !StorageSpace.exhausted(by: error) else { throw error }
+                mayRetry = false
                 log.error("Forced seal attempt for \(profileID.uuidString, privacy: .public) failed: \(error.logKind, privacy: .public) \(String(describing: error), privacy: .private)")
             }
         }
-        throw VaultError.storeStillInUse(profileID)
     }
 
     /// Archives `roots` into `archive` — unless they are still what the last archive of this seal
@@ -395,14 +454,17 @@ final class WebDataStoreVault {
     /// more or less, a stamp that could not be taken — is archived again, as before.
     ///
     /// And only an archive of settled data stands for a later one (`settled`).
-    private func archiveIfChanged(_ roots: [String: URL], to archive: URL, key: SymmetricKey,
+    private func archiveIfChanged(_ roots: [String: URL], to archive: URL, profileID: UUID, key: SymmetricKey,
                                   since last: DirectoryStamp?) async throws -> EncryptedDirectoryArchive.Stats? {
         if let last {
             let now = await Task.detached(priority: .userInitiated) { DirectoryStamp.of(roots: roots) }.value
             if now == last { return nil }
         }
         return try await Task.detached(priority: .userInitiated) {
-            try EncryptedDirectoryArchive.seal(roots: roots, to: archive, key: key)
+            if AppEnvironment.isLocalPreview {
+                return try EncryptedDirectoryArchive.sealRecording(roots: roots, to: archive, key: key, profile: profileID)
+            }
+            return try EncryptedDirectoryArchive.seal(roots: roots, to: archive, key: key)
         }.value
     }
 
@@ -429,7 +491,7 @@ final class WebDataStoreVault {
         !Self.discoverDirectories(for: profileID).isEmpty
     }
 
-    /// An empty marker is a completed seal. A restore records the directories it owns and
+    /// An empty marker commits a seal. A restore records the directories it owns and
     /// can remove only those copies. Keep the marker if recovery cannot finish.
     @discardableResult
     private func discardArchivedResidue(profileID: UUID, key: SymmetricKey) async throws -> Bool {
@@ -440,12 +502,23 @@ final class WebDataStoreVault {
             let record: Data
             do { record = try Data(contentsOf: marker) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
-            if record.isEmpty {
+            if record == Self.uncertainRemoval { throw VaultError.uncertainRemoval }
+            if record.isEmpty || record == Self.pendingRemoval {
                 let directories = layout.discoverDirectories(for: profileID)
-                if !directories.isEmpty {
+                if record == Self.pendingRemoval {
+                    var roots: [String: URL] = [:]
+                    for directory in directories {
+                        let label = try layout.label(for: directory)
+                        guard roots.updateValue(directory, forKey: label) == nil else { throw VaultError.uncertainRemoval }
+                    }
+                    guard try EncryptedDirectoryArchive.containsResidue(roots, in: archive, key: key),
+                          Set(layout.discoverDirectories(for: profileID)) == Set(directories) else {
+                        throw VaultError.uncertainRemoval
+                    }
+                } else if !directories.isEmpty {
                     _ = try EncryptedDirectoryArchive.labels(in: archive, key: key)
-                    for directory in directories { try FileManager.default.removeItem(at: directory) }
                 }
+                for directory in directories { try FileManager.default.removeItem(at: directory) }
             } else {
                 try EncryptedDirectoryArchive.discardInterruptedInstallation(record: record, from: archive, key: key) { label in
                     try layout.destination(forLabel: label, profileID: profileID)

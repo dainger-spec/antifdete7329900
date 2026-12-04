@@ -41,6 +41,10 @@ public struct UpdateProgressTexts: Equatable {
     public var cancel: String
     /// Said once a Lumen opened during the install stepped aside.
     public var opensItself: String
+    public var unrecorded: String
+    public var keepCopies: String
+    public var freeSpace: String
+    public var checkVersion: String
 
     public static let titleKey = "updates.progress.title"
     public static let keepOpenKey = "updates.progress.keepOpen"
@@ -51,8 +55,12 @@ public struct UpdateProgressTexts: Equatable {
     public static let relaunchingKey = "updates.progress.relaunching"
     public static let cancelKey = "updates.progress.cancel"
     public static let opensItselfKey = "updates.progress.opensItself"
+    public static let unrecordedKey = "updates.progress.unrecorded"
+    public static let keepCopiesKey = "updates.progress.keepCopies"
+    public static let freeSpaceKey = "updates.progress.freeSpace"
+    public static let checkVersionKey = "updates.progress.checkVersion"
     public static let keys = [titleKey, keepOpenKey, versionKey, downloadKey, checkingKey, installingKey, relaunchingKey, cancelKey,
-                              opensItselfKey]
+                              opensItselfKey, unrecordedKey, keepCopiesKey, freeSpaceKey, checkVersionKey]
 
     public init(_ texts: [String: String]) {
         title = texts[Self.titleKey] ?? "Installing the update"
@@ -64,6 +72,10 @@ public struct UpdateProgressTexts: Equatable {
         relaunching = texts[Self.relaunchingKey] ?? "Restarting"
         cancel = texts[Self.cancelKey] ?? "Cancel"
         opensItself = texts[Self.opensItselfKey] ?? "Lumen opens by itself as soon as the update is installed."
+        unrecorded = texts[Self.unrecordedKey] ?? "Lumen could not finish the update or save its status"
+        keepCopies = texts[Self.keepCopiesKey] ?? "Keep all copies of Lumen. Contact support before opening the app or trying again."
+        freeSpace = texts[Self.freeSpaceKey] ?? "Free up space on your Mac, then open Lumen and try the update again."
+        checkVersion = texts[Self.checkVersionKey] ?? "Check the installed version and available disk space. If the problem persists, contact support."
     }
 
     public func step(_ step: UpdateInstallStep) -> String {
@@ -333,6 +345,7 @@ public struct UpdateProgressView: View {
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(UpdatePalette.textSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(height: 16)
                 }
                 VStack(alignment: .leading, spacing: 12) {

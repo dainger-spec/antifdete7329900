@@ -48,21 +48,44 @@ public struct WebKitDataLayout: Equatable, Sendable {
         var found: [URL] = []
         var seen = Set<String>()
         for root in searchRoots {
-            Self.search(root, target: target, depth: 0, found: &found, seen: &seen)
+            Self.walk(root, depth: 0) { name, child in
+                guard name.lowercased() == target else { return true }
+                if seen.insert(child.path).inserted { found.append(child) }
+                return false
+            }
         }
         return found.sorted { $0.path < $1.path }
     }
 
-    private static func search(_ directory: URL, target: String, depth: Int, found: inout [URL], seen: inout Set<String>) {
+    /// Unlock only needs to know which profiles might need recovery. Walk
+    /// the shared roots once, even for a catalogue with thousands of profiles.
+    /// Recovery still discovers each candidate's current directories itself.
+    public func storesPresent(in ids: Set<UUID>) -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        if ids.count == 1, let id = ids.first {
+            return discoverDirectories(for: id).isEmpty ? [] : ids
+        }
+        var found = Set<UUID>()
+        for root in searchRoots {
+            Self.walk(root, depth: 0) { name, _ in
+                if let id = UUID(uuidString: name), ids.contains(id) { found.insert(id) }
+                // A different requested ID may be nested below this one.
+                return found.count < ids.count
+            }
+            if found.count == ids.count { break }
+        }
+        return found
+    }
+
+    /// Return true from visit to descend into this directory.
+    private static func walk(_ directory: URL, depth: Int, visit: (String, URL) -> Bool) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         for name in names {
             let child = directory.appendingPathComponent(name, isDirectory: true)
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: child.path),
                   attributes[.type] as? FileAttributeType == .typeDirectory else { continue } // lstat
-            if name.lowercased() == target {
-                if seen.insert(child.path).inserted { found.append(child) }
-            } else if depth < searchDepth {
-                search(child, target: target, depth: depth + 1, found: &found, seen: &seen)
+            if visit(name, child), depth < searchDepth {
+                walk(child, depth: depth + 1, visit: visit)
             }
         }
     }

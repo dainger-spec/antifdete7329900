@@ -1,3 +1,4 @@
+import AppKit
 import BrowserCore
 import Foundation
 import os
@@ -24,6 +25,12 @@ final class VMHelperProcess {
 
         var errorDescription: String? { L("vm.error.noHelper") }
     }
+
+    #if DEBUG
+    // Only the isolated timeout fixture uses this. Never look up another process by name.
+    func pauseTestChild() -> Bool { process.isRunning && process.suspend() }
+    func resumeTestChild() { if process.isRunning { _ = process.resume() } }
+    #endif
 
     private let process = Process()
     private let input = Pipe()
@@ -127,7 +134,7 @@ final class VMHelperProcess {
             concluded = true
         case .stopped, .installed, .catalog:
             concluded = true
-        case .progress, .started, .traffic, .hosts, .notKept:
+        case .progress, .started, .traffic, .hosts, .notKept, .placement:
             break
         }
         onEvent(event)
@@ -143,6 +150,17 @@ final class VMHelperProcess {
             log.error("The machines' helper ended without saying how: status \(Int(status), privacy: .public)")
         }
         onEnd(failure)
+    }
+
+    #if DEBUG
+    var isFrontmostForCheck: Bool {
+        process.isRunning && NSWorkspace.shared.frontmostApplication?.processIdentifier == process.processIdentifier
+    }
+    #endif
+
+    func bringToFront() {
+        guard process.isRunning else { return }
+        NSRunningApplication(processIdentifier: process.processIdentifier)?.activate(options: [.activateAllWindows])
     }
 
     /// Closes the machine (the helper then ends): put to sleep where its state is kept, else its

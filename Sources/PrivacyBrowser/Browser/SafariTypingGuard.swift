@@ -416,12 +416,21 @@ enum SafariTypingGuard {
         wrapped.insert(key)
     }
 
+    private nonisolated static func noteSubmission(_ command: Selector?, editor: AnyObject?, key: String) {
+        guard command == #selector(NSResponder.insertNewline(_:)), Thread.isMainThread else { return }
+        // A failure while sampling must never swallow Safari's command.
+        if let exception = PBCatchException({
+            MainActor.assumeIsolated { AddressBarCommit.noteFieldSubmission(editor) }
+        }) { note(exception, in: key) }
+    }
+
     private static func wrapCommand(_ method: Method, key: String) {
         typealias Call = @convention(c) (AnyObject, Selector, AnyObject?, Selector?) -> Bool
         let original = unsafeBitCast(method_getImplementation(method), to: Call.self)
         let selector = method_getName(method)
         let replacement: @convention(block) (AnyObject, AnyObject?, Selector?) -> Bool = { object, textView, command in
             var handled = false
+            SafariTypingGuard.noteSubmission(command, editor: textView, key: key)
             if let exception = PBCatchException({ handled = original(object, selector, textView, command) }) {
                 SafariTypingGuard.note(exception, in: key)
                 return false
@@ -438,6 +447,7 @@ enum SafariTypingGuard {
         let selector = method_getName(method)
         let replacement: @convention(block) (AnyObject, AnyObject?, AnyObject?, Selector?) -> Bool = { object, control, textView, command in
             var handled = false
+            SafariTypingGuard.noteSubmission(command, editor: textView, key: key)
             if let exception = PBCatchException({ handled = original(object, selector, control, textView, command) }) {
                 SafariTypingGuard.note(exception, in: key)
                 return false

@@ -36,6 +36,8 @@ import Foundation
 /// The profile must be stopped while it is exported: its website data is then sealed, which is
 /// the only state in which it is complete.
 public enum ProfileTransfer {
+    /// Distinguish an unrelated file from a recognised export with an unsupported format.
+    public static let unrecognizedFile = CoreError.unsupportedFormat("not a Lumen profile export")
     public static let fileExtension = "pbprofile"
     static let magic = Data("PBPROFILE1\n".utf8)
     /// 2: its saved passwords carry versions, and the versions kept after a conflict — which a
@@ -406,7 +408,7 @@ public enum ProfileTransfer {
         let end = try handle.seekToEnd()
         try handle.seek(toOffset: 0)
         guard (try handle.read(upToCount: magic.count) ?? Data()) == magic else {
-            throw CoreError.unsupportedFormat("not a Lumen profile export")
+            throw unrecognizedFile
         }
         let length = try sectionLength(in: handle, end: end)
         let headerData = try EncryptedChunkReader.readExactly(handle, length, context: "profile header")

@@ -27,6 +27,7 @@ struct ProfileTagsView: View {
                              dismiss()
                          },
                          onCancel: { dismiss() })
+            .fitTagSheet()
     }
 
     /// The tags of every profile, each once, for the field to offer.
@@ -35,6 +36,16 @@ struct ProfileTagsView: View {
         return model.details.values.flatMap(\.tags)
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             .filter { seen.insert($0.lowercased()).inserted }
+    }
+}
+
+private extension View {
+    @ViewBuilder func fitTagSheet() -> some View {
+        if #available(macOS 15, *) {
+            presentationSizing(.fitted)
+        } else {
+            self
+        }
     }
 }
 
@@ -57,19 +68,22 @@ struct ProfileTagsPanel: View {
     /// Typed and not yet made a chip: it counts all the same, so that Apply right after typing
     /// does what was typed.
     @State private var text = ""
+    @State private var fieldsHeight: CGFloat = 160
     @Environment(\.tagColors) private var tagColors
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SheetHeader(title: String(format: L("profiles.tags.title"), profiles.count),
                         subtitle: ProfileListView.listed(profiles.map(\.name)))
-            VStack(alignment: .leading, spacing: 16) {
-                EditorField(L("profiles.tags.add")) { addField }
-                EditorField(L("profiles.tags.remove")) { removeList }
-                summary
+            ScrollView {
+                fields.background(GeometryReader { bounds in
+                    Color.clear.onChange(of: bounds.size.height, initial: true) { _, height in
+                        fieldsHeight = min(360, ceil(height))
+                    }
+                })
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 18)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(minHeight: 0, idealHeight: fieldsHeight, maxHeight: fieldsHeight)
             SheetFooter {
                 Button(L("common.cancel"), action: onCancel)
                     .buttonStyle(LumenButtonStyle(kind: .ghost, height: Theme.buttonHeight))
@@ -81,14 +95,25 @@ struct ProfileTagsPanel: View {
             }
         }
         .sheetFrame(width: 520)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Theme.raised)
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            EditorField(L("profiles.tags.add")) { addField }
+            EditorField(L("profiles.tags.remove")) { removeList }
+            summary
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 18)
     }
 
     // MARK: What will be done
 
     /// The chips and what is typed in the field, as one list.
     private var adding: [String] {
-        ProfileTags.normalized(added + ProfileTags.parse(text))
+        ProfileTags.batchNames(added + typedTags)
     }
 
     /// How many of the profiles the change changes, and how many of them have no room for every
@@ -97,7 +122,7 @@ struct ProfileTagsPanel: View {
         var changed = 0, full = 0
         for profile in profiles {
             let change = ProfileTags.changing(profile.tags, adding: adding, removing: removing)
-            if change.tags != ProfileTags.normalized(profile.tags) { changed += 1 }
+            if change.notAdded.isEmpty && change.tags != ProfileTags.normalized(profile.tags) { changed += 1 }
             if !change.notAdded.isEmpty { full += 1 }
         }
         return (changed, full)
@@ -145,7 +170,7 @@ struct ProfileTagsPanel: View {
                         .foregroundStyle(Theme.textTertiary)
                     FlowLayout(spacing: 6, lineSpacing: 6) {
                         ForEach(offered.prefix(12), id: \.self) { tag in
-                            Button { added = ProfileTags.normalized(added + [tag]) } label: {
+                            Button { added = ProfileTags.batchNames(added + [tag]) } label: {
                                 TagChip(text: tag, color: tagColors.color(of: tag))
                             }
                             .buttonStyle(.plain)
@@ -188,7 +213,7 @@ struct ProfileTagsPanel: View {
             if adding.isEmpty && removing.isEmpty {
                 Text(L("profiles.tags.hint"))
                     .foregroundStyle(Theme.textTertiary)
-            } else if plan.changed == 0 {
+            } else if plan.changed == 0 && plan.full == 0 {
                 Text(L("profiles.tags.nothing"))
                     .foregroundStyle(Theme.textSecondary)
             } else {
@@ -207,11 +232,15 @@ struct ProfileTagsPanel: View {
     }
 
     /// What is typed, split at commas, made chips after those there are (each once).
+    private var typedTags: [String] {
+        ProfileTags.batchNames(text.components(separatedBy: CharacterSet(charactersIn: ",\n")))
+    }
+
     private func commit() {
-        let typed = ProfileTags.parse(text)
+        let typed = typedTags
         text = ""
         guard !typed.isEmpty else { return }
-        added = ProfileTags.normalized(added + typed)
+        added = ProfileTags.batchNames(added + typed)
     }
 }
 

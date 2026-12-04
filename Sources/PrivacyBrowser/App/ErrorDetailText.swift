@@ -119,6 +119,8 @@ enum ErrorDetailText {
         "the camera playback is out of range": "error.detail.cameraValues",
         "the camera is set to an image but none was chosen": "error.detail.cameraNoImage",
         "the camera is set to a video but none was chosen": "error.detail.cameraNoVideo",
+        "archive staging file changed": "error.detail.archiveStagingChanged",
+        "archive destination changed during save": "error.detail.archiveDestinationChanged",
         // Files brought in.
         "not a Lumen profile export": "error.detail.notAnExport",
         "not a PBSA archive": "error.detail.notAnExport",

@@ -337,12 +337,15 @@ struct ProxyReport {
         steps.append(Step(id: 1, title: L("proxies.step.name"), outcome: outcome(1), detail: name))
 
         // 2. A connection to its port.
-        let connection: String
+        var connection: String
         switch diagnosis.verdict {
         case .refused: connection = String(format: L("proxies.step.connection.refused"), proxy.port)
         case .unreachable: connection = diagnosis.answer.map { String(format: L("proxies.step.connection.unreachableBecause"), $0) } ?? L("proxies.step.connection.unreachable")
         case .connectTimeout: connection = String(format: L("proxies.step.connection.timeout"), proxy.port)
         default: connection = String(format: L("proxies.step.connection.open"), proxy.port)
+        }
+        if let tcp = check?.proxyConnectMilliseconds {
+            connection += " · " + String(format: L("proxies.tcp.value"), tcp) // l10n: not text
         }
         steps.append(Step(id: 2, title: L("proxies.step.connection"), outcome: outcome(2), detail: outcome(2) == .notReached ? "" : connection))
 
@@ -389,12 +392,13 @@ struct ProxyReport {
 
         steps.append(request)
 
-        // 7. How long a tunnel takes.
+        // 7. Full tunnel setup, or the service response when no tunnel was timed.
         if let check, check.isAlive, let latency = check.latencyMilliseconds {
             let detail = diagnosis.latencies.count > 1
                 ? String(format: L("proxies.step.latency.median"), latency, diagnosis.latencies.count)
                 : String(format: L("proxies.latency"), latency)
-            steps.append(Step(id: 7, title: L("proxies.step.latency"), outcome: .passed, detail: detail))
+            let title = diagnosis.medianLatency == nil ? L("connection.response") : L("proxies.step.latency")
+            steps.append(Step(id: 7, title: title, outcome: .passed, detail: detail))
         } else {
             steps.append(Step(id: 7, title: L("proxies.step.latency"), outcome: .notReached, detail: ""))
         }

@@ -129,9 +129,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     /// `.ovpn` files opened before the model was there (Lumen started by the open).
     private var pendingFiles: [URL] = []
+    private func sealForQuit() async {
+        await model?.lock(forQuit: true, mayExtendSave: { [weak self] in
+            self?.quitCoordinator.allowsExtraSaveTime == true
+        })
+    }
+
     private lazy var quitCoordinator = QuitCoordinator(
         hasActivity: { [weak self] in self?.model?.hasActivity ?? false },
-        lockForQuit: { [weak self] in await self?.model?.lock(forQuit: true) },
+        lockForQuit: { [weak self] in await self?.sealForQuit() },
         // Closing the profile windows reveals the Profiles window, whose rows show "Encrypting…".
         willSeal: { [weak self] in self?.model?.activateProfilesWindow() },
         terminate: { NSApp.terminate(nil) },

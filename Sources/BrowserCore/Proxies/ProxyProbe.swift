@@ -168,13 +168,14 @@ public struct ProxyProbe: Sendable {
             let outcome: ProxyDiagnosis
             switch ProbeSocket.connect(to: address, timeout: min(timeouts.connect, max(0, remaining))) {
             case .success(let socket):
+                let connected = Self.milliseconds(since: started)
                 var attempt = self
                 if index > 0 {
                     let left = max(0, deadline - ProbeClock.now)
                     attempt.timeouts.connect = min(timeouts.connect, left)
                     attempt.timeouts.answer = min(timeouts.answer, left)
                 }
-                outcome = attempt.diagnose(proxy, at: address, first: FirstConnection(socket: socket, started: started))
+                outcome = attempt.diagnose(proxy, at: address, first: FirstConnection(socket: socket, started: started, connected: connected))
             case .failure(.refused): outcome = ProxyDiagnosis(verdict: .refused)
             case .failure(.unreachable): outcome = ProxyDiagnosis(verdict: .unreachable)
             case .failure(.other(let number)): outcome = ProxyDiagnosis(verdict: .unreachable, answer: String(cString: strerror(number)))
@@ -197,7 +198,9 @@ public struct ProxyProbe: Sendable {
     private func diagnose(_ proxy: ProxySettings, at address: ProbeSocket.Address, first: FirstConnection) -> ProxyDiagnosis {
         if proxy.kind == .httpConnect && proxy.tlsToProxy {
             first.socket.close()
-            return ProxyDiagnosis(verdict: .reachable, kinds: [.httpConnect], connectedAddress: address.text)
+            var result = ProxyDiagnosis(verdict: .reachable, kinds: [.httpConnect], connectedAddress: address.text)
+            result.connectTimes = [first.connected]
+            return result
         }
 
         // 3–5. The launch policy or the explicit protocol discovery check.
@@ -207,16 +210,17 @@ public struct ProxyProbe: Sendable {
 
         // 6. The latency: the first tunnel's, and more of the same kind.
         if diagnosis.verdict == .works, let kind = diagnosis.kinds.first {
-            var samples: [Int] = []
+            var samples: [Confirmed] = []
             if let first = [socks, http].compactMap({ $0.confirmed }).first(where: { $0.kind == kind && $0.tunnel == .open }) {
-                samples.append(first.milliseconds)
+                samples.append(first)
             }
             for _ in samples.count..<latencySamples {
                 let attempt = kind == .socks5 ? socksAttempt(on: address, proxy: proxy, token: nil)
                                               : httpAttempt(on: address, proxy: proxy, token: nil)
-                if let confirmed = attempt.confirmed, confirmed.tunnel == .open { samples.append(confirmed.milliseconds) }
+                if let confirmed = attempt.confirmed, confirmed.tunnel == .open { samples.append(confirmed) }
             }
-            diagnosis.latencies = samples
+            diagnosis.latencies = samples.map(\.milliseconds)
+            diagnosis.connectTimes = samples.map(\.connected)
             diagnosis.latencyAttempts = latencySamples
         }
         return diagnosis
@@ -264,6 +268,7 @@ public struct ProxyProbe: Sendable {
         var answer: String?
         /// From the start of the connection to the tunnel's answer.
         var milliseconds: Int
+        var connected: Int
         /// An HTTP status code, when the proxy is an HTTP one.
         var status: Int?
     }
@@ -301,6 +306,7 @@ public struct ProxyProbe: Sendable {
     private struct FirstConnection: Sendable {
         let socket: ProbeSocket.Connection
         let started: TimeInterval
+        let connected: Int
     }
 
     private func attempts(on address: ProbeSocket.Address, proxy: ProxySettings, first: FirstConnection) -> (socks: Attempt, http: Attempt) {
@@ -358,6 +364,7 @@ public struct ProxyProbe: Sendable {
         case .success(let opened): connection = opened
         case .failure(let failure): return token?.cancelled == true ? .cancelled : .noConnection(failure)
         }
+        let connected = first?.connected ?? Self.milliseconds(since: started)
         defer { connection.close() }
         let deadline = { ProbeClock.now + self.timeouts.answer }
         let credentials = Self.credentials(proxy)
@@ -373,7 +380,7 @@ public struct ProxyProbe: Sendable {
         guard received[received.startIndex] == 0x05 else { return .other(Self.printable(received, more: connection)) }
         func confirmed(_ authentication: ProxyDiagnosis.Authentication, _ tunnel: Tunnel, _ answer: String? = nil) -> Attempt {
             .confirmed(Confirmed(kind: .socks5, authentication: authentication, tunnel: tunnel, answer: answer,
-                                 milliseconds: Self.milliseconds(since: started), status: nil))
+                                 milliseconds: Self.milliseconds(since: started), connected: connected, status: nil))
         }
         var authentication = ProxyDiagnosis.Authentication.notRequired
         switch received[received.startIndex + 1] {
@@ -458,6 +465,7 @@ public struct ProxyProbe: Sendable {
         case .success(let opened): connection = opened
         case .failure(let failure): return token?.cancelled == true ? .cancelled : .noConnection(failure)
         }
+        let connected = first?.connected ?? Self.milliseconds(since: started)
         defer { connection.close() }
         let deadline = ProbeClock.now + timeouts.answer
         let target = Self.authority(targetHost, targetPort)
@@ -503,7 +511,7 @@ public struct ProxyProbe: Sendable {
             tunnel = .refused
         }
         return .confirmed(Confirmed(kind: .httpConnect, authentication: authentication, tunnel: tunnel, answer: answer,
-                                    milliseconds: elapsed, status: code))
+                                    milliseconds: elapsed, connected: connected, status: code))
     }
 
     /// Nil when two bytes came; otherwise what not getting them means.

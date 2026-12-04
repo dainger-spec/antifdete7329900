@@ -16,6 +16,8 @@ final class SafariConnectionInfo: ObservableObject {
     @Published private(set) var checking = false
     @Published private(set) var lastCheckFailed = false
     @Published private(set) var traffic: ProfileTraffic?
+    @Published var proxyTiming: ProxyTiming?
+    var requestProxyTiming: (() -> Void)?
     var onLocationChange: ((ProxyLocation) -> Void)?
     private var latestTrafficSample: UUID?
     private weak var store: WKWebsiteDataStore?
@@ -47,6 +49,7 @@ final class SafariConnectionInfo: ObservableObject {
     }
 
     func refresh() async {
+        requestProxyTiming?()
         guard !checking, !Task.isCancelled else { return }
         checking = true
         defer { checking = false }
@@ -186,7 +189,16 @@ struct SafariConnectionPanel: View {
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
                 fact(L("connection.route"), info.endpoint ?? L("connection.noProxy"))
                 fact("WebRTC", info.webRTC)
+                if info.requestProxyTiming != nil {
+                    fact(L("inspector.latency"), info.proxyTiming.map {
+                        String(format: L("proxies.latency"), $0.milliseconds) + " · " + $0.checkedAt.shownRelative // l10n: not text
+                    } ?? L("connection.noData"))
+                    .help(info.proxyTiming.map {
+                        String(format: L("connection.tcp.checked"), $0.checkedAt.shownRelative)
+                    } ?? L("proxies.tcp.recheck"))
+                }
                 fact(L("connection.response"), info.milliseconds.map { String(format: L("vm.bar.ping"), $0) } ?? L("connection.noData"))
+                    .help(L("connection.response.help"))
             }
             // Only while the popover is visible. Re-read this window's tab after navigation,
             // even if the profile's IP and traffic have not changed. No network probe.
@@ -227,6 +239,10 @@ struct SafariConnectionPanel: View {
             }
         }
         .padding(16)
+        .onAppear {
+            info.proxyTiming = nil
+            info.requestProxyTiming?()
+        }
         .frame(width: 300, alignment: .leading)
         .foregroundStyle(Theme.textPrimary)
         .background(Theme.card)

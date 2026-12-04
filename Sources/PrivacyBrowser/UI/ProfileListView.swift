@@ -110,6 +110,25 @@ struct RootView: View {
                 // password is checked and part when the vault opens.
                 LockBackdrop(phase: lockPhase) {
                     switch model.phase {
+                    case .recovering:
+                        VStack(spacing: 18) {
+                            if let message = model.moveRecoveryError {
+                                Text(L("restore.recovery.title")).font(.title2.weight(.semibold))
+                                Text(message)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                LockActionButton(title: L("restore.recovery.retry")) { model.resumeVaultMove() }
+                                    .keyboardShortcut(.defaultAction)
+                                LockLink(title: L("index.reveal")) { model.revealVaultFolder() }
+                            } else {
+                                ProgressView().controlSize(.small)
+                                Text(L("restore.bringing.checking"))
+                            }
+                        }
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                        .padding(24)
                     case .setup where !model.accountStepDone:
                         // The first launch: sign in and connect this Mac, then the master password
                         // (the owner's order, CONTRACT §10.1); no way past it — without a connected
@@ -182,7 +201,15 @@ struct ProfileListView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
-    @State private var editing: ProfileEditorView.Target?
+    private struct EditorRequest: Identifiable {
+        let target: ProfileEditorView.Target
+        let topic: ProfileEditorForm.Topic
+        var id: String { target.id }
+        static var new: Self { Self(target: .new, topic: .profile) }
+    }
+    @State private var editing: EditorRequest?
+    @State private var created: (id: UUID, launch: Bool)?
+    @State private var revealCreated: UUID?
     @State private var passwordsFor: ProfileSummary?
     @State private var importingCookiesFor: ProfileSummary?
     /// "New warm-up" asked for from the list (a profile's menu, the selection's bar): the Warm-up
@@ -205,6 +232,11 @@ struct ProfileListView: View {
     @State private var signingIn = false
     @State private var showingGuard = false
     @State private var showingAutomation = false
+    @State private var guidePage: QuickGuide.Page?
+    @State private var afterGuide: (() -> Void)?
+    @State private var projectSheet: ProjectSheet.Request?
+    @State private var editingCollection: SavedProfileFilter?
+    @State private var removingCollection: SavedProfileFilter?
     @State private var filter: ProfileFilter = .all
     @State private var search = ""
     /// What a profile whose proxy does not work says; "Show in Proxies" goes from it to the
@@ -215,7 +247,9 @@ struct ProfileListView: View {
     @State private var proxySelection: Set<UUID> = []
     @State private var assigningProxies: ProxyAssignView.Request?
     /// The selection whose tags are being changed (`ProfileTagsView`).
+    @State private var renamingTag: ProfileTagRenameSheet.Request?
     @State private var tagging: ProfileTagsView.Request?
+    @StateObject var tagDrag = ProfileTagDrag()
     /// The order of the list's rows, as the person left it.
     @AppStorage("profiles.order") private var order: ProfileListOrder = .created
     /// Profiles of the selection waiting for the one confirmation that deletes them all.
@@ -227,7 +261,55 @@ struct ProfileListView: View {
     var body: some View {
         screen
             .environment(\.tagColors, model.tagColors)
-            .sheet(item: $editing) { target in ProfileEditorView(target: target).environment(\.tagColors, model.tagColors) }
+            .onChange(of: model.renamedTag) { _, edit in
+                if let edit, filter.tagName?.caseInsensitiveCompare(edit.source) == .orderedSame {
+                    filter = .tag(edit.target)
+                }
+            }
+            .onChange(of: model.savedFilters) {
+                if case .saved(let current) = filter {
+                    filter = model.savedFilters.first(where: { $0.id == current.id }).map(ProfileFilter.saved) ?? .all
+                }
+            }
+            .sheet(item: $guidePage, onDismiss: {
+                let next = afterGuide
+                afterGuide = nil
+                if model.phase == .unlocked { next?() }
+            }) { page in
+                QuickGuide(rows: rows, sync: syncLine, actions: actions, report: {
+                    model.settingsReveal = nil
+                    model.settingsSection = .diagnostics
+                    openSettings()
+                }, follow: { next in
+                    afterGuide = next
+                    guidePage = nil
+                }, page: page)
+            }
+            .sheet(item: $projectSheet) { request in
+                ProjectSheet(request: request, model: model)
+            }
+            .sheet(item: $editingCollection) { initial in
+                ProfileCollectionEditor(initial: initial, rows: rows, existing: model.savedFilters, save: { rule in
+                    try model.saveFilter(rule)
+                    selectCollection(rule)
+                    editingCollection = nil
+                }, cancel: { editingCollection = nil })
+            }
+            .alert(L("collection.delete"), isPresented: Binding(
+                get: { removingCollection != nil }, set: { if !$0 { removingCollection = nil } }
+            ), presenting: removingCollection) { rule in
+                Button(L("common.cancel"), role: .cancel) {}
+                Button(L("common.delete"), role: .destructive) {
+                    do { try model.removeFilter(rule.id) }
+                    catch { model.showError(errorText(error)) }
+                }
+            } message: { rule in
+                Text(String(format: L("collection.delete.message"), rule.name))
+            }
+            .sheet(item: $editing, onDismiss: finishCreation) { request in
+                ProfileEditorView(target: request.target, initialTopic: request.topic) { id, launch in created = (id, launch) }
+                    .environment(\.tagColors, model.tagColors)
+            }
             .sheet(item: $passwordsFor) { profile in PasswordListView(profile: profile) }
             .sheet(item: $importingCookiesFor) { profile in CookieImportView(profile: profile) }
             // What it changes reaches the inspector through the journal (`AppModel.recordInJournal`).
@@ -322,6 +404,15 @@ struct ProfileListView: View {
             // File › Scenarios, from any window: this one's section.
             .onChange(of: model.scenariosRequested) { _, _ in section = .scenarios }
             .sheet(item: $assigningProxies) { request in ProxyAssignView(request: request) }
+            .sheet(item: $tagDrag.proposal) { proposal in
+                let ids = Set(proposal.ids)
+                ProfileTagTransfer(proposal: proposal, names: model.profiles.filter { ids.contains($0.id) }.map(\.name)) { ids, target, source in
+                    model.changeTags(of: ids, adding: [target], removing: source.map { [$0] } ?? [], source: source)
+                }
+            }
+            .sheet(item: $renamingTag) { request in
+                ProfileTagRenameSheet(request: request).environmentObject(model)
+            }
             .sheet(item: $tagging) { request in ProfileTagsView(request: request).environment(\.tagColors, model.tagColors) }
             // ⌘K.
             .sheet(isPresented: $model.showingPalette) {
@@ -342,13 +433,69 @@ struct ProfileListView: View {
             }
     }
 
+    static func navigationCommands(_ rows: [ProfileRowItem], actions: ProfileActions,
+                                   select: @escaping (ProfileFilter) -> Void) -> [CommandPaletteView.Command] {
+        typealias Command = CommandPaletteView.Command
+        var commands = [Command]()
+        for (id, target) in [("pinned", ProfileFilter.pinned), ("recent", .recent), ("running", .running)]
+            where rows.contains(where: target.includes) {
+            commands.append(Command(id: "filter-\(id)", title: target.title, symbol: target.symbol,
+                                    run: { select(target) }))
+        }
+        for tag in ProfileTags.groups(in: rows.lazy.map(\.tags)) {
+            let name = tag.name
+            commands.append(Command(id: "tag-\(name)", title: "#" + name, detail: L("profiles.tags"),
+                                    symbol: ProfileFilter.tag(name).symbol, preferExactTitle: true, requiredPrefix: "#",
+                                    run: { select(.tag(name)) }))
+        }
+        for row in rows {
+            if row.activity == .running {
+                commands.append(Command(id: "focus-\(row.id)", title: row.name + " — " + L("profiles.row.showWindow"),
+                                        detail: row.paletteDetail, symbol: "macwindow", group: .profiles,
+                                        opensProfileNamed: row.name, run: { actions.showWindow(row.id) }))
+            }
+            let pin = row.pinRank == nil
+            let title = L(pin ? "profiles.row.pin" : "profiles.row.unpin") + " · " + row.name
+            commands.append(Command(id: "pin-\(row.id)", title: title, detail: row.paletteDetail,
+                                    symbol: pin ? "pin" : "pin.slash", group: .profiles, foundBy: title,
+                                    run: { actions.setPinned([row.id], pin) }))
+        }
+        return commands
+    }
+
+    static func supportCommand(model: AppModel, open: @escaping () -> Void) -> CommandPaletteView.Command {
+        .init(id: "report", title: L("settings.diagnostics.preview"),
+              detail: L("settings.diagnostics.copy"), symbol: "doc.text.magnifyingglass", run: {
+            model.settingsReveal = nil
+            model.settingsSection = .diagnostics
+            open()
+        })
+    }
+
     /// What the command palette (⌘K) offers: making a profile, each profile's own commands, the
     /// proxies, the warm-up queue, Lock and Sync, each section of Settings, the short report.
     private var paletteCommands: [CommandPaletteView.Command] {
         typealias Command = CommandPaletteView.Command
         let actions = self.actions
         var commands = [Command(id: "new", title: L("palette.newProfile"), symbol: "plus", shortcut: "⌘N", run: actions.newProfile)]
-        for row in rows {
+        let profiles = rows
+        commands.append(Command(id: "projects", title: L("project.title"), symbol: "square.stack",
+                                run: { projectSheet = .init() }))
+        for project in model.projects {
+            commands.append(Command(id: "project-\(project.id)", title: project.name, detail: L("project.title"),
+                                    symbol: project.symbol, preferExactTitle: true, run: { projectSheet = .init(selected: project.id) }))
+        }
+        commands.append(Command(id: "new-collection", title: L("collection.new"), symbol: "folder.badge.plus", run: newCollection))
+        for rule in model.savedFilters {
+            commands.append(Command(id: "collection-\(rule.id)", title: rule.name, detail: L("collection.mine"),
+                                    symbol: "folder", preferExactTitle: true, run: { selectCollection(rule) }))
+        }
+        commands += Self.navigationCommands(profiles, actions: actions) { target in
+            section = .profiles
+            filter = target
+            search = ""
+        }
+        for row in profiles {
             let detail = row.paletteDetail
             switch row.activity {
             case .running:
@@ -357,8 +504,10 @@ struct ProfileListView: View {
                 commands.append(Command(id: "stop-\(row.id)", title: String(format: L("palette.stop"), row.name),
                                         detail: detail, symbol: "stop.circle", group: .profiles, run: { actions.stop(row.id) }))
             case .stopped:
+                guard row.exit != .unreadable else { continue }
                 commands.append(Command(id: "launch-\(row.id)", title: String(format: L("palette.launch"), row.name),
-                                        detail: detail, symbol: "play.circle", group: .profiles, run: { actions.launch(row.id) }))
+                                        detail: detail, symbol: "play.circle", group: .profiles,
+                                        opensProfileNamed: row.name, run: { actions.launch(row.id) }))
             case .starting, .sealing:
                 break
             }
@@ -379,6 +528,9 @@ struct ProfileListView: View {
                                 symbol: "play.rectangle", shortcut: "⇧⌘E", run: actions.openScenarios))
         commands.append(Command(id: "automation", title: L("profiles.menu.automation"), detail: L("palette.automation.detail"),
                                 symbol: "terminal", run: actions.openAutomation))
+        commands.append(Command(id: "guide", title: L("guide.title"), symbol: "map", run: actions.openGuide))
+        commands.append(Command(id: "troubleshoot", title: L("guide.problems"), symbol: "stethoscope",
+                                run: { guidePage = .help }))
         commands.append(Command(id: "help", title: L("menu.help"), symbol: "book", shortcut: "⌘?", run: actions.openHelp))
         if let syncNow = actions.syncNow {
             commands.append(Command(id: "sync", title: L("palette.syncNow"), symbol: "arrow.triangle.2.circlepath", run: syncNow))
@@ -391,14 +543,7 @@ struct ProfileListView: View {
                 openSettings()
             }))
         }
-        commands.append(Command(id: "report", title: L("settings.diagnostics.copy"), symbol: "doc.on.doc", run: {
-            Task {
-                let snapshot = Diagnostics.snapshot(model: model)
-                let report = Diagnostics.shortReport(snapshot, checks: await Diagnostics.checks(snapshot))
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(report, forType: .string)
-            }
-        }))
+        commands.append(Self.supportCommand(model: model) { openSettings() })
         return commands
     }
 
@@ -423,9 +568,23 @@ struct ProfileListView: View {
         return RightsLine(title: line.title, caption: line.caption, warning: state.mode != .full)
     }
 
+    /// Wait for the editor to close before starting. A refusal can present an
+    /// alert in the main window. Keep the saved row and its Launch button in reach.
+    private func finishCreation() {
+        guard let result = created else { return }
+        created = nil
+        guard let row = rows(with: model.proxyList?.entries ?? []).first(where: { $0.id == result.id }) else { return }
+        section = .profiles
+        if !filter.includes(row) { filter = .all }
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty && !ProfilesScreen.matches(row, query) { search = "" }
+        revealCreated = result.id
+        if result.launch { Task { await model.launch(result.id) } }
+    }
+
     private func profilesScreen(proxyCount: Int?, proxyAlerts: Int = 0, proxyEntries: [ProxyListEntry] = []) -> ProfilesScreen {
         ProfilesScreen(rows: rows(with: proxyEntries), isWorking: model.isWorking, sync: syncLine,
-                       filter: $filter, search: $search, actions: actions,
+                       filter: $filter, search: $search, revealCreated: $revealCreated, actions: actions,
                        section: $section, proxyCount: proxyCount,
                        proxies: AnyView(ProxyListView(selection: $proxySelection)),
                        virtualMachines: VMCenter.isOffered ? AnyView(VirtualMachinesView(openAccount: actions.openAccount)) : nil,
@@ -550,7 +709,7 @@ struct ProfileListView: View {
     /// The rows, with where each profile exits by one rule (the owner, 1 November): the country,
     /// with its flag, when it is known — from the profile's last launch through its proxy, else from
     /// the proxy list's last check of that proxy; otherwise the proxy's address, with why its country
-    /// is not known; without a proxy, "Direct".
+    /// is not known. Private Relay names the requested mode, independently of the route of a page.
     ///
     /// The window draws at every change of the model, the manager, the license and the proxy list
     /// (each result of a check of the list), and this runs each time: what it needs of the whole
@@ -561,6 +720,24 @@ struct ProfileListView: View {
         let exportOnly = model.license.exportOnlyTest()
         let problems = Dictionary(model.proxyProblems.map { ($0.profileID, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = Set(model.warmUps?.queue.waiting.map(\.profileID) ?? [])
+        let ranks = Dictionary(uniqueKeysWithValues: model.deviceSettings.pinnedProfiles.enumerated().map { ($0.element, $0.offset) })
+        let codes = ProfileRowItem.duplicateCodes(model.profiles)
+        // A redraw can cover hundreds of identical device labels. Reuse them
+        // within this pass only, so edits and unreadable settings take effect immediately.
+        struct DeviceLabel: Hashable {
+            let os: String
+            let matchesEngine: Bool
+            let version: String?
+        }
+        var labels: [DeviceLabel: String] = [:]
+        func label(_ details: ProfileDetails) -> String {
+            let device = details.deviceGeneration
+            let key = DeviceLabel(os: device.osVersionLabel, matchesEngine: device.matchesEngine, version: details.safariVersion)
+            if let text = labels[key] { return text }
+            let text = ProfileRowItem.appearsAs(device, safariVersion: details.safariVersion, hostSafariVersion: HostSafari.version)
+            labels[key] = text
+            return text
+        }
         return model.profiles.map { profile in
             let running = model.isRunning(profile.id)
             let busy = model.isBusy(profile.id)
@@ -577,14 +754,21 @@ struct ProfileListView: View {
             var exitNote: String?
             // Its proxy did not answer: at the profile's last launch, or at the list's last check of it.
             var proxyFailed = problem != nil
+            var failureTitle = problem.map { ProxyState(diagnosis: $0.diagnosis) }
+                .flatMap { $0.isWorking ? nil : $0.title }
             let lookupFailed = model.manager?.proxyLocationUnknown.contains(profile.id) ?? false
             if let details {
                 if let endpoint = details.proxyEndpoint {
                     let check = details.proxyIdentity.flatMap { listed[$0]?.lastCheck }
-                    if check?.isAlive == false { proxyFailed = true }
+                    if check?.isAlive == false {
+                        proxyFailed = true
+                        if failureTitle == nil { failureTitle = ProxyState(check: check).title }
+                    }
                     let country = details.exitCountryCode ?? (check?.isAlive == true ? check?.countryCode : nil)
                     exit = .proxy(endpoint: endpoint, countryCode: country)
                     if country == nil { exitNote = ProfileRowItem.unknownCountryNote(check: check, lookupFailed: lookupFailed) }
+                } else if details.checksPrivateRelay {
+                    exit = .privateRelay
                 } else {
                     exit = .direct
                     if details.exitCountryCode == nil, lookupFailed { exitNote = L("inspector.exit.directUnknown") }
@@ -596,13 +780,11 @@ struct ProfileListView: View {
                 exit: exit,
                 ephemeral: details?.ephemeral ?? false,
                 // Settings that could not be read say nothing of how it appears: no default shown for them.
-                appearsAs: details.map {
-                    ProfileRowItem.appearsAs($0.deviceGeneration, safariVersion: $0.safariVersion, hostSafariVersion: HostSafari.version)
-                } ?? "—",
+                appearsAs: details.map(label) ?? "—",
                 lastUsed: profile.lastLaunchedAt,
                 warmUp: warmUp.flatMap { $0.isRunning ? $0 : nil },
                 warmUpQueued: waiting.contains(profile.id),
-                launchQueued: !running && model.launchQueued.contains(profile.id),
+                launchQueued: !running && model.launchSelection?.states[profile.id] == .waiting,
                 warmedAt: warmth.flatMap { $0.isWarmed ? $0.date : nil },
                 neverWarmed: warmth == .never,
                 exitUnconfirmed: lookupFailed,
@@ -613,18 +795,13 @@ struct ProfileListView: View {
                            $0.proxy.displayAddress)
                 },
                 exportOnly: exportOnly(profile.id),
-                directCountry: details?.proxyEndpoint == nil ? details?.exitCountryCode : nil,
-                checksPrivateRelay: details?.checksPrivateRelay ?? false,
-                proxyFailed: proxyFailed)
+                directCountry: exit == .direct ? details?.exitCountryCode : nil,
+                proxyFailed: proxyFailed, pinRank: ranks[profile.id], failureTitle: failureTitle,
+                duplicateCode: codes[profile.id])
         }
     }
 
-    private var syncLine: SyncLine {
-        if model.isSyncInProgress { return .syncing }
-        guard model.syncTarget != nil else { return .off }
-        guard let status = model.lastSyncStatus else { return .notYet }
-        return status.error == nil ? .synced(status.date) : .failed
-    }
+    private var syncLine: SyncLine { model.currentSyncLine }
 
     private func summary(_ id: UUID) -> ProfileSummary? { model.profiles.first { $0.id == id } }
 
@@ -637,25 +814,66 @@ struct ProfileListView: View {
         pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
     }
 
+    private func selectCollection(_ rule: SavedProfileFilter) {
+        section = .profiles
+        search = ""
+        filter = .saved(rule)
+    }
+
+    private func newCollection() {
+        var rule = SavedProfileFilter()
+        rule.query = search
+        editingCollection = rule
+    }
+
+    private func editProfile(_ id: UUID, connection: Bool) {
+        guard let profile = summary(id) else { return }
+        // Never open a default configuration over a profile we cannot read.
+        // The existing error explains how to recover its settings.
+        do { _ = try model.configuration(for: id) } catch {
+            model.showError(errorText(error))
+            return
+        }
+        editing = EditorRequest(target: .existing(profile), topic: connection ? .connection : .profile)
+    }
+
+    private var launchResult: ProfileLaunchResult? {
+        guard let batch = model.launchSelection else { return nil }
+        let codes = ProfileRowItem.duplicateCodes(model.profiles)
+        let names = model.profiles.reduce(into: [UUID: String]()) { result, profile in
+            guard batch.states[profile.id] != nil else { return }
+            result[profile.id] = [profile.name, codes[profile.id]].compactMap { $0 }.joined(separator: " ")
+        }
+        return ProfileLaunchResult(batch: batch, names: names,
+                                   stop: { model.launchSelection?.stopWaiting() },
+                                   retry: { model.retryLaunches(cancelled: false) },
+                                   resume: { model.retryLaunches(cancelled: true) },
+                                   close: { model.launchSelection = nil })
+    }
+
+    private var tagResult: ProfileTagResult? {
+        guard let batch = model.tagBatch else { return nil }
+        return ProfileTagResult(batch: batch, progress: model.tagProgress,
+                                names: Dictionary(model.profiles.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }),
+                                retry: { model.retryTags(undo: $0) }, stop: model.stopTags,
+                                close: { model.tagBatch = nil })
+    }
+
     private var actions: ProfileActions {
         ProfileActions(
             newProfile: { editing = .new },
             launch: { id in Task { await model.launch(id) } },
             stop: { id in Task { await model.stop(id) } },
             newWindow: { id in model.manager?.openNewWindow(id) },
+            showWindow: { id in model.manager?.showRunningProfile(id) },
+            setPinned: { ids, pinned in model.setPinned(pinned, profiles: ids) },
+            projectCount: model.projects.count, showProjects: { projectSheet = .init(seed: $0) },
+            collections: model.savedFilters, newCollection: newCollection,
+            editCollection: { editingCollection = $0 }, deleteCollection: { removingCollection = $0 },
             library: { id in model.manager?.showLibrary(id, section: .bookmarks) },
             history: { id in model.manager?.showLibrary(id, section: .history) },
-            edit: { id in
-                guard let profile = summary(id) else { return }
-                // Settings that cannot be read are not edited: the form would open on defaults —
-                // no proxy — and Save would put them in place of the profile's own (R1). The alert
-                // says how to get them back.
-                do { _ = try model.configuration(for: id) } catch {
-                    model.showError(errorText(error))
-                    return
-                }
-                editing = .existing(profile)
-            },
+            edit: { editProfile($0, connection: false) },
+            editConnection: { editProfile($0, connection: true) },
             passwords: { id in passwordsFor = summary(id) },
             importCookies: { id in importingCookiesFor = summary(id) },
             exportCookies: { id in exportingCookies = summary(id) },
@@ -669,7 +887,7 @@ struct ProfileListView: View {
             delete: { id in pendingDelete = summary(id) },
             lock: { Task { await model.lock() } },
             openSync: { showingSync = true },
-            syncNow: model.syncTarget == nil ? nil : { Task { await model.syncNow() } },
+            syncNow: model.syncTarget == nil || model.currentSyncLine == .accountNeeded ? nil : { Task { await model.syncNow() } },
             openGuard: { showingGuard = true },
             openAutomation: { showingAutomation = true },
             copyWebDriverAddress: model.webDriverReady ? { id in copyWebDriverAddress(id) } : nil,
@@ -690,12 +908,20 @@ struct ProfileListView: View {
                 }
                 showProxies(selecting: entry.map { [$0.id] } ?? [])
             },
-            launchSeveral: { ids in Task { await model.launchProfiles(ids) } },
+            launchResult: launchResult,
+            stopResult: model.stopFailures.isEmpty ? nil : ProfileStopFailures(model: model),
+            launchSeveral: { model.launchProfiles($0) },
             stopSeveral: { ids in Task { await model.stopProfiles(ids) } },
             warmUpSeveral: { ids in warmUpSeveral(ids) },
             assignProxies: { ids in assigningProxies = ProxyAssignView.Request(profileIDs: Set(ids), proxyIDs: []) },
             deleteSeveral: { ids in pendingBulkDelete = ids },
             tagSeveral: { ids in tagging = ProfileTagsView.Request(profileIDs: ids) },
+            tagDrag: tagDrag, tagResult: tagResult,
+            renameStatus: model.deviceSettings.hasPendingTagRename ? ProfileTagRenameStatus(model: model) : nil,
+            renameTag: { tag in
+                guard !model.deviceSettings.hasPendingTagRename else { model.showError(L("tags.rename.pending")); return }
+                renamingTag = .init(source: tag, members: model.tagMembers(tag))
+            },
             setTagColor: { tag, color in model.setTagColor(color, for: tag) },
             openPalette: { model.showingPalette = true },
             openScenarios: { section = .scenarios },
@@ -703,7 +929,7 @@ struct ProfileListView: View {
                 model.scenarioProfilesRequest = ids
                 section = .scenarios
             },
-            openHelp: { openWindow(id: "help") })
+            openGuide: { guidePage = .first }, openHelp: { openWindow(id: "help") })
     }
 }
 
@@ -747,7 +973,7 @@ struct ProfileRowItem: Identifiable {
     var warmUp: WarmUpStatus?
     /// Waiting in the warm-up queue for its turn (`WarmUpCoordinator`).
     var warmUpQueued = false
-    /// Waiting for its turn in a selection's Launch (`AppModel.launchQueued`).
+    /// Waiting for its turn in a selection's Launch (`AppModel.launchSelection`).
     var launchQueued = false
     /// When its last warm-up went through; nil: never warmed up, or not wholly (`WarmUpWarmth`).
     var warmedAt: Date?
@@ -771,16 +997,41 @@ struct ProfileRowItem: Identifiable {
     /// A profile with no proxy: the country its own connection exits in, once a launch looked it up
     /// (the lead, 7 November: a direct connection is an exit like a proxy's).
     var directCountry: String?
-    var checksPrivateRelay = false
     /// Its proxy did not answer — at its last launch (`problem`), or at the proxy list's last check
     /// of that proxy: the sidebar's "Proxy not working" gathers such profiles.
     var proxyFailed = false
+    var pinRank: Int? = nil
+    var failureTitle: String?
+    var duplicateCode: String? = nil
+
+    /// Assign the same hint in the list and ⌘K, before filtering or sorting.
+    /// Never rename a profile or use a row position to identify it.
+    static func duplicateCodes(_ profiles: [ProfileSummary]) -> [UUID: String] {
+        let groups = Dictionary(grouping: profiles) {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        var result: [UUID: String] = [:]
+        for group in groups.values where group.count > 1 {
+            let ids = group.map { $0.id.uuidString.replacingOccurrences(of: "-", with: "") }
+            var length = 6
+            while length < 32 && Set(ids.map { $0.prefix(length) }).count < ids.count { length += 2 }
+            for (profile, id) in zip(group, ids) { result[profile.id] = "#" + id.prefix(length) }
+        }
+        return result
+    }
+
+    var issueTitle: String? {
+        if exit == .unreadable { return L("profiles.exit.unreadable") }
+        if proxyFailed || problem != nil { return failureTitle ?? L("profiles.filter.proxyFailing") }
+        if exitUnconfirmed { return L("profiles.exit.lookupFailed") }
+        return nil
+    }
 
     var isRunning: Bool { activity == .running }
     /// "Starting…", or "Changing IP…" while its proxy gets a new IP first.
     var startingText: String { changingIP ? L("profiles.row.changingIP") : L("profiles.row.starting") }
     /// Grouped under "Need attention": its last launch failed, or its settings cannot be read (R1).
-    var needsAttention: Bool { problem != nil || exit == .unreadable }
+    var needsAttention: Bool { problem != nil || proxyFailed || exit == .unreadable }
     var isBusy: Bool { activity == .starting || activity == .sealing }
     /// Grouped under "Running" (also while it starts or seals).
     var isActive: Bool { activity != .stopped }
@@ -792,8 +1043,9 @@ struct ProfileRowItem: Identifiable {
     var exitSearchTexts: [String] {
         switch exit {
         case .direct:
-            if checksPrivateRelay { return [L("connection.privateRelay"), L("profiles.exit.relayCheck"), "iPR"] }
             return [L("profiles.exit.direct")] + (directCountry.map { [CountryNames.name(for: $0)] } ?? [])
+        case .privateRelay:
+            return [L("connection.privateRelay"), L("profiles.exit.relayCheck"), "iPR"]
         case let .proxy(endpoint, code):
             return [endpoint] + (code.map { [CountryNames.name(for: $0)] } ?? [])
         case .unreadable:
@@ -806,13 +1058,14 @@ struct ProfileRowItem: Identifiable {
         switch exit {
         case .direct: return directCountry
         case let .proxy(_, code): return code
-        case .unreadable: return nil
+        case .privateRelay, .unreadable: return nil
         }
     }
     /// Under the profile's commands in the palette (⌘K): the country it exits in, then its tags.
     var paletteDetail: String {
-        var parts: [String] = []
+        var parts = [duplicateCode].compactMap { $0 }
         if case let .proxy(_, code?) = exit { parts.append(CountryNames.name(for: code)) }
+        if exit == .privateRelay { parts.append(L("editor.proxy.mode.privateRelay")) }
         return (parts + tags).joined(separator: " · ")
     }
 
@@ -842,9 +1095,10 @@ struct ProfileRowItem: Identifiable {
     }
 }
 
-/// Where a profile's traffic leaves for the web.
+/// Configured connection. WebKit reports actual Private Relay use separately, per page.
 enum ProfileExit: Equatable {
     case direct
+    case privateRelay
     /// Through a proxy; its exit country once a lookup through it found one.
     case proxy(endpoint: String, countryCode: String?)
     /// Its settings could not be read: where it would exit is not known, and it does not start
@@ -853,7 +1107,10 @@ enum ProfileExit: Equatable {
 }
 
 enum ProfileFilter: Hashable {
-    case all, running, proxied, direct, ephemeral
+    case all, pinned, recent, running, proxied, direct, privateRelay, ephemeral
+
+    var hasFixedOrder: Bool { self == .pinned || self == .recent }
+
     /// The profiles whose proxy did not answer (`ProfileRowItem.proxyFailed`): what to give
     /// another proxy to.
     case proxyFailing
@@ -862,15 +1119,25 @@ enum ProfileFilter: Hashable {
     /// The profiles with this tag, whatever its case.
     case tag(String)
 
+    var tagName: String? {
+        if case .tag(let name) = self { return name }
+        return nil
+    }
+    case saved(SavedProfileFilter)
+
     var title: String {
         switch self {
         case .all: return L("profiles.filter.all")
+        case .pinned: return L("profiles.filter.pinned")
+        case .recent: return L("profiles.filter.recent")
         case .running: return L("profiles.filter.running")
         case .proxied: return L("profiles.filter.proxied")
         case .direct: return L("profiles.filter.direct")
+        case .privateRelay: return L("editor.proxy.mode.privateRelay")
         case .ephemeral: return L("profiles.filter.ephemeral")
         case .proxyFailing: return L("profiles.filter.proxyFailing")
         case .notWarmed: return L("profiles.filter.notWarmed")
+        case .saved(let rule): return rule.name
         case .tag(let tag): return tag
         }
     }
@@ -878,12 +1145,16 @@ enum ProfileFilter: Hashable {
     var symbol: String {
         switch self {
         case .all: return "person.2"
+        case .pinned: return "pin"
+        case .recent: return "clock"
         case .running: return "play.circle"
         case .proxied: return "globe"
         case .direct: return "arrow.right"
+        case .privateRelay: return "icloud"
         case .ephemeral: return "hourglass"
         case .proxyFailing: return "exclamationmark.triangle"
         case .notWarmed: return "flame"
+        case .saved: return "folder"
         case .tag: return "number"
         }
     }
@@ -891,29 +1162,117 @@ enum ProfileFilter: Hashable {
     func includes(_ row: ProfileRowItem) -> Bool {
         switch self {
         case .all: return true
+        case .pinned: return row.pinRank != nil
+        case .recent: return row.lastUsed != nil
         case .running: return row.isActive
         case .proxied: return row.usesProxy
         case .direct: return row.connectsDirectly
+        case .privateRelay: return row.exit == .privateRelay
         case .ephemeral: return row.ephemeral
         case .proxyFailing: return row.proxyFailed
         case .notWarmed: return row.neverWarmed
+        case .saved(let rule): return rule.includes(row)
         case .tag(let tag): return ProfileTags.contains(row.tags, tag)
         }
     }
 
     /// The tags of `rows`, each once whatever its case, in alphabetical order.
     static func tags(of rows: [ProfileRowItem]) -> [String] {
-        var seen = Set<String>()
-        return rows.flatMap(\.tags)
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .filter { seen.insert($0.lowercased()).inserted }
+        ProfileTags.groups(in: rows.lazy.map(\.tags)).map(\.name)
     }
 }
 
-/// The sidebar's sync line.
+extension AppModel {
+    /// A historical result can outlive the account connection that produced it.
+    var currentSyncLine: SyncLine {
+        if isFinishingPreviousSync { return .finishingPrevious }
+        if syncTarget == .account && !accountSyncOffered && !isSyncInProgress { return .accountNeeded }
+        return SyncLine(settings: deviceSettings, syncing: isSyncInProgress, registrationID: license.record.deviceID)
+    }
+}
+
+/// The sidebar and settings describe the same attempt, including partial results.
 enum SyncLine: Equatable {
-    case off, notYet, syncing, failed
+    case off, notYet, compareAgain, syncing, finishingPrevious, accountNeeded
+    case attention(DeviceSettings.SyncStatus.Issue)
+    case hold(Date)
     case synced(Date)
+
+    init(settings: DeviceSettings, syncing: Bool, registrationID: String? = nil) {
+        guard settings.syncTarget != nil else { self = .off; return }
+        if syncing { self = .syncing; return }
+        guard let status = settings.syncStatus(registrationID: registrationID) else {
+            self = settings.lastSync == nil ? .notYet : .compareAgain
+            return
+        }
+        if settings.syncTarget == .account, let until = status.heldUntil {
+            self = .hold(until)
+        } else if let issue = status.issue {
+            self = .attention(issue)
+        } else {
+            self = .synced(status.date)
+        }
+    }
+
+    var needsAttention: Bool {
+        switch self {
+        case .attention, .hold, .accountNeeded: return true
+        default: return false
+        }
+    }
+
+    func isHeld(at now: Date) -> Bool {
+        if case .hold(let until) = self { return until > now }
+        return false
+    }
+
+    func title(at now: Date) -> String {
+        switch self {
+        case .off: return L("profiles.sync.off")
+        case .notYet: return L("profiles.sync.notYet")
+        case .compareAgain: return L("profiles.sync.compareAgain")
+        case .accountNeeded: return L("profiles.sync.accountNeeded")
+        case .syncing: return L("profiles.sync.syncing")
+        case .finishingPrevious: return L("profiles.sync.finishingPrevious")
+        case .hold: return isHeld(at: now) ? L("profiles.sync.paused") : L("profiles.sync.available")
+        case .attention(.failed): return L("profiles.sync.failed")
+        case .attention(.quota): return L("profiles.sync.quota")
+        case .attention(.size): return L("profiles.sync.size")
+        case .attention(.unreadable): return L("profiles.sync.unreadable")
+        case .attention(.deferred): return L("profiles.sync.partial")
+        case .attention(.conflicts): return L("profiles.sync.conflicts")
+        case .attention(.review): return L("profiles.sync.review")
+        case .synced(let date): return String(format: L("profiles.sync.synced"), date.shownRelative)
+        }
+    }
+}
+
+/// Refresh relative times only when visible. A server pause ends at its exact deadline
+/// even if Settings has been left open and the model has not changed.
+struct SyncClock<Content: View>: View {
+    let line: SyncLine
+    @ViewBuilder let content: (Date) -> Content
+    @State private var now = Date()
+
+    @ViewBuilder var body: some View {
+        switch line {
+        case .hold(let until):
+            content(now).task(id: until) {
+                // An explicit TimelineView can skip its final tick. Recheck wall time
+                // after sleep or a clock change, and stop ticking once retry is available.
+                while !Task.isCancelled {
+                    let current = Date()
+                    now = current
+                    guard current < until else { return }
+                    try? await Task.sleep(for: .seconds(min(60, until.timeIntervalSince(current))))
+                }
+            }
+        case .synced:
+            TimelineView(.periodic(from: .now, by: 30)) { clock in content(clock.date) }
+        default:
+            content(Date())
+        }
+    }
 }
 
 /// What the screen's controls do (closures, so previews can pass none).
@@ -922,9 +1281,18 @@ struct ProfileActions {
     var launch: (UUID) -> Void = { _ in }
     var stop: (UUID) -> Void = { _ in }
     var newWindow: (UUID) -> Void = { _ in }
+    var showWindow: (UUID) -> Void = { _ in }
+    var setPinned: ([UUID], Bool) -> Void = { _, _ in }
+    var projectCount = 0
+    var showProjects: ([UUID]?) -> Void = { _ in }
+    var collections: [SavedProfileFilter] = []
+    var newCollection: () -> Void = {}
+    var editCollection: (SavedProfileFilter) -> Void = { _ in }
+    var deleteCollection: (SavedProfileFilter) -> Void = { _ in }
     var library: (UUID) -> Void = { _ in }
     var history: (UUID) -> Void = { _ in }
     var edit: (UUID) -> Void = { _ in }
+    var editConnection: (UUID) -> Void = { _ in }
     var passwords: (UUID) -> Void = { _ in }
     var importCookies: (UUID) -> Void = { _ in }
     var exportCookies: (UUID) -> Void = { _ in }
@@ -963,6 +1331,8 @@ struct ProfileActions {
     /// The proxy list with this profile's proxy selected (its check, step by step).
     var showProxy: (UUID) -> Void = { _ in }
     // Several selected profiles at once (`ProfileBulkBar`), in the order the list shows them.
+    var launchResult: ProfileLaunchResult?
+    var stopResult: ProfileStopFailures?
     var launchSeveral: ([UUID]) -> Void = { _ in }
     var stopSeveral: ([UUID]) -> Void = { _ in }
     /// The hook a warm-up queue takes the selection through.
@@ -973,6 +1343,10 @@ struct ProfileActions {
     var deleteSeveral: ([UUID]) -> Void = { _ in }
     /// Tags added to and removed from all of them (`ProfileTagsView`).
     var tagSeveral: ([UUID]) -> Void = { _ in }
+    var tagDrag = ProfileTagDrag()
+    var tagResult: ProfileTagResult?
+    var renameStatus: ProfileTagRenameStatus?
+    var renameTag: (String) -> Void = { _ in }
     /// A tag's colour for the whole vault (`TagColors`); nil takes it away.
     var setTagColor: (String, Int?) -> Void = { _, _ in }
     /// The sidebar's own rows (the owner, 10 November: in the interface, not behind a menu): the
@@ -981,6 +1355,7 @@ struct ProfileActions {
     var openScenarios: () -> Void = {}
     /// A scenario for the selected profiles: the Scenarios section, with them chosen for its next run.
     var scenarioSeveral: ([UUID]) -> Void = { _ in }
+    var openGuide: () -> Void = {}
     var openHelp: () -> Void = {}
 }
 
@@ -992,11 +1367,17 @@ struct ProfileActions {
 /// the ones ready to launch. Pure presentation: everything it shows comes in `rows`, everything
 /// it does goes out through `actions`.
 struct ProfilesScreen: View {
+    @AppStorage("profiles.columns.exit") private var showExit = true
+    @AppStorage("profiles.columns.device") private var showDevice = true
+    @AppStorage("profiles.columns.tags") private var separateTags = false
+    @AppStorage("profiles.columns.lastLaunch") private var showLastLaunch = false
+
     let rows: [ProfileRowItem]
     var isWorking = false
     var sync: SyncLine = .off
     @Binding var filter: ProfileFilter
     @Binding var search: String
+    var revealCreated: Binding<UUID?> = .constant(nil)
     var actions = ProfileActions()
     /// The proxy list as a section of the window (the sidebar's Proxies, `proxies`), and how
     /// many proxies it holds; nil: no such section.
@@ -1100,7 +1481,9 @@ struct ProfilesScreen: View {
     static let headerTrailing: CGFloat = 28
 
     var body: some View {
-        GeometryReader { geometry in
+        let list = display
+        let inspected = inspectorShown && list.selected.count == 1 ? list.selected.first : nil
+        return GeometryReader { geometry in
             // Beside the list, to the window's top, only when the rows keep their columns; with less
             // room beside the list under the header, the list compact; with too little for that,
             // over the list.
@@ -1108,7 +1491,7 @@ struct ProfilesScreen: View {
             let inspectorFits = room >= ProfileColumns.minimumContentWidth
             let inspectorDocks = !inspectorFits && room >= ProfileColumns.minimumCompactWidth
             HStack(spacing: 0) {
-                ProfilesSidebar(rows: rows, sync: sync, filter: $filter, section: section, proxyCount: proxyCount,
+                ProfilesSidebar(rows: rows, selectedIDs: list.selected.map(\.id), sync: sync, filter: $filter, section: section, proxyCount: proxyCount,
                                 proxyAlerts: proxyAlerts, showsVirtualMachines: virtualMachines != nil,
                                 showsScenarios: scenarios != nil, showsWarmUp: warmUp != nil,
                                 actions: actions, rights: rights, pendingUpdate: pendingUpdate)
@@ -1116,10 +1499,12 @@ struct ProfilesScreen: View {
                     .lumenFrost()
                     .overlay(alignment: .trailing) { Rectangle().fill(Theme.divider).frame(width: 1) }
                     .opacity(appeared ? 1 : 0)
-                main(inspectorOver: inspectorShown && !inspectorFits && !inspectorDocks,
+                // An empty overlay would cover the last row's undo destination
+                // and the reset button after moving a whole group.
+                main(list, inspectorOver: inspectorShown && !inspectorFits && !inspectorDocks && !list.selected.isEmpty,
                      inspectorDocked: inspectorShown && inspectorDocks)
                 if inspectorShown && inspectorFits {
-                    inspector(top: Self.inspectorTop)
+                    inspector(list, top: Self.inspectorTop)
                         .opacity(appeared ? 1 : 0)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -1138,14 +1523,13 @@ struct ProfilesScreen: View {
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.colorScheme, .dark)
         .onChange(of: rows.map(\.id)) { _, ids in selection.keep(only: Set(ids)) }
-        .onChange(of: inspectedID) { _, _ in inspect() }
-        .onChange(of: inspectedActivity) { _, _ in inspect() }
-        .onChange(of: inspectorShown) { _, _ in inspect() }
+        .onChange(of: inspected?.id) { _, id in if let id { onInspect(id) } }
+        .onChange(of: inspected?.activity) { _, _ in if let id = inspected?.id { onInspect(id) } }
         .onAppear {
             if selection.isEmpty, !initialSelection.isEmpty { selection.select(initialSelection) }
             if initialBannersExpanded { bannersExpanded = true }
             enter()
-            inspect()
+            if let id = inspected?.id { onInspect(id) }
         }
     }
 
@@ -1154,7 +1538,7 @@ struct ProfilesScreen: View {
     /// list is compact (`ProfileColumns.compact`): nothing of a row is under it. `inspectorOver`:
     /// not even that — it lies over the list's right side, opaque. Either way the header and the
     /// banners above, with their buttons, stay within reach.
-    private func main(inspectorOver: Bool, inspectorDocked: Bool) -> some View {
+    private func main(_ list: Display, inspectorOver: Bool, inspectorDocked: Bool) -> some View {
         Group {
             if section.wrappedValue == .proxies, let proxies {
                 proxies
@@ -1167,15 +1551,19 @@ struct ProfilesScreen: View {
                 warmUp
             } else {
                 VStack(spacing: 0) {
-                    header
+                    header(list)
                     bannerStack
+                    actions.launchResult
+                    actions.stopResult
+                    actions.tagResult
+                    actions.renameStatus
                     HStack(spacing: 0) {
-                    content(compact: inspectorDocked)
+                    content(list, compact: inspectorDocked)
                         .overlay(alignment: .bottom) {
                             // Floating over the list's foot, while several are selected.
-                            if selectedRows.count >= 2 {
-                                ProfileBulkBar(rows: selectedRows, visibleCount: displayOrder.count, actions: actions,
-                                               selectAll: { selection.select(displayOrder.map(\.id)) },
+                            if list.selected.count >= 2 {
+                                ProfileBulkBar(rows: list.selected, visibleCount: list.ids.count, actions: actions,
+                                               selectAll: { selection.select(list.ids) },
                                                clear: { selection.clear() })
                                     .padding(.horizontal, 20)
                                     .padding(.bottom, 18)
@@ -1183,13 +1571,13 @@ struct ProfilesScreen: View {
                             }
                         }
                         if inspectorDocked {
-                            inspector(top: 8, docked: true)
+                            inspector(list, top: 8, docked: true)
                                 .transition(.opacity)
                         }
                     }
                     .overlay(alignment: .trailing) {
                         if inspectorOver {
-                            inspector(top: 8, opaque: true)
+                            inspector(list, top: 8, opaque: true)
                                 .shadow(color: .black.opacity(0.55), radius: 30, x: -6)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
@@ -1200,7 +1588,7 @@ struct ProfilesScreen: View {
                             .transition(.opacity)
                     }
                 }
-                .animation(Motion.isReduced(reduceMotion) ? nil : Theme.appearAnimation, value: selectedRows.count >= 2)
+                .animation(Motion.isReduced(reduceMotion) ? nil : Theme.appearAnimation, value: list.selected.count >= 2)
                 .animation(Motion.isReduced(reduceMotion) ? nil : Theme.appearAnimation, value: guardNotice)
             }
         }
@@ -1305,27 +1693,14 @@ struct ProfilesScreen: View {
     }
 
     /// The one profile selected, which the inspector shows.
-    private var inspectedID: UUID? {
-        guard inspectorShown, selectedRows.count == 1 else { return nil }
-        return selectedRows.first?.id
-    }
-
-    /// It stopped or started: what it keeps may have changed.
-    private var inspectedActivity: ProfileRowItem.Activity? {
-        inspectedID.flatMap { id in rows.first { $0.id == id }?.activity }
-    }
-
-    private func inspect() {
-        if let inspectedID { onInspect(inspectedID) }
-    }
 
     /// `top`: where its content starts — under the title bar's band beside the list
     /// (`inspectorTop`), just under the header over it.
     /// `docked`: beside the list under the header — its top-left corner rounded, a hairline along
     /// its top and left. `opaque`: over the list, so no row shows through it.
-    private func inspector(top: CGFloat, docked: Bool = false, opaque: Bool = false) -> some View {
+    private func inspector(_ list: Display, top: CGFloat, docked: Bool = false, opaque: Bool = false) -> some View {
         let shape = UnevenRoundedRectangle(topLeadingRadius: docked ? 14 : 0, style: .continuous)
-        return inspectorContent
+        return inspectorContent(list)
         .frame(width: Self.inspectorWidth)
         .frame(maxHeight: .infinity, alignment: .top)
         .padding(.top, top)
@@ -1337,14 +1712,14 @@ struct ProfilesScreen: View {
         .accessibilityLabel(L("inspector.title"))
     }
 
-    private var inspectorContent: some View {
+    private func inspectorContent(_ list: Display) -> some View {
         Group {
-            if selectedRows.count == 1, let row = selectedRows.first {
+            if list.selected.count == 1, let row = list.selected.first {
                 ProfileInspectorView(row: row, info: inspectorInfo(row.id), actions: actions,
                                      guardReady: guardReady)
                     .id(row.id)
-            } else if selectedRows.count > 1 {
-                SelectionInspectorView(rows: selectedRows, actions: actions)
+            } else if list.selected.count > 1 {
+                SelectionInspectorView(rows: list.selected, actions: actions)
             } else {
                 EmptyInspectorView()
             }
@@ -1364,12 +1739,38 @@ struct ProfilesScreen: View {
         }
     }
 
-    /// The rows in the order the list shows them: those needing attention, the running ones, the others.
-    private var displayOrder: [ProfileRowItem] {
-        groups.flatMap(\.rows)
+    /// Filter and sort once per render. Range selection, bulk commands, the
+    /// inspector and the sidebar all need the same visible order.
+    private struct Display {
+        let groups: [RowGroup]
+        let ordered: [ProfileRowItem]
+        let ids: [UUID]
+        let selected: [ProfileRowItem]
+        let countLine: String
     }
 
-    private enum GroupKind: Hashable { case attention, running, ready }
+    private var usesLazyRows: Bool { rows.count > 40 }
+
+    private var display: Display {
+        let matches = visibleRows
+        let groups = Self.grouped(matches, filter: filter, order: order.wrappedValue)
+        let ordered = groups.flatMap(\.rows)
+        let running = matches.lazy.filter(\.isActive).count
+        let count: String
+        if matches.count != rows.count {
+            count = running > 0
+                ? String(format: L("profiles.filteredRunning"), matches.count, rows.count, running)
+                : String(format: L("profiles.filtered"), matches.count, rows.count)
+        } else {
+            count = running > 0
+                ? String(format: L("profiles.countRunning"), rows.count, running)
+                : String(format: L("profiles.count"), rows.count)
+        }
+        return Display(groups: groups, ordered: ordered, ids: ordered.map(\.id),
+                       selected: selection.isEmpty ? [] : ordered.filter { selection.contains($0.id) }, countLine: count)
+    }
+
+    private enum GroupKind: Hashable { case pinned, recent, attention, running, ready }
 
     private struct RowGroup: Identifiable {
         let kind: GroupKind
@@ -1377,19 +1778,22 @@ struct ProfilesScreen: View {
         var id: GroupKind { kind }
     }
 
-    private var groups: [RowGroup] {
-        // In the order chosen, inside each group: the groups themselves stay.
-        let visible = order.wrappedValue.sorted(visibleRows, name: { $0.name }, lastUsed: { $0.lastUsed })
-        return [RowGroup(kind: .attention, rows: visible.filter(\.needsAttention)),
+
+    private static func grouped(_ matches: [ProfileRowItem], filter: ProfileFilter, order: ProfileListOrder) -> [RowGroup] {
+        if filter == .recent {
+            let recent = ProfileListOrder.lastUsed.sorted(matches, name: { $0.name }, lastUsed: { $0.lastUsed })
+            return recent.isEmpty ? [] : [RowGroup(kind: .recent, rows: recent)]
+        }
+        let pins = matches.compactMap { row in row.pinRank.map { (rank: $0, row: row) } }
+            .sorted { $0.rank < $1.rank }.map(\.row)
+        let visible = order.sorted(matches.filter { $0.pinRank == nil }, name: { $0.name }, lastUsed: { $0.lastUsed })
+        return [RowGroup(kind: .pinned, rows: pins),
+                RowGroup(kind: .attention, rows: visible.filter(\.needsAttention)),
                 RowGroup(kind: .running, rows: visible.filter { !$0.needsAttention && $0.isActive }),
                 RowGroup(kind: .ready, rows: visible.filter { !$0.needsAttention && !$0.isActive })]
             .filter { !$0.rows.isEmpty }
     }
 
-    /// The selected rows the list shows (a row the filter or the search hides is never acted on unseen).
-    private var selectedRows: [ProfileRowItem] {
-        displayOrder.filter { selection.contains($0.id) }
-    }
 
     private var visibleRows: [ProfileRowItem] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1401,27 +1805,31 @@ struct ProfilesScreen: View {
     /// The search finds a profile by its name, one of its tags or its notes — and by where it
     /// exits: its proxy's address, the country's name as the row shows it or its two letters
     /// alone ("DE"), "Direct" (`ProfileRowItem.exitSearchTexts`).
-    static func matches(_ row: ProfileRowItem, _ query: String) -> Bool {
+    nonisolated static func matches(_ row: ProfileRowItem, _ query: String) -> Bool {
         if row.name.localizedCaseInsensitiveContains(query) { return true }
+        if row.duplicateCode?.localizedCaseInsensitiveContains(query) == true && query.hasPrefix("#") { return true }
         if row.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
         if row.notes.localizedCaseInsensitiveContains(query) { return true }
         if row.exitSearchTexts.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
         return row.exitCountryCode?.caseInsensitiveCompare(query) == .orderedSame
     }
 
-    private var header: some View {
+    private func header(_ list: Display) -> some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(L("profiles.title"))
+                Text(filter == .all ? L("profiles.title") : filter.title)
                     .lumenPageTitle()
+                    .lineLimit(1)
+                    .help(filter.title)
                     .foregroundStyle(Theme.textPrimary)
-                Text(countLine)
+                Text(list.countLine)
                     .font(.lumenBody)
                     .foregroundStyle(Theme.textSecondary)
                     .monospacedDigit()
             }
             .lineLimit(1)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 110, alignment: .leading)
             Spacer(minLength: 12)
             if isWorking {
                 ProgressView().controlSize(.small).transition(.opacity)
@@ -1429,7 +1837,10 @@ struct ProfilesScreen: View {
             // No ⌘K here: that is the command palette's (the sidebar's "Commands and Search"), and
             // this field only filters the list.
             LumenSearchField(text: $search, prompt: L("profiles.search"))
-                .frame(maxWidth: 280)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.search))
+                #endif
+                .frame(minWidth: 100, maxWidth: 280)
             Button {
                 showsInspector.wrappedValue.toggle()
             } label: {
@@ -1449,10 +1860,19 @@ struct ProfilesScreen: View {
             // Only what is done rarely, in groups: import, sync, the network guard, automation and the
             // master password (they are in Settings and ⌘K too).
             MoreMenu {
-                Picker(L("profiles.sort"), selection: order) {
-                    Text(L("profiles.sort.created")).tag(ProfileListOrder.created)
-                    Text(L("profiles.sort.name")).tag(ProfileListOrder.name)
-                    Text(L("profiles.sort.lastUsed")).tag(ProfileListOrder.lastUsed)
+                Button(L("project.new")) { actions.showProjects(list.selected.map(\.id)) }
+                Button(L("collection.new"), action: actions.newCollection)
+                if case .saved(let rule) = filter {
+                    Button(L("collection.edit")) { actions.editCollection(rule) }
+                    Button(L("collection.delete")) { actions.deleteCollection(rule) }
+                }
+                Menu(L("profiles.columns")) { columnOptions }
+                if !filter.hasFixedOrder {
+                    Picker(L("profiles.sort"), selection: order) {
+                        Text(L("profiles.sort.created")).tag(ProfileListOrder.created)
+                        Text(L("profiles.sort.name")).tag(ProfileListOrder.name)
+                        Text(L("profiles.sort.lastUsed")).tag(ProfileListOrder.lastUsed)
+                    }
                 }
                 Divider()
                 Button(L("profiles.menu.import"), action: actions.importProfile)
@@ -1461,17 +1881,25 @@ struct ProfilesScreen: View {
                 Button(L("profiles.menu.syncNow")) { actions.syncNow?() }
                     .disabled(actions.syncNow == nil)
                 Divider()
+                Button(L("guide.title"), action: actions.openGuide)
                 Button(L("profiles.menu.guard"), action: actions.openGuard)
                 Button(L("profiles.menu.automation"), action: actions.openAutomation)
                 Divider()
                 Button(L("profiles.menu.changePassword"), action: actions.changePassword)
             }
+            #if DEBUG
+            .background(SettingsFlowCheck.mark(.profileMenu))
+            #endif
             .help(L("profiles.menu.more"))
             .accessibilityLabel(L("profiles.menu.more"))
             Button(action: actions.newProfile) {
                 Label(L("profiles.action.new"), systemImage: "plus")
             }
             .buttonStyle(.lumenPrimary)
+            .fixedSize()
+            #if DEBUG
+            .background(SettingsFlowCheck.mark(.headerNew))
+            #endif
             // ⌘N is the File menu's New Profile, which works from every window.
             .help(L("profiles.action.new.help"))
         }
@@ -1483,25 +1911,19 @@ struct ProfilesScreen: View {
         .animation(Theme.hoverAnimation, value: isWorking)
     }
 
-    private var countLine: String {
-        let running = rows.filter(\.isActive).count
-        return running > 0
-            ? String(format: L("profiles.countRunning"), rows.count, running)
-            : String(format: L("profiles.count"), rows.count)
-    }
 
     /// `compact`: the inspector stands beside the list (`main`).
     @ViewBuilder
-    private func content(compact: Bool) -> some View {
+    private func content(_ list: Display, compact: Bool) -> some View {
         if rows.isEmpty, let indexNotice, indexNotice.kind != .unlisted {
             // Not "no profiles yet": the index that lists them is missing or unreadable (the notice
             // above says so), and their folders are kept.
             Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if rows.isEmpty {
-            EmptyProfilesView(onNew: actions.newProfile, onImport: actions.importProfile,
+            EmptyProfilesView(onNew: actions.newProfile, onGuide: actions.openGuide, onImport: actions.importProfile,
                               onProxies: proxyCount == nil ? nil : actions.openProxies)
-        } else if visibleRows.isEmpty {
-            NoMatchesView(query: search.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        } else if list.ids.isEmpty {
+            NoMatchesView(query: search.trimmingCharacters(in: .whitespacesAndNewlines), tag: filter.tagName) {
                 withAnimation(Theme.appearAnimation) {
                     filter = .all
                     search = ""
@@ -1509,69 +1931,144 @@ struct ProfilesScreen: View {
             }
         } else {
             GeometryReader { geometry in
-                let columns = ProfileColumns(contentWidth: geometry.size.width, compact: compact)
+                let columns = ProfileColumns(contentWidth: geometry.size.width, compact: compact,
+                                             exit: showExit, device: showDevice, tags: separateTags, lastLaunch: showLastLaunch)
                 // The column titles stay above the list as it scrolls: at 200 profiles they said which
                 // column is which only on the first screen.
                 VStack(spacing: 0) {
                 columnHeader(columns)
                     .padding(.horizontal, columns.margin)
-                ScrollView {
-                    listStack(columns)
-                        .padding(.horizontal, columns.margin)
-                        // The last row stays above the floating bar.
-                        .padding(.bottom, selectedRows.count >= 2 ? 88 : 24)
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        listStack(columns, list)
+                            .padding(.horizontal, columns.margin)
+                            // The last row stays above the floating bar.
+                            .padding(.bottom, list.selected.count >= 2 ? 88 : 24)
+                    }
+                    .scrollIndicators(.automatic)
+                    .animation(usesLazyRows || Motion.isReduced(reduceMotion) ? nil : Motion.reflow, value: list.ids)
+                    .onChange(of: revealCreated.wrappedValue, initial: true) { _, id in
+                        guard let id else { return }
+                        selection.select([id])
+                        scroll.scrollTo(id, anchor: .center)
+                        revealCreated.wrappedValue = nil
+                    }
                 }
-                .scrollIndicators(.automatic)
-                .animation(Motion.isReduced(reduceMotion) ? nil : Motion.reflow, value: displayOrder.map(\.id))
                 }
             }
-            .transition(.opacity)
+            // Remove obsolete rows before showing the empty group. Keep
+            // the fade when the list returns.
+            .transition(.asymmetric(insertion: .opacity, removal: .identity))
         }
     }
 
-    /// The column header, the groups and the footnote in a plain stack, every row laid out. Not a
-    /// lazy one: its items were the whole groups, so it spared nothing (a group's rows were all made
-    /// as soon as any of it showed), and it is what the list was when the owner came back from a
-    /// profile's window to "Profiles: 29" over a blank list, its rows there only once scrolled up
-    /// (1 November) — a profile's row goes up to Running and back while the list is scrolled down.
-    /// A plain stack keeps no range of made items for that to leave behind.
-    /// `UISnapshots.listAfterReturn` takes those steps in both, `lazyListControl` being the former
-    /// shape, for that check's control only.
+    /// Keep small lists eager. For a large catalogue each lazy child is one
+    /// stable profile ID, even as a launch moves it between groups. Making a
+    /// whole group one lazy child both laid out every row and could leave an
+    /// empty viewport after returning from a profile (UISnapshots.listAfterReturn).
+    /// Use total size so typing in the search field doesn't replace the stack.
     @ViewBuilder
-    private func listStack(_ columns: ProfileColumns) -> some View {
+    private func listStack(_ columns: ProfileColumns, _ list: Display) -> some View {
         if lazyListControl {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) { listItems(columns) }
+            // Historical comparison used only by the snapshot check.
+            LazyVStack(alignment: .leading, spacing: 0) { listItems(columns, list) }
+        } else if usesLazyRows {
+            let headers = Dictionary(uniqueKeysWithValues: list.groups.compactMap { group in
+                group.rows.first.map { ($0.id, group) }
+            })
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(list.ordered) { row in
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let group = headers[row.id] { groupHeader(group, list) }
+                        profileRow(row, columns, list)
+                    }
+                }
+                footnote
+            }
         } else {
-            VStack(alignment: .leading, spacing: 0) { listItems(columns) }
+            VStack(alignment: .leading, spacing: 0) { listItems(columns, list) }
         }
     }
 
     @ViewBuilder
-    private func listItems(_ columns: ProfileColumns) -> some View {
-        ForEach(groups) { group in
+    private func listItems(_ columns: ProfileColumns, _ list: Display) -> some View {
+        ForEach(list.groups) { group in
             // One group alone has no caption: "Ready to launch 50" under the column titles read as
             // a second header, and the count is the header's own ("Profiles: 50").
-            groupView(group.kind, group.rows, columns, showsCaption: groups.count > 1)
+            VStack(alignment: .leading, spacing: 0) {
+                groupHeader(group, list)
+                ForEach(group.rows) { row in profileRow(row, columns, list) }
+            }
         }
         footnote
     }
 
+    @ViewBuilder
+    private var columnOptions: some View {
+        Toggle(L("profiles.column.exit"), isOn: $showExit)
+        Toggle(L("profiles.column.appearsAs"), isOn: $showDevice)
+        Toggle(L("profiles.columns.tags"), isOn: $separateTags)
+        Toggle(L("profiles.columns.lastLaunch"), isOn: $showLastLaunch)
+        Divider()
+        Text(L("profiles.columns.fit"))
+        Button(L("profiles.columns.reset")) {
+            showExit = true
+            showDevice = true
+            separateTags = false
+            showLastLaunch = false
+        }
+        .disabled(showExit && showDevice && !separateTags && !showLastLaunch)
+    }
+
     private func columnHeader(_ columns: ProfileColumns) -> some View {
         HStack(spacing: ProfileColumns.gap) {
-            SortableColumnTitle(title: L("profiles.column.name"), sorted: order.wrappedValue == .name, ascending: true,
-                                help: L(order.wrappedValue == .name ? "profiles.sort.name.on" : "profiles.sort.name.help")) {
-                order.wrappedValue = order.wrappedValue == .name ? .created : .name
+            Group {
+                if filter.hasFixedOrder {
+                    Text(L("profiles.column.name")).lumenCaps()
+                } else {
+                    SortableColumnTitle(title: L("profiles.column.name"), sorted: order.wrappedValue == .name, ascending: true,
+                                        help: L(order.wrappedValue == .name ? "profiles.sort.name.on" : "profiles.sort.name.help")) {
+                        order.wrappedValue = order.wrappedValue == .name ? .created : .name
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, ProfileColumns.nameInset)
-            Text(L(columns.compact ? "inspector.exit" : "profiles.column.exit")).lumenCaps().frame(width: columns.exitWidth, alignment: .leading)
+            if columns.showsTags {
+                Text(L("editor.tags")).lumenCaps().frame(width: ProfileColumns.tags, alignment: .leading)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.column("tags")))
+                    #endif
+            }
+            if columns.showsExit {
+                Text(L(columns.compact ? "inspector.exit" : "profiles.column.exit")).lumenCaps()
+                    .frame(width: columns.exitWidth, alignment: .leading)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.column("exit")))
+                    #endif
+            }
             if columns.showsAppearsAs {
                 Text(L("profiles.column.appearsAs")).lumenCaps().frame(width: ProfileColumns.appearsAs, alignment: .leading)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.column("device")))
+                    #endif
+            }
+            if columns.showsLastLaunch {
+                Text(L("profiles.column.lastUsed")).lumenCaps().frame(width: ProfileColumns.lastLaunch, alignment: .leading)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.column("date")))
+                    #endif
             }
             // The State column says when a stopped profile was last launched: its title sorts by that.
-            SortableColumnTitle(title: L("profiles.column.state"), sorted: order.wrappedValue == .lastUsed, ascending: false,
-                                help: L(order.wrappedValue == .lastUsed ? "profiles.sort.lastUsed.on" : "profiles.sort.lastUsed.help")) {
-                order.wrappedValue = order.wrappedValue == .lastUsed ? .created : .lastUsed
+            Group {
+                if filter.hasFixedOrder {
+                    Text(L("profiles.column.state")).lumenCaps()
+                } else {
+                    SortableColumnTitle(title: L("profiles.column.state"), sorted: order.wrappedValue == .lastUsed, ascending: false,
+                                        help: L(order.wrappedValue == .lastUsed ? "profiles.sort.lastUsed.on" : "profiles.sort.lastUsed.help")) {
+                        order.wrappedValue = order.wrappedValue == .lastUsed ? .created : .lastUsed
+                    }
+                }
             }
             // Over the states' words, past their marks' slot.
             .padding(.leading, ProfileColumns.stateMark + 7)
@@ -1580,48 +2077,62 @@ struct ProfilesScreen: View {
         }
         .lineLimit(1)
         .padding(.horizontal, ProfileColumns.rowPadding)
+        .contentShape(Rectangle())
+        .contextMenu { columnOptions }
         .frame(height: 30)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 1) }
     }
 
-    private func groupView(_ kind: GroupKind, _ rows: [ProfileRowItem], _ columns: ProfileColumns,
-                           showsCaption: Bool) -> some View {
-        // Found once for the group, not for each of its rows.
-        let selected = selectedRows
-        return VStack(alignment: .leading, spacing: 0) {
-            if showsCaption {
-                HStack(spacing: 8) {
-                    Text(groupTitle(kind)).lumenCaps(kind == .attention ? Theme.danger : Theme.textTertiary)
-                    Text(verbatim: "\(rows.count)").lumenCaps(kind == .attention ? Theme.danger : Theme.textTertiary)
-                        .monospacedDigit()
-                }
-                .padding(.leading, ProfileColumns.rowPadding + ProfileColumns.nameInset)
-                .frame(height: 42, alignment: .bottomLeading)
-                .padding(.bottom, 6)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-            } else {
-                Color.clear.frame(height: 6)
+    @ViewBuilder
+    private func groupHeader(_ group: RowGroup, _ list: Display) -> some View {
+        let kind = group.kind
+        if list.groups.count > 1 {
+            HStack(spacing: 8) {
+                Text(groupTitle(kind)).lumenCaps(kind == .attention ? Theme.danger : Theme.textTertiary)
+                Text(verbatim: "\(group.rows.count)").lumenCaps(kind == .attention ? Theme.danger : Theme.textTertiary)
+                    .monospacedDigit()
             }
-            ForEach(rows) { row in
-                ProfileRow(row: row, columns: columns, actions: actions, isSelected: selection.contains(row.id),
-                           showsCheckbox: selected.count >= 2, height: appearance.density.rowHeight,
-                           countryBackdrop: appearance.countryBackdrop,
-                           // One of several selected: its context menu is the selection's.
-                           selection: selected.count >= 2 && selection.contains(row.id) ? selected : [],
-                           onClick: { click in selection.click(row.id, click, order: displayOrder.map(\.id)) },
-                           // A double click is what a person opens a thing with: the profile is
-                           // launched, and stays the chosen one.
-                           onDoubleClick: {
-                               selection.select([row.id])
-                               if row.activity == .stopped { actions.launch(row.id) }
-                           })
-            }
+            .padding(.leading, ProfileColumns.rowPadding + ProfileColumns.nameInset)
+            .frame(height: 42, alignment: .bottomLeading)
+            .padding(.bottom, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+        } else {
+            Color.clear.frame(height: 6)
         }
+    }
+
+    private func profileRow(_ row: ProfileRowItem, _ columns: ProfileColumns, _ list: Display) -> some View {
+        let selected = list.selected
+        return ProfileRow(row: row, columns: columns, actions: actions, isSelected: selection.contains(row.id),
+                   showsCheckbox: selected.count >= 2, height: appearance.density.rowHeight,
+                   countryBackdrop: appearance.countryBackdrop,
+                   // One of several selected: its context menu is the selection's.
+                   selection: selected.count >= 2 && selection.contains(row.id) ? selected : [],
+                   onClick: { click in selection.click(row.id, click, order: list.ids) },
+                   // A double click is what a person opens a thing with: the profile is
+                   // launched, and stays the chosen one.
+                   onDoubleClick: {
+                       selection.select([row.id])
+                       if row.activity == .stopped { actions.launch(row.id) }
+                   })
+            .onDrag {
+                actions.tagDrag.begin(row: row.id, selected: selected.map(\.id), source: filter.tagName)
+            } preview: {
+                Label(selection.contains(row.id) && selected.count > 1
+                      ? String(format: L("tags.drop.selection"), selected.count) : row.name,
+                      systemImage: "tag").padding(8).background(Theme.raised, in: RoundedRectangle(cornerRadius: 8))
+            }
+            #if DEBUG
+            .background(SettingsFlowCheck.mark(.row(row.id)))
+            .background { if selection.contains(row.id) { SettingsFlowCheck.mark(.selected(row.id)) } }
+            #endif
     }
 
     private func groupTitle(_ kind: GroupKind) -> String {
         switch kind {
+        case .pinned: return ProfileFilter.pinned.title
+        case .recent: return ProfileFilter.recent.title
         case .attention: return L("profiles.group.attention")
         case .running: return L("profiles.group.running")
         case .ready: return L("profiles.group.ready")
@@ -1663,6 +2174,11 @@ struct ProfileColumns {
     let exitWidth: CGFloat
     /// The list's margin at each side.
     let margin: CGFloat
+    static let tags: CGFloat = 132
+    static let lastLaunch: CGFloat = 142
+    let showsExit: Bool
+    let showsTags: Bool
+    let showsLastLaunch: Bool
     let showsAppearsAs: Bool
     /// The state column: full, or narrower in a narrow window rather than leaving the name a few
     /// letters ("Mar…", "N…" at the narrowest window: CI run 555's profiles-narrow).
@@ -1679,12 +2195,26 @@ struct ProfileColumns {
     /// circle, the exit, the state.
     static let minimumCompactWidth: CGFloat = 2 * Self.compactMargin + 2 * Self.rowPadding + Self.nameInset + 120 + Self.compactExit + Self.compactState + 2 * Self.gap
 
-    init(contentWidth: CGFloat, compact: Bool = false) {
+    init(contentWidth: CGFloat, compact: Bool = false, exit: Bool = true, device: Bool = true,
+         tags: Bool = false, lastLaunch: Bool = false) {
         self.compact = compact
+        showsExit = exit
         exitWidth = compact ? Self.compactExit : Self.exit
         margin = compact ? Self.compactMargin : 20
-        showsAppearsAs = !compact && contentWidth >= Self.minimumContentWidth + Self.appearsAs + Self.gap
-        let short = max(0, Self.minimumContentWidth - contentWidth)
+        // Explicitly requested extra columns take precedence over the default
+        // device column. When space runs out, tags return to the name cell.
+        let minimum = (compact ? Self.minimumCompactWidth : Self.minimumContentWidth)
+            - (exit ? 0 : exitWidth + Self.gap)
+        var space = contentWidth - minimum
+        func fits(_ wanted: Bool, width: CGFloat) -> Bool {
+            guard wanted, space >= width + Self.gap else { return false }
+            space -= width + Self.gap
+            return true
+        }
+        showsLastLaunch = fits(lastLaunch, width: Self.lastLaunch)
+        showsTags = fits(tags, width: Self.tags)
+        showsAppearsAs = fits(device && (!compact || !exit), width: Self.appearsAs)
+        let short = max(0, minimum - contentWidth)
         state = compact ? Self.compactState : max(Self.minimumState, Self.fullState - short)
     }
 }
@@ -1694,6 +2224,7 @@ struct ProfileColumns {
 private struct ProfilesSidebar: View {
     @Environment(\.tagColors) private var tagColors
     let rows: [ProfileRowItem]
+    let selectedIDs: [UUID]
     let sync: SyncLine
     @Binding var filter: ProfileFilter
     @Binding var section: ProfilesSection
@@ -1739,43 +2270,20 @@ private struct ProfilesSidebar: View {
             // what is above and the foot keep their places. Rows of a fixed number pushed Lock and
             // Settings out at the window's foot (CI run 557, a 1024 × 768 screen; the window may be
             // 560 pt tall).
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    caption(L("profiles.filters"))
-                    item(.running)
-                    item(.proxied)
-                    // Only while there are such profiles (or it is the list shown): then in red, as
-                    // the count beside Proxies.
-                    let failing = rows.filter(ProfileFilter.proxyFailing.includes).count
-                    if failing > 0 || (section == .profiles && filter == .proxyFailing) {
-                        sidebarButton(symbol: ProfileFilter.proxyFailing.symbol, title: ProfileFilter.proxyFailing.title,
-                                      count: failing, alert: failing > 0,
-                                      selected: section == .profiles && filter == .proxyFailing) {
-                            filter = .proxyFailing
-                            section = .profiles
+            ScrollViewReader { list in
+                ScrollView { collectionsAndTags }
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.sidebarScroll))
+                    #endif
+                    .scrollIndicators(.hidden)
+                    .onChange(of: filter, initial: true) { _, value in
+                        switch value {
+                        case .tag, .saved: list.scrollTo(value)
+                        default: break
                         }
-                        .help(L("profiles.filter.proxyFailing.help"))
                     }
-                    item(.direct)
-                    item(.ephemeral)
-                    // Only while there are such profiles, or it is the list shown.
-                    if showsWarmUp, rows.contains(where: \.neverWarmed) || (section == .profiles && filter == .notWarmed) {
-                        item(.notWarmed)
-                    }
-                    let tags = ProfileFilter.tags(of: rows)
-                    if !tags.isEmpty {
-                        caption(L("profiles.tags"))
-                        ForEach(tags, id: \.self) { tag in tagItem(tag) }
-                    }
-                }
-                // Room for the last row to come clear of the fade below.
-                .padding(.bottom, 20)
             }
-            .scrollIndicators(.automatic)
             .frame(maxHeight: .infinity)
-            // The rows go out over the last 24 pt instead of being cut flat by the foot.
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.9), .init(color: .clear, location: 1)],
-                                 startPoint: .top, endPoint: .bottom))
             .padding(.bottom, 12)
             if let pendingUpdate {
                 UpdateSidebarRow(offer: pendingUpdate, action: actions.openUpdate)
@@ -1793,17 +2301,96 @@ private struct ProfilesSidebar: View {
                 }
                 .buttonStyle(LumenButtonStyle(kind: .secondary, fullWidth: true))
                 .help(L("profiles.action.lock.help"))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.sidebarLock))
+                #endif
                 Button(action: actions.openSettings) {
                     Image(systemName: "gearshape")
                 }
                 .buttonStyle(LumenIconButtonStyle(size: 30))
                 .help(L("profiles.menu.settings"))
                 .accessibilityLabel(L("profiles.menu.settings"))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.sidebarSettings))
+                #endif
             }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 14)
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var collectionsAndTags: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            caption(L("profiles.filters"))
+            if filter == .pinned || rows.contains(where: ProfileFilter.pinned.includes) { item(.pinned) }
+            if filter == .recent || rows.contains(where: ProfileFilter.recent.includes) { item(.recent) }
+            item(.running)
+            item(.proxied)
+            // Only while there are such profiles (or it is the list shown): then in red, as
+            // the count beside Proxies.
+            let failing = rows.filter(ProfileFilter.proxyFailing.includes).count
+            if failing > 0 || (section == .profiles && filter == .proxyFailing) {
+                sidebarButton(symbol: ProfileFilter.proxyFailing.symbol, title: ProfileFilter.proxyFailing.title,
+                              count: failing, alert: failing > 0,
+                              selected: section == .profiles && filter == .proxyFailing) {
+                    filter = .proxyFailing
+                    section = .profiles
+                }
+                .help(L("profiles.filter.proxyFailing.help"))
+            }
+            item(.direct)
+            if filter == .privateRelay || rows.contains(where: ProfileFilter.privateRelay.includes) {
+                item(.privateRelay)
+            }
+            item(.ephemeral)
+            // Only while there are such profiles, or it is the list shown.
+            if showsWarmUp, rows.contains(where: \.neverWarmed) || (section == .profiles && filter == .notWarmed) {
+                item(.notWarmed)
+            }
+            sidebarButton(symbol: "square.stack", title: L("project.title"), count: actions.projectCount,
+                          selected: false) { actions.showProjects(nil) }
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.projects))
+                #endif
+            HStack {
+                caption(L("collection.mine"))
+                Spacer()
+                Button(action: actions.newCollection) { Image(systemName: "plus") }
+                    .buttonStyle(LumenIconButtonStyle(size: 24))
+                    .help(L("collection.new"))
+                    .accessibilityLabel(L("collection.new"))
+                    .padding(.top, 14)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.newCollection))
+                    #endif
+            }
+            ForEach(actions.collections) { rule in
+                HStack(spacing: 2) {
+                    item(.saved(rule)).help(rule.name)
+                    if section == .profiles && filter == .saved(rule) {
+                        Button { actions.editCollection(rule) } label: { Image(systemName: "pencil") }
+                            .buttonStyle(LumenIconButtonStyle(size: 24))
+                            .accessibilityLabel(L("collection.edit"))
+                            .help(L("collection.edit"))
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.editCollection))
+                            #endif
+                    }
+                }
+                .id(ProfileFilter.saved(rule))
+                .contextMenu {
+                    Button(L("collection.edit")) { actions.editCollection(rule) }
+                    Button(L("collection.delete"), role: .destructive) { actions.deleteCollection(rule) }
+                }
+            }
+            let tags = ProfileTags.groups(in: rows.lazy.map(\.tags), selected: filter.tagName)
+            if !tags.isEmpty {
+                caption(L("profiles.tags"))
+                ForEach(tags, id: \.name) { tag in tagItem(tag.name, count: tag.count).id(ProfileFilter.tag(tag.name)) }
+            }
+        }
+        .padding(.bottom, 4)
     }
 
     private func caption(_ text: String) -> some View {
@@ -1854,22 +2441,36 @@ private struct ProfilesSidebar: View {
             filter = value
             section = .profiles
         }
+        #if DEBUG
+        .background(SettingsFlowCheck.mark(.filter(value)))
+        #endif
     }
 
     /// A tag: its colour's dot in place of "#", and its menu, where the colour is chosen for every
     /// profile with the tag.
-    private func tagItem(_ tag: String) -> some View {
+    private func tagItem(_ tag: String, count: Int) -> some View {
         let value = ProfileFilter.tag(tag)
         let color = tagColors.color(of: tag)
-        return SidebarItem(symbol: value.symbol, dot: color, title: tag, count: rows.filter(value.includes).count,
+        return SidebarItem(symbol: value.symbol, dot: color, title: tag, count: count,
                            selected: section == .profiles && filter == value) {
             withAnimation(Theme.appearAnimation) {
                 filter = value
                 section = .profiles
             }
         }
-        .help(L("tags.color.hint"))
+        .help(tag + "\n" + L("tags.color.hint"))
+        .modifier(ProfileTagDestination(drag: actions.tagDrag, tag: tag))
+        #if DEBUG
+        .background(SettingsFlowCheck.mark(.filter(value)))
+        #endif
         .contextMenu {
+            if section == .profiles, !selectedIDs.isEmpty, filter != value {
+                Button(L("tags.drop.selected")) {
+                    actions.tagDrag.offer(ids: selectedIDs, source: filter.tagName, target: tag)
+                }
+                Divider()
+            }
+            Button(L("tags.rename.menu")) { actions.renameTag(tag) }
             Menu(L("tags.color.menu")) {
                 ForEach(0..<ProfileAvatarStyle.colorCount, id: \.self) { index in
                     Toggle(isOn: Binding(get: { color == index }, set: { _ in actions.setTagColor(tag, index) })) {
@@ -1984,11 +2585,15 @@ private struct SyncStatusButton: View {
     let action: () -> Void
 
     var body: some View {
+        SyncClock(line: sync) { now in button(text: sync.title(at: now)) }
+    }
+
+    private func button(text: String) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
                     .font(.system(size: 12))
-                    .foregroundStyle(sync == .failed ? Theme.warning : Theme.textTertiary)
+                    .foregroundStyle(sync.needsAttention ? Theme.warning : Theme.textTertiary)
                     .frame(width: 18)
                 if case .synced(let date) = sync {
                     // Two even lines — what, and when — instead of one sentence broken where it
@@ -2008,7 +2613,7 @@ private struct SyncStatusButton: View {
                 } else {
                     Text(text)
                         .font(.lumenSecondary)
-                        .foregroundStyle(sync == .failed ? Theme.warning : Theme.textSecondary)
+                        .foregroundStyle(sync.needsAttention ? Theme.warning : Theme.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2027,20 +2632,10 @@ private struct SyncStatusButton: View {
     private var symbol: String {
         switch sync {
         case .off: return "arrow.triangle.2.circlepath"
-        case .notYet, .synced: return "checkmark.icloud"
-        case .syncing: return "arrow.triangle.2.circlepath"
-        case .failed: return "exclamationmark.triangle"
-        }
-    }
-
-    private var text: String {
-        switch sync {
-        case .off: return L("profiles.sync.off")
-        case .notYet: return L("profiles.sync.notYet")
-        case .syncing: return L("profiles.sync.syncing")
-        case .failed: return L("profiles.sync.failed")
-        case .synced(let date):
-            return String(format: L("profiles.sync.synced"), date.shownRelative)
+        case .notYet, .compareAgain: return "icloud"
+        case .synced: return "checkmark.icloud"
+        case .syncing, .finishingPrevious: return "arrow.triangle.2.circlepath"
+        case .attention, .hold, .accountNeeded: return "exclamationmark.triangle"
         }
     }
 }
@@ -2051,7 +2646,6 @@ private struct SyncStatusButton: View {
 /// its letters with the running dot, its name and tags; where it exits; how sites see it; its
 /// state; and, under the pointer or selected, Launch or Stop and the ⋯ menu.
 struct ProfileRow: View {
-    @Environment(\.tagColors) private var tagColors
     let row: ProfileRowItem
     let columns: ProfileColumns
     let actions: ProfileActions
@@ -2071,15 +2665,73 @@ struct ProfileRow: View {
     @State private var hovered = false
 
     var body: some View {
+        ProfileRowContent(row: row, columns: columns, actions: actions, isSelected: isSelected,
+                          showsCheckbox: showsCheckbox, height: height, countryBackdrop: countryBackdrop,
+                          hovered: hovered, onClick: onClick)
+        .contentShape(Rectangle())
+        // The row's buttons and ⋯ menu take their own clicks; a click anywhere else selects, and
+        // the second click of a double click, made with no modifier, launches (the first selected).
+        // One gesture, told apart by the event's click count: a second gesture beside it, for two
+        // taps, also heard clicks on the row's checkbox — two quick ones there dropped the whole
+        // selection for that one row and launched it (the owner, 12 November).
+        .onTapGesture {
+            let click = ProfileSelection.Click.current
+            if click == .plain, (NSApp.currentEvent?.clickCount ?? 1) == 2 { onDoubleClick() } else { onClick(click) }
+        }
+        .onHover { hovered = $0 }
+        .animation(Motion.hover(hovered), value: hovered)
+        .contextMenu {
+            if selection.count >= 2 {
+                SelectionMenuItems(rows: selection, actions: actions)
+            } else {
+                ProfileMenuItems(row: row, actions: actions)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text([row.name, row.duplicateCode].compactMap { $0 }.joined(separator: " ")))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+}
+
+// Keep the row's cells behind a concrete view boundary. Applying gestures and
+// the context menu to their full SwiftUI tuple copied it on every launch update.
+private struct ProfileRowContent: View {
+    @Environment(\.tagColors) private var tagColors
+    let row: ProfileRowItem
+    let columns: ProfileColumns
+    let actions: ProfileActions
+    let isSelected: Bool
+    let showsCheckbox: Bool
+    let height: CGFloat
+    let countryBackdrop: Bool
+    let hovered: Bool
+    let onClick: (ProfileSelection.Click) -> Void
+
+    var body: some View {
         HStack(spacing: ProfileColumns.gap) {
             checkbox
             // Over a flag: a soft shadow keeps the avatar and the name apart from its colours.
             nameCell
                 .shadow(color: backdropCountry == nil ? .clear : Color.black.opacity(0.6), radius: 2.5, y: 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            exitCell.frame(width: columns.exitWidth, alignment: .leading)
+            if columns.showsTags {
+                tagsCell.frame(width: ProfileColumns.tags, alignment: .leading)
+            }
+            if columns.showsExit {
+                exitCell.frame(width: columns.exitWidth, alignment: .leading)
+            }
             if columns.showsAppearsAs {
                 seenCell.frame(width: ProfileColumns.appearsAs, alignment: .leading)
+            }
+            if columns.showsLastLaunch {
+                Text(row.lastUsed.map { $0.shown(date: .numeric, time: .shortened) } ?? "—")
+                    .font(.lumenSecondary)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .help(row.lastUsed.map { $0.shown(date: .long, time: .standard) } ?? "")
+                    .frame(width: ProfileColumns.lastLaunch, alignment: .leading)
             }
             stateCell.frame(width: columns.state, alignment: .leading)
             // Beside the inspector the row has no buttons of its own: the inspector has them, and
@@ -2101,28 +2753,6 @@ struct ProfileRow: View {
             Rectangle().fill(Theme.divider).frame(height: 1)
                 .padding(.leading, ProfileColumns.rowPadding + ProfileColumns.nameInset - 18)
         }
-        .contentShape(Rectangle())
-        // The row's buttons and ⋯ menu take their own clicks; a click anywhere else selects, and
-        // the second click of a double click, made with no modifier, launches (the first selected).
-        // One gesture, told apart by the event's click count: a second gesture beside it, for two
-        // taps, also heard clicks on the row's checkbox — two quick ones there dropped the whole
-        // selection for that one row and launched it (the owner, 12 November).
-        .onTapGesture {
-            let click = ProfileSelection.Click.current
-            if click == .plain, (NSApp.currentEvent?.clickCount ?? 1) == 2 { onDoubleClick() } else { onClick(click) }
-        }
-        .onHover { hovered = $0 }
-        .animation(Motion.hover(hovered), value: hovered)
-        .contextMenu {
-            if selection.count >= 2 {
-                SelectionMenuItems(rows: selection, actions: actions)
-            } else {
-                ProfileMenuItems(row: row, actions: actions)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(row.name))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var checkbox: some View {
@@ -2143,6 +2773,9 @@ struct ProfileRow: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if DEBUG
+        .background(SettingsFlowCheck.mark(.profileCheck(row.id), action: { onClick(.toggle) }))
+        #endif
         .opacity(isSelected || showsCheckbox || hovered ? 1 : 0)
         .accessibilityLabel(String(format: L("profiles.row.select"), row.name))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -2163,6 +2796,21 @@ struct ProfileRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(1)
+                if let code = row.duplicateCode {
+                    Text(code)
+                        .font(.lumenSecondary.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .layoutPriority(2)
+                        .help(code)
+                }
+                if row.pinRank != nil {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary)
+                        .help(L("profiles.row.pinned"))
+                        .accessibilityLabel(L("profiles.row.pinned"))
+                }
                 if !row.notes.isEmpty {
                     Image(systemName: "note.text")
                         .font(.system(size: 10))
@@ -2176,20 +2824,25 @@ struct ProfileRow: View {
                         .help(String(format: L("profiles.row.warmed"), warmedAt.shownRelative))
                         .accessibilityLabel(String(format: L("profiles.row.warmed"), warmedAt.shownRelative))
                 }
-                if !row.tags.isEmpty || row.ephemeral {
-                    // Whole tags, as many as the column has room for, then "+N" — never a cut one
-                    // ("●clien…", a lone "…": CI run 555's profiles-narrow).
-                    let tags = row.tags + (row.ephemeral ? [L("profiles.row.ephemeralTag")] : [])
-                    ViewThatFits(in: .horizontal) {
-                        ForEach(Array(stride(from: tags.count, through: 0, by: -1)), id: \.self) { shown in
-                            tagLine(tags, shown: shown)
-                        }
-                    }
-                    .accessibilityLabel(tags.joined(separator: ", "))
-                }
+                if !columns.showsTags { tagsCell }
             }
         }
         .help(row.notes)
+    }
+
+    @ViewBuilder
+    private var tagsCell: some View {
+        if !row.tags.isEmpty || row.ephemeral {
+            // Whole tags, as many as the column has room for, then "+N" — never a cut one
+            // ("●clien…", a lone "…": CI run 555's profiles-narrow).
+            let tags = row.tags + (row.ephemeral ? [L("profiles.row.ephemeralTag")] : [])
+            ViewThatFits(in: .horizontal) {
+                ForEach(Array(stride(from: tags.count, through: 0, by: -1)), id: \.self) { shown in
+                    tagLine(tags, shown: shown)
+                }
+            }
+            .accessibilityLabel(tags.joined(separator: ", "))
+        }
     }
 
     /// The first `shown` tags and how many more there are.
@@ -2206,14 +2859,7 @@ struct ProfileRow: View {
     private var exitCell: some View {
         HStack(spacing: 6) {
             ExitLabel(exit: row.exit, note: row.exitNote, directCountry: row.directCountry,
-                      checksPrivateRelay: row.checksPrivateRelay, signOnly: columns.compact)
-            if row.exitUnconfirmed {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.warning)
-                    .help(L("profiles.exit.lookupFailed"))
-                    .accessibilityLabel(L("profiles.exit.lookupFailed"))
-            }
+                      signOnly: columns.compact)
         }
     }
 
@@ -2228,10 +2874,41 @@ struct ProfileRow: View {
 
     /// The state: its mark in a slot of its own, then its words — so that the words of every row
     /// start on one edge and a state is told by its mark's shape before it is read.
+    @ViewBuilder
     private var stateCell: some View {
-        HStack(spacing: 7) {
-            stateMark.frame(width: ProfileColumns.stateMark)
-            stateWords
+        if let reason = row.issueTitle {
+            let action = L(row.exit == .unreadable ? "profiles.issue.recovery" : "profiles.issue.connection")
+            let showReason = row.activity == .stopped && !row.exportOnly && !row.launchQueued
+            HStack(spacing: 7) {
+                Button {
+                    onClick(.plain)
+                    if row.exit == .unreadable { actions.edit(row.id) }
+                    else { actions.editConnection(row.id) }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).frame(width: ProfileColumns.stateMark)
+                        if showReason {
+                            Text(reason).font(.lumenSecondary).lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                    }
+                    .foregroundStyle(row.needsAttention ? Theme.danger : Theme.warning)
+                    .frame(minHeight: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(reason + "\n" + action)
+                .accessibilityLabel(reason + ". " + action)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.issue(row.id)))
+                #endif
+                if !showReason { stateWords }
+            }
+        } else {
+            HStack(spacing: 7) {
+                stateMark.frame(width: ProfileColumns.stateMark)
+                stateWords
+            }
         }
     }
 
@@ -2239,9 +2916,6 @@ struct ProfileRow: View {
     private var stateMark: some View {
         if row.exportOnly, row.activity == .stopped {
             Image(systemName: "square.and.arrow.up").font(.system(size: 11)).foregroundStyle(Theme.warning)
-                .accessibilityHidden(true)
-        } else if row.problem != nil, row.activity == .stopped {
-            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.danger)
                 .accessibilityHidden(true)
         } else {
             switch row.activity {
@@ -2285,12 +2959,6 @@ struct ProfileRow: View {
                 .foregroundStyle(Theme.warning)
                 .lineLimit(1)
                 .help(L("license.refusal.exportOnly"))
-        } else if let problem = row.problem, row.activity == .stopped {
-            Text(L("profiles.row.failed"))
-                .font(.lumenBody)
-                .foregroundStyle(Theme.danger)
-                .lineLimit(1)
-                .help(problem)
         } else {
             switch row.activity {
             case .starting:
@@ -2369,6 +3037,9 @@ struct ProfileRow: View {
                     Image(systemName: "play.fill").font(.system(size: 9))
                 }
                 .buttonStyle(LumenRingButtonStyle())
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.launch(row.id)))
+                #endif
                 .help(L("profiles.row.launch"))
                 .accessibilityLabel(String(format: L("profiles.row.launchFor"), row.name))
                 .disabled(row.exit == .unreadable)
@@ -2425,6 +3096,7 @@ struct ProfileMenuItems: View {
             Button(L("profiles.row.launch")) { actions.launch(row.id) }
                 .disabled(row.exit == .unreadable)
         case .running:
+            Button(L("profiles.row.showWindow")) { actions.showWindow(row.id) }
             Button(L("profiles.row.newWindow")) { actions.newWindow(row.id) }
             Button(L("profiles.row.stop")) { actions.stop(row.id) }
         case .starting, .sealing:
@@ -2433,6 +3105,12 @@ struct ProfileMenuItems: View {
         Divider()
         if row.isRunning {
             Button(L("profiles.row.library")) { actions.library(row.id) }
+        }
+        Button(L(row.pinRank == nil ? "profiles.row.pin" : "profiles.row.unpin")) {
+            actions.setPinned([row.id], row.pinRank == nil)
+        }
+        if row.issueTitle != nil && row.exit != .unreadable {
+            Button(L("profiles.issue.connection")) { actions.editConnection(row.id) }
         }
         Button(L("profiles.row.edit")) { actions.edit(row.id) }
         Button(L("profiles.row.duplicate")) { actions.duplicate(row.id) }
@@ -2479,6 +3157,13 @@ private struct SelectionMenuItems: View {
             actions.stopSeveral(running)
         }
         .disabled(running.isEmpty)
+        Divider()
+        if rows.contains(where: { $0.pinRank == nil }) {
+            Button(L("profiles.row.pin")) { actions.setPinned(ids, true) }
+        }
+        if rows.contains(where: { $0.pinRank != nil }) {
+            Button(L("profiles.row.unpin")) { actions.setPinned(ids, false) }
+        }
         Divider()
         Button(L("profiles.bulk.warmUp")) { actions.warmUpSeveral(ids) }
         // As the selection's bar has it.
@@ -2531,7 +3216,6 @@ struct ExitLabel: View {
     var note: String?
     /// With no proxy: the country the profile's own connection exits in, when a launch found it.
     var directCountry: String?
-    var checksPrivateRelay = false
     /// The list beside the inspector: where there is no country to say in two letters — no proxy,
     /// a proxy whose country is unknown, settings that cannot be read — the sign alone, with its
     /// words on hover and for VoiceOver.
@@ -2540,7 +3224,7 @@ struct ExitLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             switch exit {
-            case .direct where checksPrivateRelay:
+            case .privateRelay:
                 Image(systemName: "icloud")
                     .frame(width: flagSize)
                     .accessibilityLabel(L("profiles.exit.relayCheck"))
@@ -3146,6 +3830,7 @@ struct GuardNoticeBar: View {
 /// proxy without being told where).
 private struct EmptyProfilesView: View {
     let onNew: () -> Void
+    let onGuide: () -> Void
     var onImport: () -> Void = {}
     /// Nil: the window has no Proxies section.
     var onProxies: (() -> Void)?
@@ -3154,6 +3839,9 @@ private struct EmptyProfilesView: View {
         LumenEmptyState(title: L("profiles.empty.title"), text: L("profiles.empty.subtitle")) {
             VStack(spacing: 0) {
                 Button(action: onNew) { Label(L("profiles.action.new"), systemImage: "plus") }
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.firstProfile))
+                    #endif
                     .buttonStyle(.lumenPrimary)
                 HStack(spacing: 4) {
                     Button(L("profiles.menu.import"), action: onImport)
@@ -3164,8 +3852,11 @@ private struct EmptyProfilesView: View {
                     }
                 }
                 .padding(.top, 10)
-                // No paragraph under the buttons (the owner, 17 November): the title, its line and
-                // the three ways in say it.
+                Button(L("guide.title"), action: onGuide)
+                    .buttonStyle(.lumenGhost)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.guide))
+                    #endif
             }
         }
     }
@@ -3175,14 +3866,19 @@ private struct EmptyProfilesView: View {
 /// was searched for, and one button that shows every profile again.
 private struct NoMatchesView: View {
     let query: String
+    let tag: String?
     let onShowAll: () -> Void
 
     var body: some View {
-        LumenEmptyState(title: L("profiles.noMatches"),
-                        text: query.isEmpty ? L("profiles.noMatches.filter") : String(format: L("profiles.noMatches.query"), query),
+        let emptyTag = query.isEmpty && tag != nil
+        LumenEmptyState(title: L(emptyTag ? "tags.empty" : "profiles.noMatches"),
+                        text: query.isEmpty ? L(emptyTag ? "tags.empty.help" : "profiles.noMatches.filter") : String(format: L("profiles.noMatches.query"), query),
                         small: true) {
             Button(L("profiles.showAll"), action: onShowAll)
                 .buttonStyle(.lumenSecondary)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.resetEmptyTag))
+                #endif
         }
         .accessibilityElement(children: .contain)
     }

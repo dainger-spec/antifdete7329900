@@ -75,8 +75,15 @@ struct ProxyInspectorView: View {
                     fact(L("inspector.exit"), exitText)
                     fact(L("inspector.exitIP"), entry.lastCheck?.isAlive == true ? (entry.lastCheck?.exitIP ?? "—") : "—", // l10n: not text
                          mono: true)
-                    if let latency = entry.lastCheck.flatMap({ $0.isAlive ? $0.latencyMilliseconds : nil }) {
+                    if let latency = entry.lastCheck?.proxyConnectMilliseconds {
                         fact(L("inspector.latency"), String(format: L("proxies.latency"), latency))
+                            .help(L("proxies.tcp.help"))
+                    } else if entry.lastCheck?.isAlive == true && entry.proxy.localRelay == nil {
+                        fact(L("inspector.latency"), L("proxies.tcp.recheck"))
+                    }
+                    if let check = entry.lastCheck, check.isAlive, let duration = check.latencyMilliseconds {
+                        fact(check.diagnosis?.medianLatency == nil ? L("connection.response") : L("proxies.step.latency"),
+                             String(format: L("proxies.latency"), duration))
                     }
                     if let check = entry.lastCheck, check.udpLabel != nil {
                         fact(L("inspector.udp"), ProxyUDPText.help(check))
@@ -369,6 +376,9 @@ struct ProxySelectionInspectorView: View {
                     .buttonStyle(LumenButtonStyle(kind: .ghost, fullWidth: true))
                 Button(L("proxies.menu.delete"), role: .destructive, action: delete)
                     .buttonStyle(LumenButtonStyle(kind: .destructive, fullWidth: true))
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.removeSelectedProxies, action: delete))
+                    #endif
             }
             .padding(.top, 18)
             Spacer(minLength: 0)

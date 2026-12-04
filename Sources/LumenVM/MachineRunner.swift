@@ -4,6 +4,7 @@ import BrowserCore
 import CFNetwork
 import Foundation
 import MachineCover
+import ProjectWindows
 import Network
 import SwiftUI
 import Virtualization
@@ -264,7 +265,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var fileWords: [String: String]?
     private var hasFileFolders = false
     private var checkingFileFolders = false
-    private var sendingFiles = false
+    private var sendingFiles: Progress?
     private var clipboardTask: Task<Void, Never>?
     private var clipboardWindowResignedAt = -Double.infinity
     private var trafficTimer: Timer?
@@ -283,8 +284,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private var canKeepState = false
     /// Virtualization accepts a pause only after start or restore-and-resume completes.
     private var starting = false
-    private enum CloseAfterStart { case sleep, shutDown }
-    private var closeAfterStart: CloseAfterStart?
+    private var closeAfterStart = VMStartupClose()
     /// This start woke the machine: its macOS is the one that was put to sleep.
     private var woken = false
     /// The app's panel of where the machine connects is open (`hosts on`).
@@ -335,6 +335,24 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             if let path = request.libraryDirectory { libraryAccess = try VMMachineAccess(directory: URL(fileURLWithPath: path), shared: true) }
             let base = request.baseDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
             machineAccess = try files.prepareDisk(baseDirectory: base) { VZMacMachineIdentifier().dataRepresentation }
+            startWhenStorageIsReady(deadline: .now() + 5)
+        } catch {
+            fail(error)
+        }
+    }
+
+    private func startWhenStorageIsReady(deadline: DispatchTime) {
+        do {
+            guard try files.storageAvailable() else {
+                guard DispatchTime.now() < deadline else {
+                    HelperIO.fail("macOS is still using this machine’s storage. Try again shortly.", kind: .inUse)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.startWhenStorageIsReady(deadline: deadline)
+                }
+                return
+            }
+            try request.startAnew?.verify(files)
             try VMClipboardTransfer(files: files).discard()
             try prepareGuestFiles(in: files)
             guard let hardwareModel = VZMacHardwareModel(dataRepresentation: try Data(contentsOf: files.hardwareModel)),
@@ -370,7 +388,6 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                     // This machine, as it is made on this Mac, cannot be saved: it starts and
                     // shuts down as a Mac does, and the app says so.
                     HelperIO.log("wake: this machine cannot be saved (\(Self.kind(of: error)))")
-                    if saved != nil { removeSavedState() }
                     saved = nil
                     refusal = .unsupported
                 }
@@ -401,6 +418,15 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.reportHosts() }
                     }
                 case .fullScreen: self.pressGuestFullScreen()
+                case .capturePlacement(let request):
+                    var event = VMHelperEvent(kind: .placement)
+                    event.placementRequest = request
+                    event.placement = self.window?.projectPlacement
+                    HelperIO.emit(event)
+                case .restorePlacement(let placement):
+                    if self.request.fullScreen != true {
+                        self.window?.restoreProjectPlacement(placement, preserveAspect: true)
+                    }
                 }
             }
             trafficTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.reportTraffic() }
@@ -882,7 +908,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     /// The machine is shutting down or going to sleep: a cover that is up stays, and no longer goes.
     private func haltCover() {
-        endClipboardTransfer()
+        endTransfers()
         guard let startCover else { return }
         MainActor.assumeIsolated { startCover.halt() }
     }
@@ -956,55 +982,77 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     // configure() has already prepared these private folders before the window opens.
     // Files can wait there while the guest signs in or creates its Desktop shortcuts.
     private var canAcceptFiles: Bool {
-        request.transfersFiles == true && !sendingFiles && !stopping && !finished
+        request.transfersFiles == true && sendingFiles == nil && !stopping && !finished
     }
 
     private func sendFiles(_ urls: [URL], image: Data? = nil, imageType: NSPasteboard.PasteboardType = .png) {
-        guard canAcceptFiles, let files else { return }
-        sendingFiles = true
-        titleBar?.fileTransferStatus = text("files.pending", "Copying…")
-        titleBar?.fileTransferFeedback = titleBar?.fileTransferStatus
-        let imageName = text("files.image", "Image") + (imageType == .png ? ".png" : ".tiff")
         let count = urls.count + (image == nil ? 0 : 1)
-        // Claim Finder's temporary access while AppKit is still delivering the drop.
+        guard canAcceptFiles, let files, count > 0 else { return }
+        let progress = Progress.discreteProgress(totalUnitCount: Int64(count) * 100)
+        sendingFiles = progress
+        titleBar?.fileTransferFeedback = text("files.pending", "Copying…")
+        titleBar?.cancelFileTransfer = { progress.cancel() }
+        let imageName = text("files.image", "Image") + (imageType == .png ? ".png" : ".tiff")
+        // Keep Finder's temporary access until the retry choice has been handled.
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         Task { @MainActor [weak self] in
-            let failures = await Task.detached(priority: .userInitiated) {
-                defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
-                var failed: [String] = []
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            let display = Task { @MainActor [weak self] in
+                while !Task.isCancelled, let self, self.sendingFiles === progress {
+                    let units = min(progress.completedUnitCount, progress.totalUnitCount - 1)
+                    let detail = progress.isCancelled ? self.text("files.cancelling", "Cancelling…")
+                        : "\(units / 100 + 1)/\(count) · \(units % 100)%"
+                    if self.titleBar?.fileTransferFeedback != detail { self.titleBar?.fileTransferFeedback = detail }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+            let result = await Task.detached(priority: .userInitiated) {
+                var batch = VMFileTransfer.Batch()
                 if let image {
                     let temporary = files.directory.appendingPathComponent(".image-" + UUID().uuidString)
                     defer { try? FileManager.default.removeItem(at: temporary) }
-                    do {
+                    batch.send(temporary, to: files.filesToGuest, name: imageName, progress: progress) {
                         try image.write(to: temporary, options: .withoutOverwriting)
-                        try VMFileTransfer.copy(temporary, to: files.filesToGuest, name: imageName, fromGuest: false)
-                    } catch { failed.append(imageName + " — " + error.localizedDescription) }
+                    }
                 }
                 for url in urls {
-                    do { try VMFileTransfer.copy(url, to: files.filesToGuest, name: url.lastPathComponent, fromGuest: false) }
-                    catch { failed.append(url.lastPathComponent + " — " + error.localizedDescription) }
+                    guard !progress.isCancelled else { break }
+                    batch.send(url, to: files.filesToGuest, name: url.lastPathComponent, progress: progress)
                 }
-                return failed
+                return batch
             }.value
-            guard let self else { return }
-            self.sendingFiles = false
-            let sent = String(format: self.text("files.sent", "Sent to VM: %ld"), count - failures.count)
-            self.titleBar?.fileTransferStatus = sent
+            display.cancel()
+            guard let self, self.sendingFiles === progress else { return }
+            self.titleBar?.cancelFileTransfer = nil
+            let cancelled = progress.isCancelled && result.sent < count
+            let format = cancelled ? self.text("files.cancelled", "Cancelled. Sent %ld")
+                : self.text("files.sent", "Sent to VM: %ld")
+            let sent = String(format: format, result.sent)
             self.titleBar?.fileTransferFeedback = sent
-            let titleBar = self.titleBar
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if titleBar?.fileTransferFeedback == sent { titleBar?.fileTransferFeedback = nil }
-            }
-            if !failures.isEmpty, let window = self.window {
+            var retry = false
+            if !cancelled, !result.errors.isEmpty, !self.stopping, !self.finished, let window = self.window {
                 let alert = NSAlert()
                 alert.messageText = self.text("files.failed", "Couldn’t copy files")
-                alert.informativeText = failures.joined(separator: ", ")
-                await alert.beginSheetModal(for: window)
+                alert.informativeText = result.errors.joined(separator: "\n")
+                alert.addButton(withTitle: self.text("files.retry", "Retry failed files"))
+                alert.addButton(withTitle: self.text("files.close", "Close")).keyEquivalent = "\u{1b}"
+                retry = await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+            }
+            self.sendingFiles = nil
+            if retry, !progress.isCancelled {
+                let offset = image == nil ? 0 : 1
+                let failed = urls.enumerated().compactMap { result.failed.contains($0.offset + offset) ? $0.element : nil }
+                self.sendFiles(failed, image: result.failed.contains(0) ? image : nil, imageType: imageType)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.sendingFiles == nil, self.titleBar?.fileTransferFeedback == sent else { return }
+                self.titleBar?.fileTransferFeedback = nil
             }
         }
     }
 
-    private func endClipboardTransfer() {
+    private func endTransfers() {
+        sendingFiles?.cancel()
         if let window = window as? MachineFileDropWindow {
             window.preparePaste = nil
             window.finishPaste(deliver: false)
@@ -1063,7 +1111,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                                 let written = (try? files.status.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                                 return (try? VMGuestStatus.read(from: files.status).get())?.asOf(start: start, written: written)
                             }.value
-                            guard !Task.isCancelled, self.machine?.state == .running else { return }
+                            guard !Task.isCancelled, !self.stopping, !self.finished else { return }
+                            guard self.machine?.state == .running else { continue }
                             if status?.stage == .ready, status?.readyRevision == revision { toolsVersion = status?.toolsVersion }
                         }
                         if let version = toolsVersion, version >= VMGuestTools.clipboardImportFrom {
@@ -1075,7 +1124,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                             try sync.retireOffer(for: change, now: now)
                             let macChanged = sync.needsText(at: change)
                             let guestText = guestMaySend ? await Task.detached { transfer.takeGuestCopy(session: session) }.value : nil
-                            guard !Task.isCancelled, self.machine?.state == .running else { return }
+                            guard !Task.isCancelled, !self.stopping, !self.finished else { return }
+                            guard self.machine?.state == .running else { continue }
                             if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
                                 self.titleBar?.clipboardStatus = self.text("clipboardDenied", "Allow clipboard access in macOS settings")
                                 delay = 1000
@@ -1106,6 +1156,11 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                         self.titleBar?.clipboardStatus = self.text("clipboardFailed", "Clipboard sync temporarily unavailable")
                         delay = 1000
                     }
+                } else if sync.pendingID != nil {
+                    // A transient pause can outlast the offer. Retire it on time
+                    // and leave the worker alive for the next running interval.
+                    do { try sync.retireOffer(for: board.changeCount, now: ProcessInfo.processInfo.systemUptime) }
+                    catch { delay = 1000 }
                 }
                 do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
             }
@@ -1277,27 +1332,21 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
 
     private var wokeURL: URL { files.share.appendingPathComponent(VMGuestSettings.wokeFileName) }
 
-    private func removeSavedState() {
-        for url in [files.state, files.stateInfo] { try? FileManager.default.removeItem(at: url) }
-    }
-
     /// The saved state this start may wake the machine from, or why the one that was there is
-    /// not used — it is then removed here.
+    /// not used. Keep it intact until configuration and launch checks succeed.
     private func savedState() -> (state: VMSavedState?, refusal: VMWakeRefusal?) {
+        guard request.startAnew == nil else { return (nil, nil) }
         let manager = FileManager.default
         guard manager.fileExists(atPath: files.state.path) || manager.fileExists(atPath: files.stateInfo.path) else { return (nil, nil) }
         guard request.keepsState == true else {
             // Instant wake is off for this machine now: it starts as a Mac does.
-            removeSavedState()
             return (nil, nil)
         }
         guard manager.fileExists(atPath: files.state.path), let info = VMSavedState.read(from: files.stateInfo) else {
-            removeSavedState()
             return (nil, .stale)
         }
         if let refusal = info.refusal(stamp: request.stateStamp, disk: files.disk) {
             HelperIO.log("wake: the saved state is not used (\(refusal.rawValue))")
-            removeSavedState()
             return (nil, refusal)
         }
         return (info, nil)
@@ -1307,6 +1356,8 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         starting = true
         startedAt = Date()
         putUpCover(woken: false)
+        do { try files.invalidateBeforeRunning(confirmed: request.startAnew) }
+        catch { fail(error) }
         machine.start { result in
             DispatchQueue.main.async {
                 switch result {
@@ -1318,24 +1369,22 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         }
     }
 
-    /// Brings the machine back as it was put to sleep. The state is removed before the machine
-    /// runs again, taken or not: from that moment its disk goes on, and the state is no longer
-    /// its own. A state the framework does not take is no reason not to start: the machine then
-    /// starts anew, as after a Mac lost power.
-    ///
-    /// Closed while this goes on (`closeAfterStart`): put to sleep again once it is awake. A state
-    /// the framework did not take leaves nothing to keep, and a machine that never ran is not
-    /// started only to be closed.
+    /// Invalidate the saved state before the guest can write to its disk again.
+    /// A rejected restore leaves the guest stopped. A pending close can then keep
+    /// a matching state without starting the guest just to close it.
     private func wake(_ machine: VZVirtualMachine) {
         starting = true
         machine.restoreMachineStateFrom(url: files.state) { error in
             DispatchQueue.main.async {
-                self.removeSavedState()
                 if let error {
                     HelperIO.log("wake: the saved state was not taken (\(Self.kind(of: error)))")
-                    if self.closeAfterStart != nil { self.finish() }
+                    if let event = self.closeAfterStart.rejectedWake(files: self.files, stamp: self.request.stateStamp) {
+                        self.finish(event)
+                    }
                     return self.start(machine, notWoken: .failed)
                 }
+                do { try self.files.invalidateBeforeRunning() }
+                catch { self.fail(error) }
                 machine.resume { result in
                     DispatchQueue.main.async {
                         switch result {
@@ -1355,9 +1404,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     private func didStart(notWoken refusal: VMWakeRefusal?) {
         starting = false
         HelperIO.emit(VMHelperEvent(kind: .started, woke: woken ? true : nil, notWoken: refusal?.rawValue))
-        let close = closeAfterStart
-        closeAfterStart = nil
-        switch close {
+        switch closeAfterStart.take() {
         case .sleep: sleep()
         case .shutDown: shutDown(asking: false)
         case nil: startClipboardSync()
@@ -1419,28 +1466,31 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         return said.asOf(start: woken ? nil : startedAt, written: written).waitsForTheNextStart
     }
 
-    /// Lock and Quit give the helper 75 seconds in total. Leave time for the save after launch.
+    /// Leave time to start saving within the ordinary 75-second shutdown deadline.
     private static let startPatience: TimeInterval = 45
 
-    private func deferCloseWhileStarting(_ action: CloseAfterStart) -> Bool {
+    private func deferCloseWhileStarting(_ action: VMStartupClose.Action) -> Bool {
         guard starting else { return false }
-        let first = closeAfterStart == nil
-        // Lock, EOF, or another window-close may follow an explicit shutdown.
-        if closeAfterStart != .shutDown { closeAfterStart = action }
-        let status = closeAfterStart == .sleep ? text("sleeping", "saving…") : text("stopping", "shutting down…")
+        let first = closeAfterStart.request(action)
+        let status = closeAfterStart.pending == .sleep ? text("sleeping", "saving…") : text("stopping", "shutting down…")
         window?.title = request.windowTitle + " — " + status
         titleBar?.status = status
         if first {
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.startPatience) { [weak self] in
                 guard let self, self.starting, !self.finished else { return }
                 HelperIO.log("close: startup did not finish in time")
-                if self.closeAfterStart == .sleep, !self.files.hasSavedState {
+                if self.closeAfterStart.pending == .sleep, !self.files.hasSavedState {
                     HelperIO.emit(VMHelperEvent(kind: .notKept))
                 }
                 self.finish()
             }
         }
         return true
+    }
+
+    private func availableSaveBytes() -> Int64? {
+        let values = try? FileManager.default.attributesOfFileSystem(forPath: files.directory.path)
+        return (values?[.systemFreeSize] as? NSNumber)?.int64Value
     }
 
     /// Pauses the running guest and saves its memory beside the disk. If the save fails,
@@ -1457,9 +1507,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             guard let self, !self.finished else { return }
             // Said to the app at once: the row then says the machine is shutting down, not being
             // saved, and afterwards why it was not kept — a full disk above all.
-            HelperIO.emit(VMHelperEvent(kind: .notKept, message: error.map { ($0 as NSError).localizedDescription },
-                                        failure: error.flatMap { VMFailureKind.of($0) }?.rawValue))
-            self.removeSavedState()
+            // Check the volume holding the state before discarding a partial save.
+            HelperIO.emit(.unsavedState(error, available: self.availableSaveBytes()))
+            self.files.discardSavedState()
             self.canKeepState = false
             self.stopping = false
             guard machine.state == .paused, machine.canResume else { return self.shutDown(asking: false) }
@@ -1469,7 +1519,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         machine.pause { result in
             DispatchQueue.main.async {
                 if case .failure(let error) = result { return giveUp(Self.kind(of: error), error) }
-                self.removeSavedState()
+                self.files.discardSavedState()
                 machine.saveMachineStateTo(url: self.files.state) { error in
                     DispatchQueue.main.async {
                         if let error { return giveUp(Self.kind(of: error), error) }
@@ -1486,7 +1536,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// without that note the state is not kept.
     private func finishAsleep() -> Never {
         keepWindowPlacement()
-        endClipboardTransfer()
+        endTransfers()
         finished = true
         trafficTimer?.invalidate()
         network?.stop()
@@ -1506,7 +1556,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         if !asleep {
             // A state without its note is nobody's: removed — and said, so that the machine's next
             // start, an ordinary one, is not a surprise.
-            removeSavedState()
+            files.discardSavedState()
             let why = problem.map { Self.kind(of: $0) } ?? "nothing to write it from"
             HelperIO.log("sleep: the saved state's note was not written (\(why)); the state is not kept")
             HelperIO.emit(VMHelperEvent(kind: .notKept, message: problem.map { ($0 as NSError).localizedDescription },
@@ -1650,9 +1700,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         return wayOut.map { !$0.works } ?? false
     }
 
-    private func finish() -> Never {
+    private func finish(_ event: VMHelperEvent = VMHelperEvent(kind: .stopped)) -> Never {
         keepWindowPlacement()
-        endClipboardTransfer()
+        endTransfers()
         finished = true
         trafficTimer?.invalidate()
         latencyPolling?.setVisible(false)
@@ -1661,12 +1711,12 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
         try? VMShareFile.removeEntry(shutdownRequestURL)
         screenSleepCheck?.cancel()
         try? VMShareFile.removeEntry(files.screenSleep)
-        HelperIO.emit(VMHelperEvent(kind: .stopped))
+        HelperIO.emit(event)
         exit(0)
     }
 
     private func fail(_ error: Error) -> Never {
-        endClipboardTransfer()
+        endTransfers()
         finished = true
         network?.stop()
         HelperIO.fail(error)

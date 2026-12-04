@@ -496,6 +496,41 @@ final class SelfTest {
             }
         }
         await group("VM cancelled launch") { try await cancelledVMStart() }
+        await group("VM restart protection") {
+            let name = "VM restart: failed checks keep the saved state and a replacement needs fresh confirmation"
+            guard VMCenter.availability == .available else {
+                skip(name, "needs the VM helper on a physical Apple Silicon Mac", .machine)
+                return
+            }
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-restart-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
+            let library = VMLibrary(vaultDirectory: root)
+            let profile = VMProfile(name: "Restart", proxy: nil, localeFollowsConnection: false)
+            try VMProfiles(profiles: [profile]).save(to: vault)
+            let files = library.machine(for: profile.id)
+            try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
+            let kept = [files.disk, files.auxiliaryStorage, files.hardwareModel, files.machineIdentifier, files.state, files.stateInfo]
+            for file in kept { try Data(file.lastPathComponent.utf8).write(to: file) }
+            let center = VMCenter(vault: vault, library: library) { _ in }
+            guard let confirmed = center.stateForConfirmation(profile.id) else { check(name, false); return }
+            center.isAllowed = { false }
+            center.startAnewBecauseThePersonAsked(profile.id, confirmed: confirmed)
+            let refused = center.problems[profile.id] == .keyed("vm.error.notInPlan") && files.hasSavedState
+            center.isAllowed = { true }
+            try Data("newer".utf8).write(to: files.stateInfo, options: .atomic)
+            center.startAnewBecauseThePersonAsked(profile.id, confirmed: confirmed)
+            let changed = await waitUntil(timeout: 12) {
+                center.problems[profile.id] == .keyed("vm.failure.stateChanged") && !center.hasRunning
+            }
+            guard let newer = center.stateForConfirmation(profile.id) else { check(name, false); return }
+            // The deliberately invalid model fails helper preparation before any guest can boot.
+            center.startAnewBecauseThePersonAsked(profile.id, confirmed: newer)
+            let failed = await waitUntil(timeout: 12) { center.problems[profile.id] != nil && !center.hasRunning }
+            let intact = kept.allSatisfy { (try? Data(contentsOf: $0)) == Data(($0 == files.stateInfo ? "newer" : $0.lastPathComponent).utf8) }
+            check(name, refused && changed && failed && intact,
+                  "refused \(refused), changed \(changed), preparation failed \(failed), intact \(intact)")
+        }
         await group("VM ownership") {
             let name = "VM ownership: a refused launch and removal preserve the other process's files and profile"
             guard VMCenter.availability == .available else {
@@ -521,12 +556,12 @@ final class SelfTest {
             center.start(profile.id)
             let ended = await waitUntil(timeout: 12) { center.problems[profile.id] != nil && !center.hasRunning }
             let refusedLaunch = center.problems[profile.id] == .keyed("vm.failure.inUse")
-            center.startAnewBecauseThePersonAsked(profile.id)
+            let refusedRestart = center.stateForConfirmation(profile.id) == nil
             var refusedDeletion = false, refusedLibraryRemoval = false
             do { try center.deleteMachineBecauseThePersonAsked(profile.id) } catch VMCenter.Refusal.machineRunning { refusedDeletion = true }
             do { try center.deleteEverythingBecauseThePersonAsked() } catch VMCenter.Refusal.busy { refusedLibraryRemoval = true }
             let savedList = try VMProfiles.load(from: vault)
-            check(name, ended && refusedLaunch && refusedDeletion && refusedLibraryRemoval &&
+            check(name, ended && refusedLaunch && refusedRestart && refusedDeletion && refusedLibraryRemoval &&
                   center.list.profile(profile.id) != nil && savedList.profile(profile.id) != nil &&
                   kept.allSatisfy { (try? Data(contentsOf: $0)) == Data($0.lastPathComponent.utf8) },
                   "launch refused \(refusedLaunch), deletion refused \(refusedDeletion), library removal refused \(refusedLibraryRemoval)")
@@ -4866,6 +4901,7 @@ final class SelfTest {
                   && VMCenter.failureText(kind: nil, message: nil) == .keyed("vm.error.unknown")
                   && VMCenter.notKeptText(kind: .noRoom, message: "x") == .keyed("vm.row.notKept.noRoom", action: .storage)
                   && VMCenter.notKeptText(kind: nil, message: nil) == .keyed("vm.row.notKept")
+                  && VMCenter.notKeptText(kind: nil, message: "I/O", lowSpace: true) == .keyed("vm.row.notKept.lowSpace", action: .storage)
                   && VMCenter.roomText(of: VMStartRoom.Problem.full(needed: 2 << 30, free: 1 << 30)).text.contains(VMText.bytes(Int64(1) << 30)),
               wordless.isEmpty ? String(describing: full) : wordless.joined(separator: ", "))
     }
@@ -5117,6 +5153,43 @@ final class SelfTest {
         let byDirect: Bool = ProfilesScreen.matches(row, L("profiles.exit.direct")) && !ProfilesScreen.matches(german, L("profiles.exit.direct"))
         check("profiles: the search finds a profile by its proxy's address, by the country it exits in, and the ones that connect directly",
               byProxy && byCountry && byDirect, "proxy \(byProxy), country \(byCountry), direct \(byDirect)")
+        var relay = other
+        relay.exit = .privateRelay
+        relay.directCountry = "DE"
+        var unreadable = other
+        unreadable.exit = .unreadable
+        let connections = [row, german, relay, unreadable]
+        check("profiles: direct, proxy and iPR are distinct, and an unreadable profile belongs to none",
+              connections.filter(ProfileFilter.direct.includes).map(\.id) == [row.id]
+                && connections.filter(ProfileFilter.proxied.includes).map(\.id) == [german.id]
+                && connections.filter(ProfileFilter.privateRelay.includes).count == 1
+                && ProfileFilter.privateRelay.includes(relay)
+                && ProfilesScreen.matches(relay, "ipr") && !ProfilesScreen.matches(relay, "DE")
+                && !ProfilesScreen.matches(relay, L("profiles.exit.direct")),
+              "iPR search terms \(relay.exitSearchTexts)")
+        // A partial exchange, an active hold and an expired one must never look like full success.
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let until = now.addingTimeInterval(60)
+        var partial = DeviceSettings.SyncStatus(date: now, error: "")
+        partial.error = nil
+        partial.deferred = 2
+        partial.overQuota = 1
+        let settings = DeviceSettings(syncTarget: .account, lastSync: partial)
+        let partialLine = SyncLine(settings: settings, syncing: false)
+        let held = DeviceSettings.SyncStatus(date: now, error: "old hold", heldUntil: until)
+        let pause = SyncLine(settings: DeviceSettings(syncTarget: .account, lastSync: held), syncing: false)
+        check("sync: partial, busy, paused and retry states agree in the sidebar and settings",
+              partialLine == .attention(.quota) && partialLine.needsAttention
+                && SyncLine(settings: settings, syncing: true) == .syncing
+                && pause.isHeld(at: now) && !pause.isHeld(at: until)
+                && pause.title(at: now) != pause.title(at: until)
+                && SyncSettingsView.statusText(held, at: until).contains(L("sync.status.resumed")),
+              partialLine.title(at: now))
+        let downloading = AppModel.downloadText(.init(received: 500, total: 1_000, bytesPerSecond: 100))
+        let waiting = AppModel.downloadText(.init(received: 500, total: 1_000, phase: .stalled))
+        check("updates: speed appears during transfer and disappears while waiting for bytes",
+              downloading.contains("100") && !waiting.contains("100") && waiting.contains(L("updates.progress.waiting")),
+              downloading + " / " + waiting)
         // The sidebar's "Proxy not working", and the list's order.
         let failingShown: Bool = ProfileFilter.proxyFailing.includes(german) && !ProfileFilter.proxyFailing.includes(row)
         let byName: [String] = ProfileListOrder.name.sorted([german, row, other], name: { $0.name }, lastUsed: { $0.lastUsed }).map { $0.name }
@@ -8591,7 +8664,7 @@ final class SelfTest {
         // What a restore can stop in, as the screen says it.
         let problems: [VaultRestore.Problem] = [
             .noVaultThere, .newerApp(what: "x.bin"), .notThisVault, .wrongPassword, .vaultHere, .filesInTheWay(["index.bin"]),
-            .notEnoughSpace(free: 1, needed: 2), .diskFull, .changedMeanwhile, .stopped,
+            .notEnoughSpace(free: 1, needed: 2), .diskFull, .changedMeanwhile, .damagedStaging, .movePending, .stopped,
         ]
         let states: [AccountVaults.State] = [
             .noVaults, .notInPlan, .onHold(until: Date()), .onHold(until: nil), .accountDisabled, .signedOut,

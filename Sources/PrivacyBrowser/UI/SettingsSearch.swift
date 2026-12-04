@@ -181,6 +181,9 @@ struct FoundSettingMark: ViewModifier {
                 .background(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous)
                     .fill(Theme.rowSelected)
                     .padding(.horizontal, -12))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.settingMatch(title)))
+                #endif
                 .id(Self.anchor)
                 .accessibilityAddTraits(.isSelected)
         } else {

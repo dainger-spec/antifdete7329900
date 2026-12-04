@@ -32,7 +32,7 @@
 # link left in its place is replaced, not followed. What it keeps for itself is in a folder of
 # root's (/Library/Application Support/Lumen), not in /Users/Shared.
 
-TOOLS_VERSION=20
+TOOLS_VERSION=21
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -846,6 +846,43 @@ function run(args) {
 LUMEN_CLIPBOARD_JS
 }
 
+# One short sample on request from the inspector. Run in a separate process
+# so the one-second CPU interval never delays shutdown or clipboard updates.
+# No process names, file names or command lines are collected. The request is
+# an opaque correlation ID, never a command or a path.
+sample_usage() {
+  export LC_ALL=C
+  sample_id="$(as_user /usr/bin/head -c 33 "$share/lumen-usage-request" 2>/dev/null)"
+  /bin/rm -f "$share/lumen-usage-request" 2>/dev/null
+  [ "${#sample_id}" -eq 32 ] || return 0
+  case "$sample_id" in *[!A-F0-9]*) return 0 ;; esac
+  # iostat reports the average since boot first. Only the second line of
+  # numbers describes this interval. The idle column is for all vCPUs.
+  cpu="$(/usr/sbin/iostat -C -n 0 -c 2 -w 1 2>/dev/null | /usr/bin/awk '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { n++; idle=$3 }
+    END { if (n == 2 && idle <= 100) print 100-idle }')"
+  [ -n "$cpu" ] || return 0
+  # Report the three page counts separately. They do not equal the host
+  # process footprint or macOS Activity Monitor’s total memory used.
+  memory="$(/usr/bin/vm_stat 2>/dev/null | /usr/bin/awk '
+    /page size of [0-9]+ bytes/ { size=$(NF-1) }
+    /^Pages active:/ { active=$NF }
+    /^Pages wired down:/ { wired=$NF }
+    /^Pages occupied by compressor:/ { compressed=$NF }
+    END {
+      if (size !~ /^[0-9]+$/ || active !~ /^[0-9]+[.]?$/ ||
+          wired !~ /^[0-9]+[.]?$/ || compressed !~ /^[0-9]+[.]?$/) exit
+      printf "%.0f %.0f %.0f", size*active, size*wired, size*compressed
+    }')"
+  [ -n "$memory" ] || return 0
+  sample_file="$(/usr/bin/mktemp "$share/.lumen-usage.XXXXXX" 2>/dev/null)" || return 0
+  if printf '%s %s %s\n' "$sample_id" "$cpu" "$memory" > "$sample_file"; then
+    put "$sample_file" "$share/lumen-usage" 2>/dev/null && return 0
+  fi
+  /bin/rm -f "$sample_file" 2>/dev/null
+}
+
+usage_worker=""
 clipboard_watcher=""
 write_status ""
 ticks=0
@@ -897,6 +934,11 @@ while :; do
   else
     screen_asked=0
     [ "$screen_asleep" = 0 ] || wake_screen
+  fi
+  if [ "$user_done" = 1 ] && [ -n "$share" ] && [ -f "$share/lumen-usage-request" ] && [ ! -L "$share/lumen-usage-request" ] &&
+     { [ -z "$usage_worker" ] || ! kill -0 "$usage_worker" 2>/dev/null; }; then
+    sample_usage >/dev/null 2>&1 &
+    usage_worker=$!
   fi
   if [ "$clipboard_import" = 1 ] && [ "$user_done" = 1 ] && [ -n "$share" ]; then
     if [ "$clipboard_sync" = 1 ] && { [ -z "$clipboard_watcher" ] || ! kill -0 "$clipboard_watcher" 2>/dev/null; }; then

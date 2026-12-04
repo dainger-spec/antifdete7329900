@@ -92,6 +92,8 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
     /// request (`stateStamp`) and this very disk wakes it instead of starting its macOS. Nil or
     /// false: a state found is removed, and the machine starts and shuts down as a Mac does.
     public var keepsState: Bool?
+    /// Only for an explicitly confirmed cold start. Never part of the next saved state.
+    public var startAnew: VMConfirmedState?
     /// What a saved state must have been saved for to be woken by this request: the machine's
     /// hardware and the settings its macOS was started with. Anything of them changed — more
     /// memory, another language — and the machine starts anew, so that the change takes.
@@ -200,7 +202,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
                            udp: VMUDPRoute? = nil) -> VMHelperRequest {
         var request = VMHelperRequest(mode: .run, machineDirectory: library.machineDirectory(for: profile.id).path,
                                       baseDirectory: library.baseDirectory.path,
-                                      cores: min(profile.cores ?? VMRequirements.coresWanted, VMRequirements.cores(hostCores: hostCores)),
+                                      cores: VMResources(profile: profile, hostCores: hostCores).cores,
                                       memoryBytes: Int64(profile.memoryGB) * VMRequirements.gibibyte,
                                       display: Display(profile.display), macAddress: profile.macAddress,
                                       network: profile.proxy == nil ? .direct : .proxy, proxy: profile.proxy,
@@ -248,7 +250,7 @@ public struct VMHelperRequest: Codable, Equatable, Sendable {
 /// One thing the helper says: a line of JSON on its standard output.
 public struct VMHelperEvent: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case catalog, progress, installed, started, traffic, stopped, failed
+        case catalog, progress, installed, started, traffic, stopped, failed, placement
         /// Where the machine connects (`hosts`): said every few seconds while the app asks for
         /// it (`hosts on`).
         case hosts
@@ -310,12 +312,14 @@ public struct VMHelperEvent: Codable, Equatable, Sendable {
     public var failure: String?
     /// `started`: the machine was woken from a saved state — it is as it was closed.
     public var woke: Bool?
-    /// `started`: a saved state was there and was not used — `VMWakeRefusal`'s raw value.
+    /// `started`, or `stopped` after a rejected wake while closing: a saved state was not used — `VMWakeRefusal`'s raw value.
     public var notWoken: String?
-    /// `stopped`: the machine was put to sleep — its state is saved for its next start.
+    /// `stopped`: a saved state remains for the next start to try.
     public var asleep: Bool?
     /// `hosts`: where the machine connects, the host seen last first.
     public var hosts: [Host]?
+    public var placementRequest: UUID?
+    public var placement: ProjectWindow?
 
     public init(kind: Kind, image: VMRestoreImage? = nil, fraction: Double? = nil, bytesUp: UInt64? = nil,
                 bytesDown: UInt64? = nil, connections: Int? = nil, trouble: String? = nil, troubleDetail: String? = nil,
@@ -336,6 +340,22 @@ public struct VMHelperEvent: Codable, Equatable, Sendable {
         self.asleep = asleep
         self.hosts = hosts
         self.failure = failure
+    }
+
+    /// A failed save can return only a generic I/O error. Report observed
+    /// low space separately so it never becomes a diagnosis of that error.
+    public private(set) var lowSpaceAtSave: Bool?
+
+    public static func unsavedState(_ error: Error?, available: @autoclosure () -> Int64?) -> Self {
+        let kind = error.flatMap { VMFailureKind.of($0) }
+        var event = Self(kind: .notKept, message: error.map { ($0 as NSError).localizedDescription },
+                         failure: kind?.rawValue)
+        if kind == nil, let error,
+           VMFailureKind.causes(of: error).contains(where: { $0.domain == VMFailureKind.virtualizationDomain && $0.code == 11 }),
+           let free = available(), free >= 0, free < VMStartRoom.floorBytes {
+            event.lowSpaceAtSave = true
+        }
+        return event
     }
 
     /// The kind of a `failed` or `notKept` event's reason; nil when it names none the app knows.
@@ -410,6 +430,8 @@ public enum VMHelperCommand: Equatable, Sendable {
     case block(String)
     /// Put the guest's front window full screen (the key a person would press for it).
     case fullScreen
+    case capturePlacement(UUID)
+    case restorePlacement(ProjectWindow)
 
     /// The line the helper reads.
     public var line: String {
@@ -420,6 +442,10 @@ public enum VMHelperCommand: Equatable, Sendable {
         case .hosts(let on): return on ? "hosts on" : "hosts off"
         case .block(let name): return "block " + name
         case .fullScreen: return "fullscreen"
+        case .capturePlacement(let id): return "capture " + id.uuidString
+        case .restorePlacement(let placement):
+            guard let data = try? JSONEncoder().encode(placement) else { return "" }
+            return "place " + data.base64EncodedString()
         }
     }
 
@@ -432,6 +458,13 @@ public enum VMHelperCommand: Equatable, Sendable {
         case ("shutdown", 1): self = .shutdown
         case ("kill", 1): self = .kill
         case ("fullscreen", 1): self = .fullScreen
+        case ("capture", 2):
+            guard let id = UUID(uuidString: words[1]) else { return nil }
+            self = .capturePlacement(id)
+        case ("place", 2):
+            guard words[1].count < 2048, let data = Data(base64Encoded: words[1]),
+                  let placement = try? JSONDecoder().decode(ProjectWindow.self, from: data) else { return nil }
+            self = .restorePlacement(placement)
         case ("hosts", 2) where words[1] == "on" || words[1] == "off": self = .hosts(words[1] == "on")
         case ("block", 2):
             guard let name = VMProfile.blockedHost(words[1]), name == words[1] else { return nil }

@@ -9,6 +9,7 @@ public final class MachineTitleBarModel: ObservableObject {
     public let name: String
     @Published public var clipboardStatus: String?
     public var showReceivedFiles: (() -> Void)?
+    @Published public var cancelFileTransfer: (() -> Void)?
     @Published public var fileTransferFeedback: String?
     @Published public var fileTransferStatus: String?
     public let bar: VMHelperRequest.WindowBar
@@ -81,14 +82,17 @@ public struct MachineTitleBar: View {
             }
             if let receive = model.showReceivedFiles {
                 Menu {
-                    if let status = model.fileTransferStatus { Text(verbatim: status) }
+                    if let status = model.fileTransferFeedback ?? model.fileTransferStatus { Text(verbatim: status) }
+                    if let cancel = model.cancelFileTransfer {
+                        Button(model.text("files.cancel", "Cancel transfer"), action: cancel)
+                    }
                     Button(model.text("files.files", "File transfer"), action: receive)
                 } label: {
                     Image(systemName: "arrow.up.arrow.down.circle").frame(width: 22, height: 20)
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel(model.text("files.files", "File transfer"))
-                .help(model.fileTransferStatus ?? model.text("files.ready", "Drag a file into the VM window"))
+                .help(model.fileTransferFeedback ?? model.fileTransferStatus ?? model.text("files.ready", "Drag a file into the VM window"))
             }
             if let status = model.clipboardStatus {
                 Image(systemName: "clipboard")

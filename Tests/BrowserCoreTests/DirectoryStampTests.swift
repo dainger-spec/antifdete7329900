@@ -23,6 +23,45 @@ final class DirectoryStampTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testInterruptedRemovalRequiresAllSurvivorsAndAnAuthenticatedEnd() throws {
+        let archive = root.appendingPathComponent("snapshot")
+        let roots = try makeTree().filter { $0.key != "missing" }
+        let large = data.appendingPathComponent("large")
+        let bytes = Data(repeating: 71, count: 2 * EncryptedDirectoryArchive.defaultChunkSize + 3)
+        try bytes.write(to: large)
+        try EncryptedDirectoryArchive.seal(roots: roots, to: archive, key: key)
+        func matches() throws -> Bool {
+            try EncryptedDirectoryArchive.containsResidue(["data": data], in: archive, key: key)
+        }
+        XCTAssertTrue(try EncryptedDirectoryArchive.containsResidue(roots, in: archive, key: key))
+        try FileManager.default.removeItem(at: cache)
+        try FileManager.default.removeItem(at: data.appendingPathComponent("IndexedDB"))
+        XCTAssertTrue(try matches())
+        var changed = bytes
+        changed[changed.count - 1] ^= 1
+        try changed.write(to: large)
+        XCTAssertFalse(try matches(), "Same size, different last block")
+        try bytes.dropLast().write(to: large)
+        XCTAssertFalse(try matches())
+        try bytes.write(to: large)
+        let extra = data.appendingPathComponent("extra")
+        try Data().write(to: extra)
+        XCTAssertFalse(try matches())
+        try FileManager.default.removeItem(at: extra)
+        try FileManager.default.createSymbolicLink(at: extra, withDestinationURL: large)
+        XCTAssertFalse(try matches())
+        try FileManager.default.removeItem(at: extra)
+        try FileManager.default.removeItem(at: large)
+        try FileManager.default.createDirectory(at: large, withIntermediateDirectories: false)
+        XCTAssertFalse(try matches(), "A directory replaced an archived file")
+        try FileManager.default.removeItem(at: large)
+        XCTAssertTrue(try matches())
+        let intact = try Data(contentsOf: archive)
+        try intact.dropLast().write(to: archive)
+        XCTAssertThrowsError(try matches(), "Even a matching subset needs the authenticated end")
+        XCTAssertThrowsError(try EncryptedDirectoryArchive.containsResidue([:], in: archive, key: key))
+    }
+
     private var data: URL { root.appendingPathComponent("src-data") }
     private var cache: URL { root.appendingPathComponent("src-cache") }
     private var cookies: URL { data.appendingPathComponent("Cookies.binarycookies") }

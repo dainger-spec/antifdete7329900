@@ -8,7 +8,7 @@ import UpdateProgress
 /// App-level state: vault lock state, profile list, and the profile manager.
 @MainActor
 final class AppModel: ObservableObject {
-    enum Phase { case setup, locked, unlocked }
+    enum Phase { case recovering, setup, locked, unlocked }
 
     @Published private(set) var phase: Phase
     @Published private(set) var profiles: [ProfileSummary] = []
@@ -17,9 +17,22 @@ final class AppModel: ObservableObject {
     /// Each profile's details, kept while its stored settings are the same file
     /// (`profileDetails(of:)`); emptied at Lock.
     private let profileDetailsCache = ProfileSettingsCache<ProfileDetails>()
+    @Published private(set) var moveRecoveryError: String?
     @Published private(set) var isWorking = false
-    /// A sync is running: launches wait for it (it replaces the profiles' files on disk).
-    private var isSyncing = false
+    // A → B → A starts a new visit to A. Neither the previous result nor its
+    // alerts belong to this visit. Renewing a moved folder bookmark stays on A.
+    private struct SyncSelection: Equatable {
+        let visit: UUID
+        let connection: UUID?
+    }
+    private var syncVisit = UUID()
+    private var syncSelection: SyncSelection {
+        SyncSelection(visit: syncVisit, connection: syncTarget == .account ? license.syncConnectionID : nil)
+    }
+    // Launches wait even for an old exchange while it finishes local writes.
+    @Published private var runningSync: SyncSelection?
+    private var isSyncing: Bool { runningSync != nil }
+    var isFinishingPreviousSync: Bool { isSyncing && runningSync != syncSelection }
     @Published var errorMessage: String? {
         didSet { if errorMessage == nil { errorTitle = nil } }
     }
@@ -42,7 +55,16 @@ final class AppModel: ObservableObject {
     /// Profiles that were started with a proxy that does not work, and what the probe found
     /// (`ProfileManager.onProxyProblem`): the Profiles window says it in words, with Check.
     @Published var proxyProblems: [ProxyProblem] = []
-    /// The tags' colours (`labels.bin`): the vault's, for every view that shows tags.
+    @Published var tagBatch: ProfileTagBatch?
+    struct RenamedTag: Equatable {
+        let id: UUID
+        let source: String
+        let target: String
+    }
+    @Published private(set) var renamedTag: RenamedTag?
+    @Published var tagProgress: TagProgress?
+    var canChangeTags: Bool { phase == .unlocked && lockTask == nil && repository != nil }
+    /// The vault's tag colours for every view.
     @Published private(set) var tagColors = TagColors()
     /// `labels.bin` is a newer version's: shown as none, and no choice is written over it.
     private var tagColorsRefused = false
@@ -80,7 +102,11 @@ final class AppModel: ObservableObject {
     /// button, not a question that follows the click.
     var touchIDAskedAtStart = false
     /// Where `startOver()` moved the previous vault (shown on the setup screen).
-    @Published private(set) var movedAsideVaultPath: String?
+    @Published private(set) var movedAsideVault: URL?
+
+    func returnInstructions(for backup: URL) -> String {
+        String(format: L("setup.movedAside"), Self.displayPath(backup), root.standardizedFileURL.lastPathComponent)
+    }
     /// The vault's profile index not read as it should be, or profile folders on disk that it does
     /// not list: said in the Profiles window with the vault's folder and what to do (nil: all is well).
     @Published private(set) var indexNotice: IndexNotice?
@@ -106,7 +132,13 @@ final class AppModel: ObservableObject {
         let folders: Int
         let vaultPath: String
     }
-    @Published private(set) var deviceSettings = DeviceSettings()
+    private(set) var projects: [WorkspaceProject] = []
+    @Published private(set) var deviceSettings = DeviceSettings() {
+        didSet {
+            if !deviceSettings.sameProjectLibrary(as: oldValue) { projects = (try? deviceSettings.projects()) ?? [] }
+        }
+    }
+    @Published private(set) var savedFilters: [SavedProfileFilter] = []
     /// `settings.bin` could not be read at unlock (and is not a newer version's): the defaults are
     /// shown, and at the first change the file is moved aside (`settings.bin.unreadable`), never
     /// written over — it holds the sync target, the server's token and the automation token.
@@ -196,6 +228,7 @@ final class AppModel: ObservableObject {
     }
     /// This quit has recorded the profiles to reopen (a quit locks in more than one round).
     private var recordedProfilesToReopen = false
+    private var accountListCache = HTTPSyncTransport.ListCache()
 
     private(set) var repository: ProfileRepository?
     /// The open vault's profiles, for `AccountSwitchScenario`'s measurements (a check only).
@@ -209,7 +242,9 @@ final class AppModel: ObservableObject {
     /// in a build that carries none.
     private(set) var virtualMachines: VMCenter?
     private var managerObservation: AnyCancellable?
+    private var launchWindowObservation: AnyCancellable?
     private var lockTask: Task<Void, Never>?
+    private var explicitLockPending = false
     /// The app's updater; nil in a build without an update feed (`AppUpdater.Configuration.main`),
     /// and until the app's window first appears (`startUpdates`).
     @Published private(set) var updater: AppUpdater?
@@ -254,13 +289,9 @@ final class AppModel: ObservableObject {
         AppEnvironment.removeUnsealLeftovers(vault: root)
         // A camera's video an earlier run left in plaintext for its preview (`CameraPreview`).
         CameraPreview.removeLeftovers()
-        // A vault brought back from its sync location (`VaultRestore`) whose move into place was cut
-        // short — the app quit, the power lost — is put in place now, before a vault is looked for:
-        // this Mac then has that vault, whole, and never half of one.
-        if VaultRestore.finishInterruptedMoves(in: root) {
-            Logger(subsystem: "PrivacyBrowser", category: "Vault").notice("A restored vault's move into place, cut short before, was finished")
-        }
-        let firstPhase: Phase = MasterVault.exists(in: root) ? .locked : .setup
+        // Verify interrupted transfers before offering either setup or unlock.
+        let firstPhase: Phase = VaultRestore.needsMoveRecovery(in: root)
+            ? .recovering : (MasterVault.exists(in: root) ? .locked : .setup)
         phase = firstPhase
         welcome = WelcomeLaunch.decide(firstLaunch: firstPhase == .setup)
         license = accountModel ?? LicenseModel(root: root)
@@ -294,6 +325,29 @@ final class AppModel: ObservableObject {
         }
         license.start()
         refreshTouchID()
+        if firstPhase == .recovering { resumeVaultMove() }
+    }
+
+    func resumeVaultMove() {
+        guard phase != .unlocked, !isWorking else { return }
+        phase = .recovering
+        moveRecoveryError = nil
+        isWorking = true
+        let root = root
+        Task { @MainActor in
+            defer { isWorking = false }
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try VaultRestore.recoverInterruptedMove(in: root)
+                }.value
+                phase = MasterVault.exists(in: root) ? .locked : .setup
+                refreshTouchID()
+            } catch {
+                moveRecoveryError = (error as? VaultRestore.Problem) == .damagedStaging
+                    ? L("restore.recovery.changed") : L("restore.recovery.failed")
+                Logger(subsystem: "PrivacyBrowser", category: "Vault").error("Could not finish vault transfer: \(error.logKind, privacy: .public)")
+            }
+        }
     }
 
     /// Settings → Proxies → the list: the Profiles window shows its Proxies section.
@@ -323,7 +377,7 @@ final class AppModel: ObservableObject {
     // MARK: Vault
 
     func createVault(password: String) async {
-        guard !isWorking else { return }
+        guard phase != .recovering, !isWorking else { return }
         // §10.1, the owner's decision: the account's password, typed in this session, is not
         // accepted as the master password — compared directly, never used to open anything; nor is
         // the license's key, which goes to the server at every activation.
@@ -377,7 +431,7 @@ final class AppModel: ObservableObject {
     func unlock(password: String) async {
         // One Return press can arrive twice (field submit + default button): never try "" or a
         // second attempt while one is running — that attempt would report a wrong password.
-        guard !password.isEmpty, !isWorking else { return }
+        guard phase != .recovering, !password.isEmpty, !isWorking else { return }
         let root = root
         unlockFailed = false
         await perform {
@@ -398,8 +452,10 @@ final class AppModel: ObservableObject {
                     return vault
                 }.value
             } catch CoreError.wrongPassword {
+                // UnlockView already shows the retry hint and returns focus to the field.
+                // A second, modal error interrupts typing and can outlive the failed attempt.
                 self.unlockFailed = true
-                throw CoreError.wrongPassword
+                return
             }
             try self.didUnlock(vault)
             // With Touch ID unlocking on: the days start anew from this typing of the password.
@@ -486,7 +542,7 @@ final class AppModel: ObservableObject {
         guard phase == .locked, !isWorking else { return }
         do {
             let backup = try MasterVault.moveAside(root)
-            movedAsideVaultPath = Self.displayPath(backup)
+            movedAsideVault = backup
             unlockFailed = false
             phase = .setup
             // The vault set aside is not opened with Touch ID if it is put back: its key goes.
@@ -591,6 +647,16 @@ final class AppModel: ObservableObject {
             self?.activateProfilesWindow()
             self?.refresh()
         }
+        manager.onPlacement = { [weak self] id, request, placement in
+            self?.receiveProjectWindow(.profile(id), request: request, placement: placement)
+        }
+        manager.onWindowResult = { [weak self, weak manager] id, up in
+            guard let manager, self?.manager === manager else { return }
+            self?.projectRuns.windowResult(id, up: up)
+            guard self?.launchSelection?.states[id] == .unconfirmed else { return }
+            self?.launchSelection?.finish(id, window: up, running: false)
+            self?.updateLaunchWindows(manager.runningProfileIDs)
+        }
         manager.onConfigurationChanged = { [weak self] _ in self?.refresh() }
         // Cookies a launch put back from their snapshot (docs/COOKIE_RECOVERY.md): in the profile's
         // journal, with the time of the snapshot they came from.
@@ -603,6 +669,9 @@ final class AppModel: ObservableObject {
             guard let self, let summary = self.profiles.first(where: { $0.id == id }) else { return }
             self.activateProfilesWindow()
             self.passwordsRequest = summary
+        }
+        launchWindowObservation = manager.$runningProfileIDs.sink { [weak self] running in
+            self?.updateLaunchWindows(running)
         }
         managerObservation = manager.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         self.repository = repository
@@ -682,7 +751,17 @@ final class AppModel: ObservableObject {
             // The team plan's: without it nothing is set up and no machine starts (the model
             // refuses, not only the section's buttons).
             machines.isAllowed = { [weak self] in self?.license.allowsVirtualMachines ?? false }
+            machines.onPlacement = { [weak self] id, request, placement in
+                self?.receiveProjectWindow(.machine(id), request: request, placement: placement)
+            }
+            machines.onProjectActivity = { [weak self, weak machines] in
+                guard let self, let machines, self.virtualMachines === machines else { return }
+                self.projectRuns.observe(machines)
+            }
             virtualMachines = machines
+        }
+        manager.lastProxyTiming = { [weak proxyList] proxy in
+            ProxyTiming(proxyList?.list.entry(for: proxy)?.lastCheck)
         }
         manager.onProxyProblem = { [weak self] id, proxy, diagnosis in
             self?.reportProxyProblem(of: id, proxy: proxy, diagnosis: diagnosis)
@@ -698,9 +777,19 @@ final class AppModel: ObservableObject {
             self?.reportProxyProblem(of: id, proxy: proxy, diagnosis: diagnosis, notStarted: true)
         }
         do {
-            deviceSettings = try DeviceSettings.load(from: vault)
+            var protectionFailed = false
+            deviceSettings = try DeviceSettings.loadAtUnlock(from: vault) { protectionFailed = true }
             deviceSettingsUnreadable = false
+            if protectionFailed {
+                showError(L("settings.device.protectionFailed"), title: L("settings.device.protectionFailed.title"))
+            }
+            do { savedFilters = try deviceSettings.savedFilters() }
+            catch {
+                savedFilters = []
+                showError(L("collection.unreadable"))
+            }
         } catch {
+            savedFilters = []
             deviceSettings = DeviceSettings()
             // A newer version's settings are neither shown nor saved over (the save refuses):
             // said once, rather than showing defaults as if they were this device's settings.
@@ -717,12 +806,15 @@ final class AppModel: ObservableObject {
         phase = .unlocked
         refresh()
         // What earlier versions left in the account's com.apple.Safari.plist is taken out, once.
-        SafariAccountPreferences.removeOnce { repository.list().compactMap { try? repository.loadConfiguration($0.id) } }
+        if !AppEnvironment.isLocalPreview {
+            SafariAccountPreferences.removeOnce { repository.list().compactMap { try? repository.loadConfiguration($0.id) } }
+        }
         // A quit that was not finished (an update refused at Install Now) recorded what ran then;
         // the next quit records afresh.
         recordedProfilesToReopen = false
         Task {
             await manager.recoverUnsealedProfiles()
+            guard self.manager === manager, self.canStartSelection else { return }
             await self.reopenProfilesFromLastQuit()
         }
     }
@@ -730,10 +822,23 @@ final class AppModel: ObservableObject {
     /// Settings → Startup: the profiles that had a window when the app last quit start again —
     /// those that still exist. The list is used once.
     private func reopenProfilesFromLastQuit() async {
-        guard let recorded = deviceSettings.reopenAtUnlock, !recorded.isEmpty else { return }
-        try? updateDeviceSettings { $0.reopenAtUnlock = nil }
+        let recorded = deviceSettings.reopenAtUnlock ?? []
+        if !recorded.isEmpty { try? updateDeviceSettings { $0.reopenAtUnlock = nil } }
+        if let project = projects.first(where: { $0.id == deviceSettings.startupProjectID }) {
+            projectRuns.last = project.id
+            runProject(project, retrying: false)
+            if settings.startup == .reopenProfiles {
+                let members = Set(project.entries.map(\.id))
+                let others = StartupReopen.toLaunch(recorded: recorded, existing: profiles.map(\.id))
+                    .filter { !members.contains(.profile($0)) }
+                launchProfiles(others.filter { !isRunning($0) })
+            }
+            return
+        }
         guard settings.startup == .reopenProfiles else { return }
+        let current = manager
         for id in StartupReopen.toLaunch(recorded: recorded, existing: profiles.map(\.id)) {
+            guard manager === current, canStartSelection else { return }
             await launch(id)
         }
     }
@@ -755,7 +860,8 @@ final class AppModel: ObservableObject {
     /// `forQuit`: the process exits afterwards, so a profile whose data store WebKit still holds
     /// after every seal attempt is force-sealed instead of left decrypted (also when the quit
     /// joins a Lock already under way). See `WebDataStoreVault.forceSealWhenStoreStaysInUse`.
-    func lock(forQuit: Bool = false) async {
+    func lock(forQuit: Bool = false, mayExtendSave: @escaping @MainActor () -> Bool = { false }) async {
+        guard phase != .recovering else { return }
         // What the first run had left to offer is offered no more: the lock screen comes.
         firstRunSteps = []
         if forQuit {
@@ -763,14 +869,17 @@ final class AppModel: ObservableObject {
             manager?.prepareForQuit()
             forcedExitsBeforeQuit = forcedExitsBeforeQuit ?? ProfileProcess.forcedExits
         }
+        // An explicit or automatic lock joining a quit keeps the normal bound.
+        if !forQuit { explicitLockPending = true }
         if let lockTask {
             await lockTask.value
             return
         }
         let task = Task { @MainActor in
-            await self.performLock()
+            await self.performLock(mayExtendSave: mayExtendSave)
             // Cleared by the lock itself, before anyone awaiting it resumes: a waiter that finds
             // `hasActivity` still true would wait (or quit) again.
+            self.explicitLockPending = false
             self.lockTask = nil
         }
         lockTask = task
@@ -782,7 +891,15 @@ final class AppModel: ObservableObject {
         lockTask != nil || (manager?.hasActivity ?? false) || (virtualMachines?.hasRunning ?? false)
     }
 
-    private func performLock() async {
+    private func performLock(mayExtendSave: @escaping @MainActor () -> Bool) async {
+        accountListCache = HTTPSyncTransport.ListCache()
+        projectRuns.clear()
+        launchSelection = nil
+        launchWorker = nil
+        stopFailures = [:]
+        tagProgress = nil
+        tagBatch = nil
+        renamedTag = nil
         license.vaultLocked()
         // First: no script may start a profile while they are being stopped and sealed.
         automationServer?.stop()
@@ -803,7 +920,7 @@ final class AppModel: ObservableObject {
         await manager?.shutDown()
         // The machines' macOS is shut down, as a Mac's is, before the vault that holds their
         // profiles — and their proxies' passwords — is locked.
-        await virtualMachines?.stopAll()
+        await virtualMachines?.stopAll { !self.explicitLockPending && mayExtendSave() }
         virtualMachines = nil
         proxyList?.stopChecking()
         proxyList = nil
@@ -817,13 +934,16 @@ final class AppModel: ObservableObject {
         scenarioValuesRefused = false
         scenarioBatches.reset()
         scenarioProfilesRequest = []
+        launchWindowObservation = nil
         managerObservation = nil
         manager = nil
         repository = nil
         profiles = []
         details = [:]
         profileDetailsCache.removeAll()
+        syncVisit = UUID()
         deviceSettings = DeviceSettings()
+        savedFilters = []
         deviceSettingsUnreadable = false
         phase = MasterVault.exists(in: root) ? .locked : .setup
         // The lock screen offers Touch ID as the rule stands now (AppModel+TouchID).
@@ -877,7 +997,7 @@ final class AppModel: ObservableObject {
         var folder: URL?
         defer { folder?.stopAccessingSecurityScopedResource() }
         do {
-            let (transport, scoped) = try syncTransport(for: target, vaultID: repository.vault.vaultID)
+            let (transport, scoped, _) = try syncTransport(for: target, vaultID: repository.vault.vaultID)
             folder = scoped
             return try await SyncEngine(repository: repository, transport: transport).passwordRevisionThere()
         } catch {
@@ -892,7 +1012,7 @@ final class AppModel: ObservableObject {
         var folder: URL?
         defer { folder?.stopAccessingSecurityScopedResource() }
         do {
-            let (transport, scoped) = try syncTransport(for: target, vaultID: repository.vault.vaultID)
+            let (transport, scoped, _) = try syncTransport(for: target, vaultID: repository.vault.vaultID)
             folder = scoped
             if try await SyncEngine(repository: repository, transport: transport).publishVaultHeader() != .published {
                 showError(L("changepw.sync.notThere"), title: L("changepw.sync.title"))
@@ -1080,13 +1200,18 @@ final class AppModel: ObservableObject {
     }
 
     /// Changes take effect the next time the profile is launched.
-    func updateProfile(_ id: UUID, name: String, configuration: ProfileConfiguration) throws {
+    func updateProfile(_ id: UUID, name: String, configuration: ProfileConfiguration, originalTags: [String]? = nil) throws {
         guard let repository else { throw CoreError.vaultNotFound }
         // The settings this edit is of. Settings that cannot be read stop the save (R1): the form
         // was opened without them, and saved, the profile would start without its proxy.
         let stored = try repository.loadConfiguration(id)
         // Another proxy: the location its check found in the editor, not the old proxy's.
-        let saved = configuration.savingEditorEdit(over: stored)
+        var draft = configuration
+        if let originalTags, stored.tags != originalTags {
+            if draft.tags == originalTags { draft.tags = stored.tags }
+            else if draft.tags != stored.tags { throw TagEditConflict(current: stored.tags, draft: draft.tags) }
+        }
+        let saved = draft.savingEditorEdit(over: stored)
         try repository.saveConfiguration(saved, for: id)
         if saved.proxy != stored.proxy {
             let entry = saved.proxy.flatMap { proxyList?.list.entry(for: $0) }
@@ -1135,6 +1260,65 @@ final class AppModel: ObservableObject {
         return summary
     }
 
+    func profileTemplates() throws -> [ProfileTemplate] {
+        guard repository != nil else { throw CoreError.vaultNotFound }
+        guard !deviceSettingsUnreadable else { throw DraftProblem(L("template.unreadable")) }
+        do { return try deviceSettings.profileTemplates() }
+        catch { throw DraftProblem(L("template.unreadable")) }
+    }
+
+    func saveTemplate(_ value: ProfileTemplate) throws {
+        _ = try profileTemplates()
+        try updateDeviceSettings { try $0.saveTemplate(value) }
+    }
+
+    func removeTemplate(_ id: UUID) throws {
+        _ = try profileTemplates()
+        try updateDeviceSettings { try $0.removeTemplate(id) }
+    }
+
+    func setStartupProject(_ project: WorkspaceProject, enabled: Bool) throws {
+        guard canStartSelection, projects.contains(project) else { throw DeviceSettings.ProjectError.changed }
+        try updateDeviceSettings { settings in
+            if enabled { settings.startupProjectID = project.id }
+            else if settings.startupProjectID == project.id { settings.startupProjectID = nil }
+        }
+    }
+
+    func saveProject(_ project: WorkspaceProject, replacing old: WorkspaceProject?) throws {
+        guard canStartSelection, repository != nil else { throw DeviceSettings.ProjectError.changed }
+        try updateDeviceSettings { try $0.saveProject(project, replacing: old) }
+        if old?.entries.map(\.id) != project.entries.map(\.id) { projectRuns.remove(project.id) }
+    }
+
+    func removeProject(_ project: WorkspaceProject) throws {
+        guard canStartSelection, repository != nil else { throw DeviceSettings.ProjectError.changed }
+        try updateDeviceSettings { try $0.removeProject(project) }
+        projectRuns.remove(project.id)
+    }
+
+    func saveFilter(_ rule: SavedProfileFilter) throws {
+        guard repository != nil else { throw CoreError.vaultNotFound }
+        try updateDeviceSettings { try $0.saveFilter(rule) }
+        savedFilters = try deviceSettings.savedFilters()
+    }
+
+    func removeFilter(_ id: UUID) throws {
+        guard repository != nil else { throw CoreError.vaultNotFound }
+        try updateDeviceSettings { try $0.removeFilter(id) }
+        savedFilters = try deviceSettings.savedFilters()
+    }
+
+    func setPinned(_ pinned: Bool, profiles ids: [UUID]) {
+        guard let repository else { return }
+        let available = Set(repository.list().map(\.id))
+        let selected = ids.filter(available.contains)
+        guard !selected.isEmpty else { return }
+        do {
+            try updateDeviceSettings { $0.setPinned(pinned, profiles: selected) }
+        } catch { showError(errorText(error)) }
+    }
+
     /// The Profiles window's Delete, once the person confirmed it (one profile, or each of several):
     /// the only caller of the one path that deletes a profile's data.
     func deleteProfile(_ id: UUID) async {
@@ -1143,12 +1327,19 @@ final class AppModel: ObservableObject {
         forgetScenarioValues(ofDeleted: id)
     }
 
-    func launch(_ id: UUID, openingWindow: Bool = true) async {
+    func launch(_ id: UUID, openingWindow: Bool = true, onFailure: ((String) -> Void)? = nil) async {
         // A launch reads the files sync replaces (settings, synced cookies): after the sync.
-        while isSyncing { try? await Task.sleep(nanoseconds: 100_000_000) }
+        guard let owner = manager else { return }
+        while isSyncing {
+            guard manager === owner, lockTask == nil, !Task.isCancelled else { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard manager === owner, lockTask == nil, !Task.isCancelled else { return }
         await changeIPBeforeLaunch(id)
+        guard manager === owner, lockTask == nil, !Task.isCancelled else { return }
         let wasRunning = isRunning(id)
-        await perform(for: id) { try await self.manager?.launch(id, openingWindow: openingWindow) }
+        await perform(for: id, onFailure: onFailure) { try await owner.launch(id, openingWindow: openingWindow) }
+        guard manager === owner else { return }
         if !wasRunning, isRunning(id) { recordInJournal(.launched, for: id) }
         refresh()
     }
@@ -1178,6 +1369,7 @@ final class AppModel: ObservableObject {
 
     /// Makes a restore point of a stopped profile. Nil when made, otherwise what to tell the person.
     func createRestorePoint(_ id: UUID, name: String) async -> String? {
+        guard !isSyncing else { return L("restorePoints.waitForSync") }
         guard let manager else { return L("restorePoints.error.locked") }
         do {
             let point = try await manager.createRestorePoint(id, name: name)
@@ -1188,16 +1380,23 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Puts a stopped profile back as the point holds it. Nil when done, otherwise what to tell the person.
-    func restore(_ id: UUID, to point: RestorePoint) async -> String? {
-        guard let manager else { return L("restorePoints.error.locked") }
+    enum RestoreOutcome {
+        case restored(previous: RestorePoint)
+        case failed(String)
+    }
+
+    /// Return the exact point created by this transaction. Several automatic
+    /// points may have the same name, timestamp and size.
+    func restore(_ id: UUID, to point: RestorePoint) async -> RestoreOutcome {
+        guard !isSyncing else { return .failed(L("restorePoints.waitForSync")) }
+        guard let manager else { return .failed(L("restorePoints.error.locked")) }
         do {
-            try await manager.restore(id, to: point.id)
-            recordInJournal(.restored, detail: point.name.isEmpty ? point.createdAt.shown(date: .abbreviated, time: .shortened) : point.name, for: id)
+            let previous = try await manager.restore(id, to: point.id)
+            recordInJournal(.restored, detail: point.name.isEmpty ? point.createdAt.shown(date: .abbreviated, time: .standard) : point.name, for: id)
             refresh()
-            return nil
+            return .restored(previous: previous)
         } catch {
-            return restorePointProblem(error)
+            return .failed(restorePointProblem(error))
         }
     }
 
@@ -1217,18 +1416,25 @@ final class AppModel: ObservableObject {
         switch error {
         case ProfileManager.RestorePointRefusal.inUse: return L("restorePoints.error.inUse")
         case ProfileManager.RestorePointRefusal.unsealed: return L("restorePoints.error.unsealed")
-        case RestorePointProblem.full(let count): return String(format: L("restorePoints.error.full"), count)
-        case RestorePointProblem.notFound: return L("restorePoints.error.notFound")
-        case RestorePointProblem.damaged: return L("restorePoints.error.damaged")
         default: return errorText(error)
         }
     }
 
     /// Profiles whose proxy is getting a new IP before they start (the row says so).
     @Published private(set) var changingIPBeforeLaunch: Set<UUID> = []
-    /// Profiles of a selection's Launch waiting for their turn (`launchProfiles`, four start at a
-    /// time): their rows say so, instead of looking as if the click did nothing to them.
-    @Published var launchQueued: Set<UUID> = []
+    let projectRuns = ProjectRuns()
+    @Published var launchSelection: LaunchQueue.Selection? {
+        didSet { if let launchSelection { projectRuns.observe(launchSelection) } }
+    }
+    // Keep every failed stop available after the transient alert is dismissed.
+    @Published var stopFailures: [UUID: String] = [:]
+    var launchWorker: UUID?
+    #if DEBUG
+    var selectionWindowTimeout: Double = 120
+    #else
+    let selectionWindowTimeout: Double = 120
+    #endif
+    var canStartSelection: Bool { phase == .unlocked && lockTask == nil && manager != nil }
 
     /// A profile on a proxy that changes its IP at each launch (`ProxyListEntry.changesIPOnLaunch`)
     /// gets a new one first — unless another running profile is on that proxy, whose pages would
@@ -1248,7 +1454,11 @@ final class AppModel: ObservableObject {
     }
 
     func stop(_ id: UUID) async {
-        await perform(for: id) { try await self.manager?.stop(id) }
+        guard let manager, manager.isRunning(id) else { return }
+        await perform(for: id) {
+            try await manager.stop(id)
+            if self.manager === manager { self.stopFailures.removeValue(forKey: id) }
+        }
     }
 
     func isRunning(_ id: UUID) -> Bool { manager?.runningProfileIDs.contains(id) ?? false }
@@ -1446,7 +1656,9 @@ final class AppModel: ObservableObject {
 
     /// Where this device syncs to; device-local, stored encrypted in `settings.bin`.
     var syncTarget: DeviceSettings.SyncTarget? { deviceSettings.syncTarget }
-    var lastSyncStatus: DeviceSettings.SyncStatus? { deviceSettings.lastSync }
+    var lastSyncStatus: DeviceSettings.SyncStatus? {
+        deviceSettings.syncStatus(registrationID: license.record.deviceID)
+    }
 
     /// The open vault's ID — the one its header and the sync location name it by. Shown where this
     /// Mac syncs to a server of one's own, which lists no vaults: a Mac without a vault is asked
@@ -1513,35 +1725,83 @@ final class AppModel: ObservableObject {
 
     /// Only allowed while no profile is running, because incoming changes replace files on disk.
     func syncNow() async {
+        await runSync(resolve: syncTransport, renew: { [license] again in
+            _ = await license.renewForSync(again: again)
+        })
+    }
+
+    typealias ResolvedSync = (transport: SyncTransport, scopedFolder: URL?, destination: DeviceSettings.SyncTarget)
+
+    // The local integration fixture supplies a disposable destination and renewal.
+    // Real and simulated exchanges go through the same selection and retry checks.
+    func runSync(resolve: (DeviceSettings.SyncTarget, UUID) throws -> ResolvedSync,
+                 renew: (Bool) async -> Void) async {
         guard let repository, let manager, let target = deviceSettings.syncTarget, !isSyncing else { return }
         guard !manager.hasRunningProfiles else {
             showError(L("sync.error.profilesRunning"))
             return
         }
         // Through the account, a device the server holds back is not asked again before its time (§16.1).
-        if target == .account, let held = deviceSettings.lastSync?.heldUntil, held > Date() {
+        if target == .account, let held = lastSyncStatus?.heldUntil, held > Date() {
             showError(AccountSyncText.onHold(held))
             return
         }
         isWorking = true
         defer { isWorking = false }
-        isSyncing = true
-        defer { isSyncing = false }
+        let selection = syncSelection
+        runningSync = selection
+        defer { runningSync = nil }
+        func stillCurrent() -> Bool {
+            self.repository === repository && self.syncSelection == selection
+        }
         // A profile still starting or being encrypted reads and writes its synced cookies: after it.
         await manager.waitWhileBusy()
+        guard stillCurrent() else { return }
         guard !manager.hasRunningProfiles else {
             showError(L("sync.error.profilesRunning"))
             return
         }
         // Through the account: after a renewal of this run reached the server, this Mac still signed
         // in (CONTRACT §16.1); `syncTransport` refuses before.
-        if target == .account { _ = await license.renewForSync() }
+        if target == .account { await renew(false) }
+        // Unlock, destination and open profiles may have changed across the awaits.
+        guard stillCurrent() else { return }
+        guard !manager.hasRunningProfiles else {
+            showError(L("sync.error.profilesRunning"))
+            return
+        }
+        let labels = repository.vault.root.appendingPathComponent("labels.bin")
+        let initialLabels = BrowserCore.FileLock.stamp(of: labels)
         var scopedFolder: URL?
-        defer { scopedFolder?.stopAccessingSecurityScopedResource() }
-        var status: DeviceSettings.SyncStatus?
+        defer {
+            scopedFolder?.stopAccessingSecurityScopedResource()
+            // A partial run can change local files even when its destination
+            // is no longer selected. Refresh only the vault that ran it.
+            if self.repository === repository {
+                if BrowserCore.FileLock.stamp(of: labels) != initialLabels { loadTagColors(from: repository.vault) }
+                refresh()
+            }
+        }
+        let status: DeviceSettings.SyncStatus
+        // Resolving a moved folder can renew its bookmark before the first await.
+        // Bind the result to that exact destination, including failures after renewal.
+        var resultTarget = target
         do {
-            let (transport, folder) = try syncTransport(for: target, vaultID: repository.vault.vaultID)
+            let (base, folder, resolved) = try resolve(target, repository.vault.vaultID)
             scopedFolder = folder
+            resultTarget = resolved
+            let transport: SyncTransport
+            if target == .account {
+                guard let server = base as? ServerGenerationTransport else {
+                    throw CoreError.invalidConfiguration("Missing account sync transport")
+                }
+                transport = AccountExchange(server: server) { [weak self, weak repository] in
+                    guard let self, let repository else { return false }
+                    return self.repository === repository && self.syncSelection == selection
+                }
+            } else {
+                transport = base
+            }
             let report: SyncReport
             do {
                 report = try await SyncEngine(repository: repository, transport: transport).sync()
@@ -1549,9 +1809,10 @@ final class AppModel: ObservableObject {
                 // The server's data changed under the run (§16.2): nothing more was written, and the
                 // next run starts over from the list — this one, at once, once. Nothing is said.
                 guard (error as? SyncServerRefusal)?.isGenerationChanged == true else { throw error }
+                guard stillCurrent() else { return }
                 report = try await SyncEngine(repository: repository, transport: transport).sync()
             }
-            if report.pulled.contains("labels") { loadTagColors(from: repository.vault) }
+            guard stillCurrent() else { return }
             // A profile deleted on another device: nothing of it is deleted here. Its folder stays
             // for the person to bring back or remove (R3); WebKit's store of it outside the vault —
             // there only if sealing it failed at the unlock — stays as well. Profile data goes only
@@ -1575,10 +1836,34 @@ final class AppModel: ObservableObject {
             }
             status = DeviceSettings.SyncStatus(report: report)
         } catch {
-            status = await syncFailure(error, target: target)
+            guard stillCurrent() else {
+                // A pause belongs to the connection even if its destination is
+                // temporarily hidden. Never carry a late pause across a reconnect.
+                if target == .account, self.repository === repository,
+                   selection.connection == license.syncConnectionID,
+                   case .onHold(let until?) = AccountSync.outcome(of: error), until > Date() {
+                    let hold = DeviceSettings.SyncStatus(error: AccountSyncText.onHold(until), heldUntil: until)
+                    do {
+                        try updateDeviceSettings { $0.rememberAccountHold(hold, registrationID: license.record.deviceID) }
+                    } catch {
+                        deviceSettings.rememberAccountHold(hold, registrationID: license.record.deviceID)
+                        showError(String(format: L("sync.status.saveFailed"), errorText(error)))
+                    }
+                }
+                return
+            }
+            guard let failure = await syncFailure(error, target: resultTarget, renew: renew, stillCurrent: stillCurrent) else { return }
+            status = failure
         }
-        if let status { try? updateDeviceSettings { $0.lastSync = status } }
-        refresh()
+        if stillCurrent() {
+            do {
+                try updateDeviceSettings { $0.recordSync(status, for: resultTarget, registrationID: license.record.deviceID) }
+            } catch {
+                // Show the actual result even when this Mac cannot persist its history.
+                deviceSettings.recordSync(status, for: resultTarget, registrationID: license.record.deviceID)
+                showError(String(format: L("sync.status.saveFailed"), errorText(error)))
+            }
+        }
     }
 
     /// What is said of the objects the server refused for their size (`SyncReport.tooLargeByProfile`):
@@ -1603,10 +1888,11 @@ final class AppModel: ObservableObject {
         return texts
     }
 
-    /// A sync that failed: said, and its status to keep (nil: nothing to say or keep). Through the
+    /// A sync that failed: said, and its status to keep. Through the
     /// account the server's refusals are states, each in its own words (CONTRACT §16.1); nothing on this
     /// Mac is changed by any of them.
-    private func syncFailure(_ error: Error, target: DeviceSettings.SyncTarget) async -> DeviceSettings.SyncStatus? {
+    private func syncFailure(_ error: Error, target: DeviceSettings.SyncTarget,
+                             renew: (Bool) async -> Void, stillCurrent: () -> Bool) async -> DeviceSettings.SyncStatus? {
         guard target == .account else {
             let message = errorText(error)
             showError(String(format: L("sync.error.failed"), message))
@@ -1615,12 +1901,13 @@ final class AppModel: ObservableObject {
         let outcome = AccountSync.outcome(of: error)
         switch outcome {
         case .generationChanged:
-            // Twice in a row: the next sync starts over (§16.2, 7) — not a failure to show.
-            return nil
+            // Both attempts saw the destination change. Offer a fresh comparison.
+            return DeviceSettings.SyncStatus(error: L("sync.status.changedAgain"))
         case .unauthorized:
             // The token is no longer the server's: the renewal says why — `device_revoked` signs this
             // Mac out (§9.4), and the status says so.
-            _ = await license.renewForSync(again: true)
+            await renew(true)
+            guard stillCurrent() else { return nil }
         case .onHold(let until):
             let text = AccountSyncText.onHold(until)
             showError(text)
@@ -1840,7 +2127,7 @@ final class AppModel: ObservableObject {
     // MARK: Tags' colours
 
     /// `labels.bin` as it is. One that does not open is kept as it is and said once; the next
-    /// choice of a colour moves it aside as `labels.bin.unreadable` (`TagColors.save`), never over
+    /// choice of a colour moves it aside as `labels.bin.unreadable` (`TagColors.edit`), never over
     /// it. A newer version's is said, and no choice is written over it.
     private func loadTagColors(from vault: UnlockedVault) {
         do {
@@ -1859,6 +2146,86 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var pendingTagRename: ProfileTagRename? { try? deviceSettings.pendingTagRename() }
+
+    func tagMembers(_ tag: String) -> Set<UUID> {
+        Set(details.compactMap { ProfileTags.contains($0.value.tags, tag) ? $0.key : nil })
+    }
+
+    private func renameInventory(_ repository: ProfileRepository) throws -> [UUID: [String]] {
+        try refuseWhileTheIndexIsUnreadable(repository)
+        guard !deviceSettingsUnreadable else { throw ProfileTagRename.Issue.unavailable }
+        refresh()
+        guard profiles.count == details.count else { throw ProfileTagRename.Issue.unavailable }
+        return details.mapValues(\.tags)
+    }
+
+    func beginTagRename(_ source: String, to target: String, expected: Set<UUID>) throws {
+        guard let repository, canChangeTags, tagProgress == nil else { throw DraftProblem(L("tags.batch.busy")) }
+        guard !isSyncing else { throw DraftProblem(L("tags.rename.sync")) }
+        let tags = try renameInventory(repository)
+        let request = try ProfileTagRename(source: source, target: target, profiles: profiles, tags: tags,
+                                           settings: deviceSettings, colors: TagColors.load(from: repository.vault))
+        guard Set(request.ids) == expected else { throw ProfileTagRename.Issue.changed }
+        try updateDeviceSettings { try $0.beginTagRename(request) }
+        tagBatch = nil
+        resumeTagRename()
+    }
+
+    func forgetTagRename(_ id: UUID) {
+        guard tagProgress == nil, canChangeTags else { return }
+        do { try updateDeviceSettings { try $0.forgetTagRename(id) } }
+        catch { showError(tagRenameError(error)) }
+    }
+
+    func resumeTagRename() {
+        guard let request = pendingTagRename, tagProgress == nil, canChangeTags else { return }
+        guard !isSyncing else { showError(L("tags.rename.sync")); return }
+        let ids = request.ids
+        var progress = TagProgress(total: ids.count)
+        tagProgress = progress
+        Task { @MainActor in
+            guard let repository, tagProgress?.run == progress.run else { return }
+            defer {
+                if tagProgress?.run == progress.run {
+                    tagProgress = nil
+                    loadTagColors(from: repository.vault)
+                    refresh()
+                }
+            }
+            do {
+                var deadline = ContinuousClock.now.advanced(by: .milliseconds(18))
+                for id in ids {
+                    guard tagProgress?.run == progress.run, canChangeTags else { return }
+                    guard !isSyncing else { throw DraftProblem(L("tags.rename.sync")) }
+                    try request.apply(id, in: repository)
+                    progress.done += 1
+                    if ContinuousClock.now >= deadline && progress.done < ids.count {
+                        tagProgress = progress
+                        try await Task.sleep(for: .milliseconds(1))
+                        deadline = ContinuousClock.now.advanced(by: .milliseconds(18))
+                    }
+                }
+                let tags = try renameInventory(repository)
+                try updateDeviceSettings { try request.finish(tags: tags, settings: &$0, vault: repository.vault) }
+                savedFilters = try deviceSettings.savedFilters()
+                renamedTag = RenamedTag(id: request.id, source: request.source, target: request.target)
+            } catch {
+                if tagProgress?.run == progress.run { showError(tagRenameError(error)) }
+            }
+        }
+    }
+
+    func tagRenameError(_ error: Error) -> String {
+        guard let issue = error as? ProfileTagRename.Issue else { return errorText(error) }
+        switch issue {
+        case .invalid: return L("tags.rename.invalid")
+        case .occupied: return L("tags.rename.occupied")
+        case .changed: return L("tags.rename.changed")
+        case .unavailable: return L("tags.rename.unavailable")
+        }
+    }
+
     /// Gives `tag` a colour of the palette, or takes its colour away (nil), for the whole vault.
     func setTagColor(_ color: Int?, for tag: String) {
         guard let repository else { return }
@@ -1866,13 +2233,11 @@ final class AppModel: ObservableObject {
             showError(L("tags.colors.newer"))
             return
         }
-        let wanted = color.flatMap { (0..<ProfileAvatarStyle.colorCount).contains($0) ? $0 : nil }
-        guard tagColors.color(of: tag) != wanted else { return }
-        var next = tagColors
-        next.set(wanted, for: tag)
         do {
-            try next.save(to: repository.vault)
-            tagColors = next
+            tagColors = try TagColors.edit(color, for: tag, in: repository.vault)
+        } catch is TagColors.EditConflict {
+            loadTagColors(from: repository.vault)
+            showError(L("tags.colors.changed"))
         } catch {
             showError(errorText(error))
         }
@@ -1894,17 +2259,29 @@ final class AppModel: ObservableObject {
 
     /// The sync location's transport, and the folder whose security scope it opened (to be closed
     /// once done).
-    private func syncTransport(for target: DeviceSettings.SyncTarget, vaultID: UUID) throws -> (SyncTransport, URL?) {
+    private func syncTransport(for target: DeviceSettings.SyncTarget, vaultID: UUID) throws
+        -> ResolvedSync {
         switch target {
         case let .folder(bookmark, _):
             var stale = false
             let folder = try URL(resolvingBookmarkData: bookmark, options: .withSecurityScope,
                                  relativeTo: nil, bookmarkDataIsStale: &stale)
             let scoped = folder.startAccessingSecurityScopedResource() ? folder : nil
-            if stale { setSyncFolder(folder) }
-            return (LocalDirectorySyncTransport(directory: folder), scoped)
+            var destination = target
+            if stale, deviceSettings.syncTarget == target, repository?.vault.vaultID == vaultID {
+                do {
+                    let renewed = try folder.bookmarkData(options: .withSecurityScope,
+                                                          includingResourceValuesForKeys: nil, relativeTo: nil)
+                    try updateDeviceSettings(renewingFolder: true) { $0.renewFolderBookmark(for: target, bookmark: renewed, path: folder.path) }
+                    destination = .folder(bookmark: renewed, path: folder.path)
+                } catch {
+                    // The resolved directory is usable for this run. Retry renewal next time.
+                    showError(String(format: L("sync.error.rememberFolder"), errorText(error)))
+                }
+            }
+            return (LocalDirectorySyncTransport(directory: folder), scoped, destination)
         case let .server(baseURL, token):
-            return (try HTTPSyncTransport(configuration: .init(baseURL: baseURL, vaultID: vaultID, bearerToken: token)), nil)
+            return (try HTTPSyncTransport(configuration: .init(baseURL: baseURL, vaultID: vaultID, bearerToken: token)), nil, target)
         case .account:
             // The account server and this Mac's device token (CONTRACT §16.1), once a renewal of this
             // run reached the server with this Mac signed in. A development build's own server on this
@@ -1915,9 +2292,21 @@ final class AppModel: ObservableObject {
             guard license.renewedForSync else { throw AccountSyncUnavailable(reason: .notChecked) }
             return (try AccountSync.transport(server: configuration.serverURL, deviceToken: token, vaultID: vaultID,
                                               allowInsecureLocalhost: configuration.source == .environment,
-                                              session: AccountSyncText.session), nil)
+                                              session: AccountSyncText.session, listCache: accountListCache), nil, target)
         }
     }
+
+    #if DEBUG
+    /// A second synthetic directory in the SettingsCheck process uses the same
+    /// registered Mac and the ordinary account transport.
+    func localReviewTransport() throws -> SyncTransport {
+        guard Bundle.main.bundleIdentifier == "io.lumenbrowser.SettingsCheck",
+              license.configuration?.serverURL.host == "127.0.0.1", let repository else {
+            throw AccountSyncUnavailable(reason: .notSignedIn)
+        }
+        return try syncTransport(for: .account, vaultID: repository.vault.vaultID).transport
+    }
+    #endif
 
     // MARK: Automation API (optional)
 
@@ -2043,16 +2432,17 @@ final class AppModel: ObservableObject {
         server.start()
     }
 
-    private func updateDeviceSettings(_ change: (inout DeviceSettings) -> Void) throws {
+    private func updateDeviceSettings(renewingFolder: Bool = false, _ change: (inout DeviceSettings) throws -> Void) throws {
         guard let vault = repository?.vault else { return }
         var updated = deviceSettings
-        change(&updated)
+        try change(&updated)
         if deviceSettingsUnreadable {
             // Kept beside, not written over (`deviceSettingsUnreadable`).
             try DeviceSettings.moveUnreadableAside(in: vault)
             deviceSettingsUnreadable = false
         }
         try updated.save(to: vault)
+        if !renewingFolder && updated.syncTarget != deviceSettings.syncTarget { syncVisit = UUID() }
         deviceSettings = updated
     }
 
@@ -2102,10 +2492,12 @@ final class AppModel: ObservableObject {
                     self?.showUpdateWindow(.installed(installed), focus: false)
                 }
             } else {
-                showUpdateWindow(.notice(String(format: L("updates.outcome.\(outcome.kind.rawValue)"), outcome.version)), focus: false)
+                showUpdateWindow(.failed(outcome.kind, version: outcome.version), focus: false)
             }
         case .deferred(.gate)?:
             showUpdateWindow(.notice(UpdateNoticeText.deferred("")), focus: false)
+        case .deferred(.insufficientSpace)?:
+            showUpdateWindow(.notice(L("updates.notice.insufficientSpace")), focus: false)
         case .deferred(.installer)?:
             showUpdateWindow(.notice(L("updates.notice.installerDidNotStart")), focus: false)
         case nil:
@@ -2128,6 +2520,7 @@ final class AppModel: ObservableObject {
         case .started, .nothingReady: break
         case .refused(let reasons): updater.rememberNotInstalled(.gate, reasons: reasons.joined(separator: "; "))
         case .blocked: break // the Updates sheet says where the app has to be
+        case .insufficientSpace: updater.rememberNotInstalled(.insufficientSpace, reasons: "")
         case .failed(let reason): updater.rememberNotInstalled(.installer, reasons: reason)
         }
     }
@@ -2157,6 +2550,9 @@ final class AppModel: ObservableObject {
         case .blocked:
             updateProgress = nil
             showUpdateWindow(.updater, focus: true)
+        case .insufficientSpace:
+            updateProgress = nil
+            showUpdateWindow(.notice(L("updates.notice.insufficientSpace")), focus: true)
         case .failed(let reason):
             log.error("Install Now: the installer did not start: \(reason, privacy: .private)")
             updateProgress = nil
@@ -2177,10 +2573,11 @@ final class AppModel: ObservableObject {
                                            cancel: { [weak updater] in updater?.cancelDownload() })
         updateProgress = progress
         showUpdateWindow(.installing, focus: true)
-        let ticker = Task { @MainActor [weak self, weak updater] in
+        let ticker = Task { @MainActor [weak updater] in
             while !Task.isCancelled {
-                if let shown = updater?.downloadProgress, let self {
-                    progress.stage = .downloading(fraction: shown.fraction, detail: self.downloadDetail(shown))
+                if let shown = updater?.downloadProgress {
+                    progress.stage = shown.phase == .checking ? .step(.checking)
+                        : .downloading(fraction: shown.fraction, detail: Self.downloadText(shown))
                 }
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
@@ -2201,14 +2598,22 @@ final class AppModel: ObservableObject {
         await installUpdateNow()
     }
 
-    /// "12.3 MB of 45.6 MB · 20 s left", in the interface's words.
-    func downloadDetail(_ progress: UpdateDownloadProgress) -> String {
+    static func downloadText(_ progress: UpdateDownloadProgress) -> String {
         let size = { (bytes: Int64) in bytes.formatted(.byteCount(style: .file).locale(Localization.locale)) }
         let amount = String(format: L("updates.progress.downloaded"), size(progress.received), size(progress.total))
-        guard let left = progress.remaining() else { return amount + " · " + L("updates.progress.estimating") }
-        let rounded = left < 60 ? max(1, (left / 5).rounded(.up) * 5) : (left / 60).rounded(.up) * 60
+        switch progress.phase {
+        case .checking: return L("updates.progress.checking")
+        case .retrying: return amount + " · " + L("updates.progress.retrying")
+        case .stalled: return amount + " · " + L("updates.progress.waiting")
+        case .downloading: break
+        }
+        guard let speed = progress.bytesPerSecond, let left = progress.remaining else {
+            return progress.received == progress.total ? amount : amount + " · " + L("updates.progress.estimating")
+        }
+        let rate = String(format: L("updates.progress.speed"), size(max(1, Int64(speed.rounded()))))
+        let rounded = left < 60 ? max(5, (left / 5).rounded(.up) * 5) : (left / 60).rounded(.up) * 60
         let time = Duration.seconds(rounded).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated).locale(Localization.locale))
-        return amount + " · " + String(format: L("updates.progress.remaining"), time)
+        return amount + " · " + rate + " · " + String(format: L("updates.progress.remaining"), time)
     }
 
     /// The app menu's Check for Updates…, and the palette's: the update's window, a check in it.
@@ -2291,14 +2696,15 @@ final class AppModel: ObservableObject {
     /// `id`: the profile the work is on — what goes wrong is then said with its name
     /// (`named(_:for:)`): with thirty profiles starting at once, "the profile doesn't open" alone
     /// does not say which.
-    private func perform(for id: UUID? = nil, _ work: () async throws -> Void) async {
+    private func perform(for id: UUID? = nil, onFailure: ((String) -> Void)? = nil, _ work: () async throws -> Void) async {
         isWorking = true
         defer { isWorking = false }
         do {
             try await work()
         } catch {
             let text = errorText(error)
-            showError(id.map { named(text, for: $0) } ?? text)
+            if let onFailure { onFailure(text) }
+            else { showError(id.map { named(text, for: $0) } ?? text) }
         }
     }
 

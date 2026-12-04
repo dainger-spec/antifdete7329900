@@ -5,6 +5,10 @@ import os
 
 /// Facts about the running process that change storage locations.
 enum AppEnvironment {
+    /// A local review copy must be safe to launch directly from Finder, even
+    /// without a shell supplying a temporary vault directory.
+    static let isLocalPreview = Bundle.main.bundleIdentifier == "io.lumenbrowser.Lumen.LocalPreview"
+
     /// True when running inside the App Sandbox. The kernel sets `APP_SANDBOX_CONTAINER_ID`
     /// for sandboxed processes; all `FileManager` user-domain URLs then point into
     /// `~/Library/Containers/<bundle-id>/Data/`.
@@ -22,7 +26,7 @@ enum AppEnvironment {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("PrivacyBrowser", isDirectory: true)
+            .appendingPathComponent(isLocalPreview ? "Lumen Local Preview" : "PrivacyBrowser", isDirectory: true)
     }
 
     /// `<vault>/SafariChromeHome`: the home `--safari-chrome` (a developer's way to try Safari's
@@ -101,7 +105,7 @@ enum AppEnvironment {
     /// those files), and not with a vault folder named explicitly.
     static func adoptSandboxedDataIfNeeded() {
         let log = Logger(subsystem: "PrivacyBrowser", category: "AppEnvironment")
-        guard !isSandboxed, ProcessInfo.processInfo.environment["PRIVACYBROWSER_VAULT_DIR"] == nil,
+        guard !isLocalPreview, !isSandboxed, ProcessInfo.processInfo.environment["PRIVACYBROWSER_VAULT_DIR"] == nil,
               let bundleID = Bundle.main.bundleIdentifier else { return }
         let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         let container = library.appendingPathComponent("Containers/\(bundleID)/Data/Library", isDirectory: true)

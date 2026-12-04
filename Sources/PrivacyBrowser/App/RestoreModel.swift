@@ -79,6 +79,7 @@ final class RestoreModel: ObservableObject {
     /// A restore of this vault was begun before, and this one goes on from it.
     @Published private(set) var continued = false
     /// All of it is here, and it is being moved into place.
+    @Published private(set) var verifying = false
     @Published private(set) var moving = false
     /// The run stopped before the vault was whole: why. What came is kept.
     @Published private(set) var interrupted: String?
@@ -373,6 +374,7 @@ final class RestoreModel: ObservableObject {
     private func run(app: AppModel) async {
         guard let staged, let makeTransport, running == nil else { return }
         interrupted = nil
+        verifying = false
         moving = false
         let target = self.target
         let root = app.root
@@ -384,15 +386,21 @@ final class RestoreModel: ObservableObject {
                     let listed = try await VaultRestore.profiles(of: staged, at: transport)
                     self?.profileNames = listed.map(\.name)
                 }
-                let outcome = try await VaultRestore.download(into: staged, from: transport, target: target) { progress in
+                let outcome = try await VaultRestore.download(into: staged, from: transport, target: target) { [weak self] progress in
                     Task { @MainActor [weak self] in self?.note(progress) }
                 }
                 try Task.checkCancellation()
-                self?.moving = true
-                let vault = try VaultRestore.moveIntoPlace(staged, root: root)
+                self?.verifying = true
+                let vault = try await VaultRestore.install(staged, root: root) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard self?.verifying == true else { return }
+                        self?.moving = true
+                    }
+                }
                 self?.arrived(vault, outcome, place: place)
             } catch {
                 self?.stoppedShort(error, place: place, root: root)
+                if VaultRestore.needsMoveRecovery(in: root) { app.resumeVaultMove() }
             }
         }
         running = task
@@ -406,6 +414,8 @@ final class RestoreModel: ObservableObject {
 
     /// Progress comes from the run's own thread, one message for each object: the furthest is shown.
     private func note(_ next: VaultRestore.Progress) {
+        guard running != nil, interrupted == nil, restored == nil else { return }
+        if next.verifying { verifying = true }
         if let progress, progress.fetched > next.fetched { return }
         progress = next
     }
@@ -413,6 +423,7 @@ final class RestoreModel: ObservableObject {
     private func arrived(_ vault: UnlockedVault, _ outcome: VaultRestore.Outcome, place: Place) {
         restored = vault
         staged = nil
+        verifying = false
         moving = false
         summary = Summary(profiles: outcome.profiles.count, withoutSettings: outcome.withoutSettings.map(\.name), place: place)
         log.notice("A vault was brought from its sync location: \(outcome.profiles.count, privacy: .public) profile(s), \(outcome.withoutSettings.count, privacy: .public) without settings there, \(Int(outcome.withheld), privacy: .public) write(s) left for the first sync")
@@ -420,6 +431,7 @@ final class RestoreModel: ObservableObject {
     }
 
     private func stoppedShort(_ error: Error, place: Place, root: URL) {
+        verifying = false
         moving = false
         log.error("Bringing a vault from its sync location stopped: \(error.logKind, privacy: .public)")
         // A refusal of the account's met on the way is said as the state it is.
@@ -515,6 +527,8 @@ enum RestoreText {
             return String(format: L("restore.problem.filesInTheWay"), names.joined(separator: ", "), AppEnvironment.vaultDirectory.path)
         case .notEnoughSpace(let free, let needed): return String(format: L("restore.problem.space"), bytes(free), bytes(needed))
         case .diskFull: return L("restore.problem.diskFull")
+        case .damagedStaging: return L("restore.problem.damagedStaging")
+        case .movePending: return L("restore.problem.movePending")
         case .changedMeanwhile: return L("restore.problem.changed")
         case .stopped: return L("restore.problem.stopped")
         }

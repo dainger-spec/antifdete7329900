@@ -2,6 +2,24 @@ import XCTest
 @testable import BrowserCore
 
 final class LaunchQueueTests: XCTestCase {
+    func testClosingOneWindowDoesNotClearFailuresOrReviveOnIndependentLaunch() {
+        let a = UUID(), b = UUID(), c = UUID()
+        var batch = LaunchQueue.Selection()
+        batch.append([a,b,c])
+        for id in [a,b,c] {
+            XCTAssertTrue(batch.start(id, available: true))
+            batch.finish(id, window: id != c, running: id != c)
+        }
+        XCTAssertTrue(batch.markClosed(except: [b]))
+        XCTAssertEqual(batch.matching(.opened), [b])
+        XCTAssertEqual(batch.matching(.closed), [a])
+        XCTAssertFalse(batch.markClosed(except: [a,b]))
+        batch.retryFailures()
+        XCTAssertEqual(batch.matching(.waiting), [c])
+        batch.append([a])
+        XCTAssertEqual(batch.matching(.waiting), [a,c])
+    }
+
     /// What a run of the queue did: the order profiles were started in, and the most that were
     /// started at a time with their window not up yet.
     @MainActor
@@ -60,5 +78,74 @@ final class LaunchQueueTests: XCTestCase {
         })
         XCTAssertEqual(record.started, Array(0..<6))
         XCTAssertEqual(record.up.sorted(), Array(0..<6))
+    }
+}
+
+extension LaunchQueueTests {
+    func testSelectionStopsWaitingOnlyAndSeparatesRetryFromResume() {
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID(), e = UUID()
+        var batch = LaunchQueue.Selection()
+        batch.append([a,b,c,d,a])
+        XCTAssertTrue(batch.start(a, available: true))
+        XCTAssertTrue(batch.start(b, available: true))
+        XCTAssertFalse(batch.start(c, available: false))
+        batch.append([a,b,e])
+        XCTAssertEqual(batch.ids, [a,b,c,d,e])
+        batch.stopWaiting()
+        XCTAssertFalse(batch.start(d, available: true))
+        XCTAssertTrue(batch.active)
+        batch.finish(a, window: true, running: true)
+        batch.finish(b, window: false, running: false)
+        XCTAssertFalse(batch.active)
+        batch.retryFailures()
+        XCTAssertEqual(batch.matching(.waiting), [b])
+        XCTAssertEqual(batch.matching(.skipped), [c])
+        XCTAssertEqual(batch.matching(.opened), [a])
+        batch.resumeCancelled()
+        XCTAssertEqual(batch.matching(.waiting), [b,d,e])
+    }
+
+    func testSlowWindowIsNeverStartedTwiceAndMayReportLate() {
+        let id = UUID()
+        var batch = LaunchQueue.Selection()
+        batch.append([id])
+        XCTAssertTrue(batch.start(id, available: true))
+        batch.finish(id, window: false, running: true)
+        batch.retryFailures()
+        XCTAssertEqual(batch.states[id], .unconfirmed)
+        batch.finish(id, window: true, running: true)
+        XCTAssertEqual(batch.states[id], .opened)
+        batch.finish(id, window: false, running: false)
+        XCTAssertEqual(batch.states[id], .opened)
+    }
+
+    @MainActor
+    func testShortTimeoutAndCancellationDoNotEndOtherWindowWaits() async {
+        let id = UUID(), waits = ProfileWindowWaiters()
+        let long = Task { await waits.wait(for: id, seconds: 3) }
+        let cancelled = Task { await waits.wait(for: id, seconds: 3) }
+        let short = await waits.wait(for: id, seconds: 0.04)
+        XCTAssertFalse(short)
+        cancelled.cancel()
+        let cancelledResult = await cancelled.value
+        XCTAssertFalse(cancelledResult)
+        waits.finish(id, up: true)
+        let result = await long.value
+        XCTAssertTrue(result)
+    }
+
+    @MainActor
+    func testOldLaunchTimeoutCannotFailNextWindow() async throws {
+        let id = UUID(), waits = ProfileWindowWaiters()
+        let first = Task { await waits.wait(for: id, seconds: 0.12) }
+        try await Task.sleep(for: .milliseconds(20))
+        waits.finish(id, up: true)
+        let opened = await first.value
+        XCTAssertTrue(opened)
+        let second = Task { await waits.wait(for: id, seconds: 3) }
+        try await Task.sleep(for: .milliseconds(180))
+        waits.finish(id, up: true)
+        let reopened = await second.value
+        XCTAssertTrue(reopened)
     }
 }

@@ -107,6 +107,7 @@ profile key (random 256-bit per profile, stored only wrapped)
    ├─ HKDF "warm-up-last"      → warmup-last.bin               (AAD "warm-up-last:v1:<uuid>")
    ├─ HKDF "warm-up-history"   → warmup-history.bin            (AAD "warm-up-history:v1:<uuid>")
    ├─ HKDF "journal"           → journal.bin                   (AAD "journal:v1:<uuid>")
+   ├─ HKDF "restore-work"      → restore-points/.lumen-applying/plan.bin (AAD "restore-work:v1:<uuid>")
    ├─ HKDF "restore-point"     → restore-points/<p>/point.bin  (AAD "restore-point:v1:<uuid>:<p>")
    └─ HKDF "webdata-archive", salt = random per archive → webdata.pbsa chunk key
 ```
@@ -243,8 +244,9 @@ Application Support/PrivacyBrowser/      (0700)
     warmup-history.bin            AES-GCM(warm-up-history key, WarmUpHistory JSON)    [this Mac only, not exported: the last 50 runs with their sites]
     journal.bin                   AES-GCM(journal key, ProfileJournal JSON)           [this Mac only, not exported: what happened to the profile]
     restore-points/<p>/           copies of webdata.pbsa, safarihome.pbsa, history.bin, cookies.bin, cookies-baseline.bin,
-                                  tabs.bin, cookie-snapshots.bin, cookies-running as they were (still encrypted), and point.bin AES-GCM(restore-point key,
+                                  tabs.bin, session-cookies.bin, cookie-snapshots.bin, cookies-running as they were (still encrypted), and point.bin AES-GCM(restore-point key,
                                   RestorePoint JSON)                                   [this Mac only, not exported]
+    restore-points/.lumen-*/      temporary local restore work (see ISOLATION_AND_LIMITATIONS.md, Restore points)
     tabs.bin                      AES-GCM(open-tabs key, OpenTabs JSON)               [this Mac only, not synced or exported: http(s) tabs
                                                                                        left open, with Settings → Startup → restore tabs]
     <file>.unreadable             a file that could not be read (damaged, cut short, another key's), moved aside instead of being
@@ -282,9 +284,27 @@ have a vault**, brings back one a Mac synced to the Lumen account, a folder or a
 own, with that vault's own master password (`RestoreFlow`, `RestoreModel`, `VaultRestore`;
 docs/SYNC_FORMAT.md, *A Mac without a vault*). The brought vault is built in `restore-staging/`,
 moved into place whole, and opened as an unlock opens one (`AppModel.adoptRestoredVault`), with the
-place it came from as this Mac's sync target. A move into place that was cut short is finished when
-the app next starts, before the phase is decided (`VaultRestore.finishInterruptedMoves`). After
+place it came from as this Mac's sync target. When a move was interrupted, startup enters
+`recovering` and runs `VaultRestore.recoverInterruptedMove` off the main thread.
+Setup and unlock wait for recovery. If it fails the person can retry or reveal the folder. After
 "Forgot password…" moved a vault aside, the same screen is shown, with the same two ways.
+
+The commit point for startup recovery is the completed replacement of the
+move journal in staging. Before that point, an interrupted download or a
+prepared journal still requires the person to resume. Afterwards, startup can
+finish the move offline. The vault header moves last. Individual renames can
+leave a prefix of the files at their destination until recovery completes.
+
+`InterruptedSaveTests` exits a child on each side of the configuration and
+journal writes during a folder restore. `VaultRestoreTests` also covers a
+truncated folder object and an incomplete sync envelope. Neither can finish
+the download in these checks. Once the original bytes are back, an explicit
+resume succeeds. For new transfers, `RestoreIntegrity` reads back the staged copy and records
+a local SHA-256 digest. The installer compares it before committing, and startup repeats
+the comparison across both directories after interruption. Tests change bytes without
+changing length, remove or add nested entries, interrupt a second download and cancel
+before commit. Old journals retain their original structural checks. See SYNC_FORMAT.md
+for the coverage and limits of this comparison.
 
 ### `index.bin` missing or unreadable
 
@@ -350,6 +370,9 @@ process archives the helper's home and restores it elsewhere.
 An unexpected directory at one of those destinations is preserved and stops recovery.
 
 ## Profile lifecycle
+
+See [the profile editor](PROFILE_EDITOR.md) for draft handling, Create and Launch,
+the handoff to the list and local checks for interrupted saves.
 
 ```
             ┌────────────── unlock (master password) ──────────────┐
@@ -573,8 +596,11 @@ ProfilesScreen ── ProfileSelection (click / ⌘-click / ⇧-click) ── Pr
   `CONNECT host:port`); a proxy behind TLS is only connected to (inside TLS, the lookup decides).
   When it works, the launch's lookup (`ProxyGeoLookup`) goes through the proxy as the type found,
   through exactly the configuration a profile's data store would get. Results carry the
-  diagnosis, the exit IP, country, time zone, city and network, and the median latency of the
-  probe's three tunnels; a proxy whose settings cannot be applied is not checked at all. Nothing in
+  diagnosis, the exit IP, country, time zone, city and network. The list sorts by median TCP
+  connect time to the proxy. This excludes name lookup and subsequent exchanges. The report
+  keeps full tunnel setup or service response separately. A legacy check needs another
+  measurement. A local relay has no remote TCP sample. The Safari panel requests only the
+  saved duration and date for its proxy from the manager. Nothing in
   a diagnosis is secret: no user name or password, only what the proxy answered.
 - The list and the profiles: each profile keeps its own copy of its proxy (what it connects with,
   what syncs); the link to the list is the proxy itself — host, port, user name
@@ -698,8 +724,9 @@ SettingsView (Settings scene: ⌘, — and ⋯ → Settings…) ── AppSettin
    │  Startup        startup (.profilesWindow | .reopenProfiles) → AppModel: quit records
    │                 StartupReopen.toRecord(manager.activity()) in DeviceSettings.reopenAtUnlock
    │                 (encrypted), the next unlock launches StartupReopen.toLaunch(…) once;
-   │                 restoreTabs → BrowserSession.lastOpenTabs (the last window closed, or every one
-   │                 open at Stop) → ProfileManager.stop → tabs.bin; the next launch →
+   │                 restoreTabs → OpenTabsAutosave → encrypted local tabs.bin during browsing.
+   │                 Stop waits for pending disk work and applies BrowserSession.lastOpenTabs
+   │                 (last window closed or all open windows). The next launch →
    │                 BrowserSession.openFirstWindows(restoring:); not ephemeral, not without history;
    │                 confirmQuit → QuitCoordinator(confirm:) — asked after terminate: returns
    │  New profiles   newProfileMatchesConnection → ProfileDraft.matchProxyLocation of ＋;
@@ -731,6 +758,24 @@ SettingsView (Settings scene: ⌘, — and ⋯ → Settings…) ── AppSettin
                      (`log show`, unsandboxed only), safari-chrome.txt (--check-safari-chrome in a
                      process of its own, unsandboxed only), README.txt → NSSavePanel; nothing sent
 ```
+
+The separate **Check temporary archives** action in Diagnostics runs
+`ArchiveStagingReview.inspect` on demand. It counts names matching the two
+profile archive writers, including folders outside the index. It lists known
+profile names only in this view. Neither support export includes this result.
+Directory descriptors anchor the scan. Links and unexpected entries with
+matching names yield an incomplete result. A name alone never triggers a
+content read. In an unlocked repository a signed save record can also identify
+a completed file. The scan hashes its encrypted bytes without unpacking it.
+An active save can match. The inventory is a snapshot.
+
+The user may select a complete temporary copy for another read-only check.
+`ArchiveStagingReview.verify` takes nonblocking shared locks on the profile
+directory, existing helper lock and existing restore directory. It checks the
+signed operation, current destination and selected file again, including
+whether their names still refer to the same objects. A fresh scan discards
+the previous result. A matching checksum proves neither recency nor usability.
+No result authorises installation, export or deletion.
 
 ## Command palette and Paste as Typed
 

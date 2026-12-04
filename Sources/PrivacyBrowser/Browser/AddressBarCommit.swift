@@ -141,6 +141,7 @@ enum AddressBarCommit {
            !intent.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let website = AddressBarIntent.website(typed: intent.typed) {
                 intent.submittedWebsite = website
+                SafariTabs.submitted(website, in: window)
                 if intent.page == nil { _ = SafariTabs.preparePage(in: window) }
             } else if !recognizesNativeSearch || !SafariChrome.searchObserverReady {
                 intent.unavailableSearchComponent = "unavailable Safari search handler"
@@ -277,6 +278,21 @@ enum AddressBarCommit {
         return found
     }
 
+    /// The field editor can submit directly through its delegate, without a
+    /// Return key event reaching the window. Safari may still report Favorites
+    /// when this tab moves into the background. Remember only an explicit
+    /// current-tab website submission, before the delegate changes selection.
+    /// Leave dispatch, completions and the actual navigation entirely to Safari.
+    static func noteFieldSubmission(_ candidate: AnyObject?) {
+        guard dispatchingReturn == nil, SafariChromeHost.isHosting,
+              let editor = candidate as? NSTextView, let window = editor.window,
+              addressBarEditor(in: window) === editor, !editor.hasMarkedText() else { return }
+        if let event = NSApp.currentEvent, event.type == .keyDown,
+           !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return }
+        guard let website = AddressBarIntent.website(typed: editor.string) else { return }
+        SafariTabs.submitted(website, in: window)
+    }
+
     /// The field editor of Safari's address bar, when it is `window`'s first responder.
     static func addressBarEditor(in window: NSWindow) -> NSTextView? {
         guard let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
@@ -295,6 +311,7 @@ enum AddressBarCommit {
             settleLater(intent)
         }
         intent.confirmedSearch = url
+        SafariTabs.submitted(url, in: window)
         intent.previousNavigationURLs.remove(url)
         intent.searchEventTimestamp = eventTimestamp ?? NSApp.currentEvent?.timestamp
     }

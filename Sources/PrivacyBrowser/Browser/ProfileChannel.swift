@@ -2,6 +2,18 @@ import BrowserCore
 import Foundation
 import os
 
+/// A saved measurement sent to the window that requested it.
+struct ProxyTiming: Codable, Equatable, Sendable {
+    let milliseconds: Int
+    let checkedAt: Date
+
+    init?(_ check: ProxyCheckResult?) {
+        guard let check, let ms = check.proxyConnectMilliseconds else { return nil }
+        milliseconds = ms
+        checkedAt = check.checkedAt
+    }
+}
+
 /// What the manager process and a profile's process say to each other.
 ///
 /// The parts of this app that live in the manager — the profile list, the warm-up controls, cookie
@@ -19,6 +31,9 @@ enum ProfileCommand: Codable {
     case stop
     /// Bring the profile's windows forward.
     case activate
+    case capturePlacement(UUID)
+    case restorePlacement(ProjectWindow)
+    case lastProxyTiming(ProxyTiming?)
     case connectionMeasurement(ProxyLocation, latency: Double?)
     /// Another window of the same profile.
     case openWindow
@@ -103,8 +118,10 @@ struct WebRTCLaunchMessage: Codable, Equatable {
 }
 
 enum ProfileEvent: Codable {
+    case placement(UUID, ProjectWindow?)
     /// Something the user should see, shown by the manager in its own window.
     case error(String)
+    case requestProxyTiming
     /// The profile is up and its first window is on screen; `hostsSafariChrome` says whether that
     /// window is Safari's own chrome (the self-test checks the chrome's web views use the proxy).
     case running(hostsSafariChrome: Bool)

@@ -25,6 +25,7 @@ struct SyncSettingsView: View {
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
     @State private var mode: Mode = .off
     @State private var server = SyncServerDraft()
     @State private var loaded = false
@@ -59,6 +60,9 @@ struct SyncSettingsView: View {
                     }
                         .buttonStyle(.lumenPrimary)
                         .keyboardShortcut(.defaultAction)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.closeSync))
+                        #endif
                 }
             }
             .sheetFrame(width: 620, height: 640)
@@ -77,6 +81,9 @@ struct SyncSettingsView: View {
                 LumenSegmented(selection: $mode, options: modes.map { (value: $0, title: L($0.labelKey)) })
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel(L("sync.to"))
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.destinations))
+                    #endif
             }
             .onChange(of: mode) { oldValue, newValue in
                 // Off forgets the folder or the server and its token: asked first.
@@ -101,7 +108,20 @@ struct SyncSettingsView: View {
             case .account:
                 SettingsCaption(L("sync.mode.account"))
                 SettingRow(L("sync.account.row"), detail: accountRowDetail, effect: nil) {
-                    if model.syncTarget == .account {
+                    if model.syncTarget == .account && !model.accountSyncOffered {
+                        if model.license.isConfigured {
+                            Button(L("sync.account.openSettings")) {
+                                if !embedded { dismiss() }
+                                model.settingsReveal = nil
+                                model.settingsSection = .account
+                                if !embedded { openSettings() }
+                            }
+                            .buttonStyle(.lumenSecondary)
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.account))
+                            #endif
+                        }
+                    } else if model.syncTarget == .account {
                         Label(L("sync.account.on"), systemImage: "checkmark")
                             .font(.lumenSecondary)
                             .foregroundStyle(Theme.running)
@@ -118,7 +138,7 @@ struct SyncSettingsView: View {
                     .padding(.bottom, 6)
             case .folder:
                 SettingsCaption(L("sync.folder.label"))
-                SettingRow(L("sync.folder.row"), detail: L("sync.folder.row.detail"), effect: nil) {
+                SettingRow(L("sync.folder.row"), detail: L("sync.folder.note"), effect: nil) {
                     HStack(spacing: 10) {
                         Text(folderPath ?? L("sync.folder.none"))
                             .font(.lumenBody)
@@ -131,11 +151,6 @@ struct SyncSettingsView: View {
                             .buttonStyle(.lumenSecondary)
                     }
                 }
-                Text(L("sync.folder.note"))
-                    .font(.lumenSecondary)
-                    .foregroundStyle(Theme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 6)
             case .server:
                 SettingsCaption(L("sync.mode.server"))
                 SettingRow(L("sync.server.url"), detail: nil, effect: nil) {
@@ -194,37 +209,26 @@ struct SyncSettingsView: View {
             }
 
             SettingsCaption(L("sync.status"))
-            SettingCustomRow(statusTitle) {
-                if let statusText {
-                    Text(statusText)
-                        .font(.lumenBody)
-                        .foregroundStyle(model.lastSyncStatus?.error == nil || isHeld ? Theme.textSecondary : Theme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if model.hasRunningProfiles {
-                    Text(L("sync.stopFirst"))
-                        .font(.lumenSecondary)
-                        .foregroundStyle(Theme.textTertiary)
-                        .padding(.top, 2)
-                }
-                // The plan's sync space full: how much is used is on the account page (§16.1).
-                if model.syncTarget == .account, (model.lastSyncStatus?.overQuota ?? 0) > 0, let page = accountPage {
-                    Button(L("sync.account.openPage")) { SystemOpen.openWebsite(page) }
-                        .buttonStyle(.lumenSecondary)
-                        .padding(.top, 4)
-                }
-            } control: {
-                HStack(spacing: 8) {
-                    if model.isWorking { ProgressView().controlSize(.small) }
-                    Button(L("sync.now")) { Task { await model.syncNow() } }
-                        .buttonStyle(.lumenSecondary)
-                        .disabled(model.syncTarget == nil || model.isWorking || model.hasRunningProfiles)
-                }
+            if showsSavedDestination {
+                let line = model.currentSyncLine
+                // A previous hold can expire while the account needs attention.
+                let clock = model.lastSyncStatus?.heldUntil.map(SyncLine.hold) ?? line
+                SyncClock(line: clock) { now in statusRow(line, at: now) }
+            } else {
+                Text(L("sync.status.chooseDestination"))
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 8)
             }
 
+            if showsSavedDestination, let target = model.syncTarget, !model.isSyncInProgress {
+                SyncCopiesView(target: target, status: model.lastSyncStatus)
+            }
             SettingsCaption(L("sync.what"))
             SettingRow(L("sync.what.row"), detail: L("sync.footer"), effect: nil) { EmptyView() }
         }
+        .disabled(model.isSyncInProgress)
     }
 
     /// The places offered: the Lumen account while this Mac is signed in to one — or while it is the
@@ -245,8 +249,10 @@ struct SyncSettingsView: View {
 
     /// Under "Sync through the account": why it does not go when this Mac is not signed in.
     private var accountRowDetail: String {
-        model.accountSyncOffered ? L("sync.account.row.detail")
-            : String(format: L("sync.account.signedOut"), L("settings.section.account"))
+        if model.accountSyncOffered { return L("sync.account.row.detail") }
+        if !model.license.isConfigured { return L("sync.account.unavailableBuild") }
+        if model.license.record.isSignedIn { return L("sync.account.disabled") }
+        return String(format: L("sync.account.signedOut"), L("settings.section.account"))
     }
 
     /// The account page on the site (its quota and what is used, and "delete sync data").
@@ -257,39 +263,80 @@ struct SyncSettingsView: View {
         return nil
     }
 
-    /// The Lumen server holds sync on this device for now (`sync_on_hold`): no sync is tried before.
-    private var isHeld: Bool {
-        guard let held = model.lastSyncStatus?.heldUntil else { return false }
-        return held > Date()
+    /// Never offer to retry against the old destination while the user edits a new one.
+    private var showsSavedDestination: Bool {
+        switch (mode, model.syncTarget) {
+        case (.off, nil), (.folder, .folder?), (.account, .account?): return true
+        case (.server, .server?): return !serverChanged
+        default: return false
+        }
     }
 
-    /// The last sync as the row's title, as the sidebar says it ("Synced 4 minutes ago").
-    private var statusTitle: String {
-        // Sync Now pressed: said while it runs, not the last result under a spinner.
-        if model.isSyncInProgress { return L("profiles.sync.syncing") }
-        guard let status = model.lastSyncStatus else { return L("profiles.sync.notYet") }
-        if status.error != nil { return L("profiles.sync.failed") }
-        return String(format: L("profiles.sync.synced"), status.date.shownRelative)
+    private func statusRow(_ line: SyncLine, at now: Date) -> some View {
+        let status = model.syncTarget == nil ? nil : model.lastSyncStatus
+        let held = line.isHeld(at: now)
+        let canRetry = line.needsAttention && !held && line != .attention(.conflicts) && line != .attention(.review)
+        return SettingCustomRow(line.title(at: now)) {
+            if let success = status?.lastSuccess {
+                Text(String(format: L("sync.status.lastSuccess"), success.shown(date: .abbreviated, time: .shortened)))
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let status, !model.isSyncInProgress {
+                Text(Self.statusText(status, at: now))
+                    .font(.lumenBody)
+                    .foregroundStyle(line.needsAttention ? Theme.warning : Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.syncTarget == .account, model.accountSyncOffered, (status.overQuota ?? 0) > 0, let page = accountPage {
+                    Button(L("sync.account.openPage")) { SystemOpen.openWebsite(page) }
+                        .buttonStyle(.lumenSecondary)
+                        .padding(.top, 4)
+                }
+            }
+            if model.syncTarget != nil && line != .accountNeeded && model.hasRunningProfiles {
+                Text(L("sync.stopFirst"))
+                    .font(.lumenSecondary)
+                    .foregroundStyle(Theme.textTertiary)
+                    .padding(.top, 2)
+            }
+        } control: {
+            HStack(spacing: 8) {
+                if model.isSyncInProgress { ProgressView().controlSize(.small) }
+                if line != .accountNeeded {
+                    Button(canRetry ? L("sync.status.retry") : L("sync.now")) { Task { await model.syncNow() } }
+                        .buttonStyle(.lumenSecondary)
+                        .disabled(model.syncTarget == nil || model.isWorking || model.hasRunningProfiles || held)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.sync))
+                        #endif
+                }
+            }
+        }
     }
 
-    /// Under it: what went and came, or when and why it failed; and with whose master password a
-    /// new device joins.
-    private var statusText: String? {
-        guard let status = model.lastSyncStatus else { return nil }
+    static func statusText(_ status: DeviceSettings.SyncStatus, at now: Date) -> String {
         let when = status.date.shown(date: .abbreviated, time: .shortened)
-        // Held by the server until a date (`sync_on_hold`): what it said, not a failure of its own.
-        if isHeld { return AccountSyncText.onHold(status.heldUntil) }
-        if let error = status.error { return String(format: L("sync.status.failed"), when, error) }
+        let attempt = String(format: L("sync.status.attempt"), when) + "\n"
+        if let until = status.heldUntil {
+            return attempt + (until > now ? AccountSyncText.onHold(until) : L("sync.status.resumed"))
+        }
+        if let error = status.error { return attempt + error }
         var parts = [String(format: L("sync.status.uploaded"), status.pushed),
                      String(format: L("sync.status.downloaded"), status.pulled)]
         if status.merged > 0 { parts.append(String(format: L("sync.status.merged"), status.merged)) }
-        if status.conflicts > 0 { parts.append(String(format: L("sync.status.conflicts"), status.conflicts)) }
-        if status.deferred > 0 { parts.append(String(format: L("sync.status.deferred"), status.deferred)) }
-        if let overQuota = status.overQuota { parts.append(String(format: L("sync.status.overQuota"), overQuota)) }
-        if let tooLarge = status.tooLarge { parts.append(String(format: L("sync.status.tooLarge"), tooLarge)) }
-        var synced = parts.joined(separator: " · ")
-        // The plan's sync space full: said in words, under the counts (§16.1).
-        if status.overQuota != nil { synced += "\n" + L("sync.account.overQuota") }
+        var lines = [parts.joined(separator: " · ")]
+        // Quota and size are reasons within the deferred total.
+        var deferred: [String] = []
+        if status.deferred > 0 { deferred.append(String(format: L("sync.status.deferred"), status.deferred)) }
+        if let count = status.overQuota { deferred.append(String(format: L("sync.status.overQuota"), count)) }
+        if let count = status.tooLarge { deferred.append(String(format: L("sync.status.tooLarge"), count)) }
+        if !deferred.isEmpty { lines.append(deferred.joined(separator: " · ")) }
+        if status.conflicts > 0 { lines.append(String(format: L("sync.status.conflicts"), status.conflicts)) }
+        if let count = status.unreadable { lines.append(String(format: L("sync.status.unreadable"), count)) }
+        if let count = status.settingsToReview { lines.append(String(format: L("sync.status.review"), count)) }
+        if (status.overQuota ?? 0) > 0 { lines.append(L("sync.account.overQuota")) }
+        let synced = (status.issue == nil ? "" : attempt) + lines.joined(separator: "\n")
         // Whose master password a new device joins with (SyncReport.PasswordHeader).
         switch status.passwordHeader {
         case .published?: return synced + "\n" + L("sync.status.passwordPublished")
@@ -362,5 +409,74 @@ struct SyncSettingsView: View {
         panel.message = L("sync.folder.panel")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.setSyncFolder(url)
+    }
+}
+
+/// A dated summary of matching profile files. A missing receipt cannot establish
+/// whether an older copy is still present at the destination.
+struct SyncCopiesView: View {
+    let target: DeviceSettings.SyncTarget
+    let status: DeviceSettings.SyncStatus?
+
+    private var destination: String {
+        switch target {
+        case .account: return L("sync.mode.account")
+        case .folder: return L("sync.mode.folder")
+        case .server: return L("sync.mode.server")
+        }
+    }
+
+    private func title(_ kind: ProfileSyncFile) -> String {
+        switch kind {
+        case .config: return L("sync.copies.settings")
+        case .bookmarks: return L("inspector.bookmarks")
+        case .history: return L("inspector.history")
+        case .passwords: return L("editor.section.passwords")
+        case .cookies: return L("editor.cookies")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsCaption(L("sync.copies.title"))
+            if let status, let copies = status.copies {
+                Text(String(format: L("sync.copies.when"), status.date.shown(date: .abbreviated, time: .shortened)))
+                    .foregroundStyle(Theme.textSecondary)
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
+                    GridRow {
+                        Text(L("sync.copies.kind")).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(L("sync.copies.local"))
+                        Text(destination)
+                    }
+                    .foregroundStyle(Theme.textTertiary)
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    ForEach(ProfileSyncFile.allCases, id: \.self) { kind in
+                        let count = copies[kind.rawValue]
+                        let local = count?.local ?? 0
+                        let confirmed = count?.confirmed ?? 0
+                        GridRow {
+                            Text(title(kind))
+                            Text(String(local)).gridColumnAlignment(.trailing)
+                            Text(String(confirmed)).gridColumnAlignment(.trailing)
+                                .foregroundStyle(confirmed < local ? Theme.warning : Theme.textPrimary)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(String(format: L("sync.copies.spoken"), title(kind), local, destination, confirmed))
+                    }
+                }
+                .font(.lumenBody)
+                .monospacedDigit()
+                .foregroundStyle(Theme.textPrimary)
+                Text(L("sync.copies.note"))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(L("sync.copies.unknown"))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.lumenSecondary)
+        .padding(.bottom, 10)
     }
 }

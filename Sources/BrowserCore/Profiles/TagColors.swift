@@ -95,6 +95,44 @@ extension TagColors {
         try file(for: vault).load() ?? TagColors()
     }
 
+    public struct EditConflict: Error {}
+
+    /// A sync can already have installed new labels even if a later request
+    /// fails. Apply just the edited choice to the latest file. If another
+    /// replacement wins during encoding, read its choices and try again.
+    public static func edit(_ color: Int?, for tag: String, in vault: UnlockedVault) throws -> TagColors {
+        let file = try file(for: vault)
+        guard let url = file.url else { throw CoreError.invalidConfiguration("Missing labels location") }
+        let wanted = color.flatMap { (0..<ProfileAvatarStyle.colorCount).contains($0) ? $0 : nil }
+        for _ in 0..<3 {
+            let copy = try SecureFile.Observation(url)
+            do {
+                var latest = TagColors()
+                var keep = false
+                if try copy.status().exists {
+                    // A read failure is not evidence that a document is damaged.
+                    let sealed = try SecureFile.read(url)
+                    do {
+                        latest = try file.decode(sealed)
+                    } catch {
+                        if case CoreError.newerFormat = error { throw error }
+                        keep = true
+                    }
+                }
+                if latest.color(of: tag) == wanted || key(tag).isEmpty {
+                    try copy.requireUnchanged()
+                    return latest
+                }
+                latest.set(wanted, for: tag)
+                try copy.write(file.encode(latest), keepingUnreadable: keep)
+                return latest
+            } catch is SecureFile.Changed {
+                continue
+            }
+        }
+        throw EditConflict()
+    }
+
     /// Writes them — never over a newer version's copy, nor over one that does not open (moved aside
     /// as `labels.bin.unreadable` first).
     public func save(to vault: UnlockedVault) throws {

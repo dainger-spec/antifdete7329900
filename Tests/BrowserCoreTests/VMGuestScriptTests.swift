@@ -41,11 +41,11 @@ final class VMGuestScriptTests: XCTestCase {
 
     /// The commands the script calls and what stands for each: the real tool where it only reads
     /// or works on the test's own files, a recorder where it would change a system.
-    private static let passedOn = ["sed", "head", "ls", "mkdir", "cksum", "cut", "tr", "cp", "chmod", "rm", "mv", "mktemp", "grep", "perl"]
+    private static let passedOn = ["awk", "sed", "head", "ls", "mkdir", "cksum", "cut", "tr", "cp", "chmod", "rm", "mv", "mktemp", "grep", "perl"]
     private static let recorded = ["defaults", "scutil", "systemsetup", "osascript", "open", "killall", "shutdown", "chown", "ln",
                                    "mount", "mount_virtiofs", "sysadminctl", "pmset", "mdutil", "softwareupdate", "sntp",
                                    "caffeinate", "install"]
-    private static let answered = ["sh", "sleep", "launchctl", "sudo", "stat", "id", "pgrep", "sw_vers", "logger",
+    private static let answered = ["iostat", "vm_stat", "sh", "sleep", "launchctl", "sudo", "stat", "id", "pgrep", "sw_vers", "logger",
                                    "sysctl", "fdesetup", "stty", "readlink"]
 
     private func stub(_ name: String, _ body: String) throws {
@@ -107,6 +107,18 @@ final class VMGuestScriptTests: XCTestCase {
             [ -z "$OSASCRIPT_NOISE" ] || echo "$OSASCRIPT_NOISE" >&2
             if [ -n "$OSASCRIPT_ERROR" ]; then echo "$OSASCRIPT_ERROR" >&2; exit 1; fi
             echo "${OSASCRIPT_ANSWER-set}"
+            """)
+        try stub("iostat", """
+            echo 'us sy id 1m 5m 15m'
+            echo '0 1 99 0 0 0'
+            [ -n "$ONLY_BOOT_AVERAGE" ] || echo '20 15 65 0 0 0'
+            """)
+        try stub("vm_stat", """
+            echo 'Mach Virtual Memory Statistics: (page size of 16384 bytes)'
+            echo 'Pages active: 100.'
+            echo 'Pages wired down: 30.'
+            echo 'Pages stored in compressor: 80.'
+            echo 'Pages occupied by compressor: 15.'
             """)
         try stub("sh", "exec /bin/sh \"$@\"")
         // No waiting: and after as many waits as the test says, Lumen's request to shut down.
@@ -229,6 +241,70 @@ final class VMGuestScriptTests: XCTestCase {
         var said: [String] = []
         for line in text.split(separator: "\n").map(String.init) where said.last != line { said.append(line) }
         return said
+    }
+
+    #if os(macOS)
+    /// Exercise the shipped parser against this Mac's real tool output. Only
+    /// the two aggregate, read-only measurements leave the stub environment.
+    func testGuestActivityMatchesActualMacCounterOutput() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["LUMEN_TEST_MAC_COUNTERS"] == "1")
+        for (tool, path) in [("iostat", "/usr/sbin/iostat"), ("vm_stat", "/usr/bin/vm_stat")] {
+            let capture = root.appendingPathComponent(tool + ".txt").path
+            try stub(tool, "\(path) \"$@\" | /usr/bin/tee '\(capture)'")
+        }
+        // The second CPU reading is one second later. Keep the simulated
+        // guest alive until the worker has published or the loop times out.
+        let reply = share.appendingPathComponent("lumen-usage")
+        let shutdown = share.appendingPathComponent("lumen-shutdown")
+        let ticks = root.appendingPathComponent("ticks")
+        try stub("sleep", """
+            /bin/sleep 0.1
+            echo tick >> '\(ticks.path)'
+            if [ -f '\(reply.path)' ] || [ "$(/usr/bin/wc -l < '\(ticks.path)')" -ge 100 ]; then
+              : > '\(shutdown.path)'
+            fi
+            """)
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        try Data(id.utf8).write(to: share.appendingPathComponent("lumen-usage-request"))
+        try boot(settings: VMGuestSettings(profile: VMProfile(name: "Counters")).text)
+        let sample = try XCTUnwrap(VMGuestUsage(String(contentsOf: reply, encoding: .utf8), request: id))
+        let cpu = try String(contentsOf: root.appendingPathComponent("iostat.txt"), encoding: .utf8)
+        let rows = cpu.split(whereSeparator: \.isNewline).map { $0.split(whereSeparator: \.isWhitespace) }
+        let column = try XCTUnwrap(rows.first { $0.contains("id") }?.firstIndex(of: "id"))
+        let last = try XCTUnwrap(rows.last)
+        guard last.indices.contains(column) else { return XCTFail("Missing idle CPU column") }
+        let idle = try XCTUnwrap(Int(last[column]))
+        XCTAssertEqual(sample.cpuPercent, 100 - idle)
+        let pages = try String(contentsOf: root.appendingPathComponent("vm_stat.txt"), encoding: .utf8)
+        func bytes(_ field: String) throws -> UInt64 {
+            let line = try XCTUnwrap(pages.split(whereSeparator: \.isNewline).first { $0.hasPrefix(field + ":") })
+            let count = try XCTUnwrap(UInt64(line.filter(\.isNumber)))
+            return count * UInt64(getpagesize())
+        }
+        XCTAssertEqual(sample.active, try bytes("Pages active"))
+        XCTAssertEqual(sample.wired, try bytes("Pages wired down"))
+        XCTAssertEqual(sample.compressed, try bytes("Pages occupied by compressor"))
+    }
+    #endif
+
+    func testGuestActivityOnlyOnRequestAndOnlyIntervalCPU() throws {
+        let request = share.appendingPathComponent("lumen-usage-request")
+        let reply = share.appendingPathComponent("lumen-usage")
+        let id = String(repeating: "A", count: 32)
+        let settings = VMGuestSettings(profile: VMProfile(name: "Activity")).text
+        try boot(settings: settings)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reply.path))
+        try Data(id.utf8).write(to: request)
+        try boot(settings: settings, environment: ["SLEEPS_BEFORE_SHUTDOWN":"12", "ONLY_BOOT_AVERAGE":"1"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reply.path))
+        try Data(id.utf8).write(to: request)
+        try boot(settings: settings, environment: ["SLEEPS_BEFORE_SHUTDOWN":"12"])
+        let sample = try XCTUnwrap(VMGuestUsage(String(contentsOf: reply, encoding: .utf8), request: id))
+        XCTAssertEqual(sample.cpuPercent, 35)
+        XCTAssertEqual(sample.active, 1_638_400)
+        XCTAssertEqual(sample.wired, 491_520)
+        XCTAssertEqual(sample.compressed, 245_760)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
     }
 
     // MARK: - What a profile's settings do

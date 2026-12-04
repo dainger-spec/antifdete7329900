@@ -134,11 +134,29 @@ final class BrowserTab: NSObject, PasswordAutoFillHost, AnswersProfileChallenges
 
     var displayTitle: String {
         if let title = webView.title, !title.isEmpty { return title }
-        if let host = webView.url?.host { return host }
+        if let host = restorableURL?.host { return host }
         return L("tab.newTab")
     }
 
     var url: URL? { webView.url }
+
+    /// Keep a queued or failed restore in the next snapshot, including a quit
+    /// before WebKit has a URL. Never use this fallback as the document origin.
+    private var savedAddress: URL?
+    private(set) var awaitingRestore = false
+    var restorableURL: URL? { savedAddress ?? url }
+
+    func queueRestore(_ address: URL) {
+        savedAddress = address
+        awaitingRestore = true
+    }
+
+    func startRestoreIfNeeded() {
+        guard awaitingRestore, let address = savedAddress else { return }
+        awaitingRestore = false
+        requestedURL = address
+        webView.load(URLRequest(url: address))
+    }
     /// The address the person asked this tab to load — the address bar, a bookmark, a new tab with an
     /// address — until that load commits or fails: the address bar shows it while it loads.
     private(set) var requestedURL: URL?
@@ -160,6 +178,8 @@ final class BrowserTab: NSObject, PasswordAutoFillHost, AnswersProfileChallenges
     /// Loads `url`; returns the navigation it started (see `hasCommitted`).
     @discardableResult
     func load(_ url: URL) -> WKNavigation? {
+        awaitingRestore = false
+        savedAddress = nil
         startsEmpty = false
         resumeAfterStop()
         requestedURL = url
@@ -335,16 +355,19 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if let navigation { committedNavigations.add(navigation) }
+        if let url = webView.url, OpenTabs.isRestorable(url) { savedAddress = nil }
         requestedURL = nil
         passwords.closeSuggestions()
         if let url = webView.url { recordVisit(url) }
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        savedAddress = nil
         download.delegate = self
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        savedAddress = nil
         download.delegate = self
     }
 

@@ -22,9 +22,9 @@ import WebKit
 ///   * a tab's address is asked of the tab by the names Safari has for it, then of the tab's web
 ///     view; with neither, each window is read as the one page in front of it — the profile then
 ///     gets that page back, not its other tabs, and `source` says so;
-///   * a tab is opened by Safari's own File › New Tab at End and the tab's `loadURL:`, the tab
-///     that was shown is reached with Window › Show Next Tab or Show Previous Tab. When one of
-///     them is not taken, the tabs opened so far stay and nothing else is tried.
+///   * restoration assembles the strip using Safari's own New Tab at End, selects
+///     the saved item once, and schedules page loads independently. The older
+///     menu-by-menu path remains available when the native strip is unavailable.
 @MainActor
 enum SafariTabs {
     private static let log = Logger(subsystem: "PrivacyBrowser", category: "SafariTabs")
@@ -288,10 +288,12 @@ enum SafariTabs {
         return read
     }
 
+    enum Coverage { case complete, partial, legacy }
+
     /// What Safari's open windows hold, as a start can open it again, and whether there was a
     /// window to read at all. Read from Safari's tabs; when this Safari's tabs tell no page, from
     /// the page in front of each window.
-    static func snapshot(excluding closing: NSWindow? = nil) -> (windows: [OpenTabs.Window], looked: Bool) {
+    static func snapshot(excluding closing: NSWindow? = nil) -> (windows: [OpenTabs.Window], looked: Bool, coverage: Coverage) {
         // Each reading starts again from Safari's first name for a tab's address: a name set aside
         // once — a tab group's tab in front on its way to its page, a moment before its address is
         // set — stayed set aside for the rest of the process, every name and then the web views in
@@ -328,15 +330,70 @@ enum SafariTabs {
                     let key = tab.window.map { ObjectIdentifier($0) }
                     let number = key.flatMap { numbers[$0] } ?? numbers.count
                     if let key { numbers[key] = number }
-                    return ObservedTab(window: number, url: tab.url, isSelected: tab.isSelected)
+                    let url = addressForSnapshot(tab)
+                    if let url, OpenTabs.isRestorable(url) {
+                        knownPages.setObject(url as NSURL, forKey: tab.item)
+                    } else {
+                        knownPages.removeObject(forKey: tab.item)
+                    }
+                    // A temporary submission must never become the indefinite
+                    // knownPages fallback for a later blank tab.
+                    let retained = pendingAddress(for: tab) ?? url
+                    return ObservedTab(window: number, url: retained, isSelected: tab.isSelected)
                 }
-                return (OpenTabs.windows(of: seen), true)
+                let coverage = trackStrips(open, excluding: closing)
+                return (OpenTabs.windows(of: seen), true, coverage)
             }
         }
         let windows = NSApp.windows.filter { $0 !== closing && isOpen($0) }
         source = "the page in front of each window (this Safari's tabs tell no page)"
         let seen = windows.enumerated().map { ObservedTab(window: $0.offset, url: SafariChromeHost.frontPage(in: $0.element)?.url, isSelected: true) }
-        return (OpenTabs.windows(of: seen), !windows.isEmpty)
+        return (OpenTabs.windows(of: seen), !windows.isEmpty, .legacy)
+    }
+
+    // Compare only the native selection and count between full reads.
+    // Defer the full read (including the window server) to the coalesced
+    // save. Keep the periodic foreground read for moves and older Safari builds.
+    private final class StripObservation {
+        weak var view: NSTabView?
+        let selected: ObjectIdentifier?
+        let count: Int
+
+        @MainActor init(_ view: NSTabView) {
+            self.view = view
+            selected = view.selectedTabViewItem.map(ObjectIdentifier.init)
+            count = view.numberOfTabViewItems
+        }
+
+        @MainActor var changed: Bool {
+            guard let view else { return true }
+            return count != view.numberOfTabViewItems || selected != view.selectedTabViewItem.map(ObjectIdentifier.init)
+        }
+    }
+
+    private static var observed: [ObjectIdentifier: StripObservation] = [:]
+
+    /// A partial list, including the fallback that sees just the front page,
+    /// must never replace a complete strip during background saving.
+    private static func trackStrips(_ tabs: [Tab], excluding closing: NSWindow?) -> Coverage {
+        observed.removeAll(keepingCapacity: true)
+        let windows = NSApp.windows.filter { $0 !== closing && isOpen($0) }
+        var complete = !windows.isEmpty
+        let grouped = Dictionary(grouping: tabs, by: { $0.window.map(ObjectIdentifier.init) })
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            guard let own = grouped[key], let view = (own.first?.item as? NSTabViewItem)?.tabView else {
+                complete = false
+                continue
+            }
+            observed[key] = StripObservation(view)
+            if own.count != view.numberOfTabViewItems || !own.contains(where: \.isSelected)
+                || !own.allSatisfy({ ($0.item as? NSTabViewItem)?.tabView === view }) {
+                complete = false
+            }
+        }
+        if complete { return .complete }
+        return tabs.contains(where: { $0.item is NSTabViewItem }) ? .partial : .legacy
     }
 
     // MARK: Keeping
@@ -351,26 +408,74 @@ enum SafariTabs {
     /// profile leaves open has been read, and windows on their way out are not read again.
     private static var isLeaving = false
 
-    /// Keeps the profile's session told what Safari's windows hold, from the first window on: a
-    /// tab closes and a page changes with nothing to hear it by, so the windows are read every few
-    /// seconds while the person is in them — Safari's list of tabs asks the window server, and
-    /// thirty profiles in the background must not each ask it for nothing (docs/SCALE.md) — and
-    /// once more as the app leaves the front, as a window closes and as the profile stops (`note`).
-    static func follow() {
-        // A window opened after the last one closed is read again.
-        isLeaving = false
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 5, repeats: true) { _ in
-            Task { @MainActor in
-                if NSApp.isActive { SafariTabs.note() }
+    private static var readCompleteStrip = false
+    private static var watching = false
+    private static var lastFullRead = 0.0
+
+    /// Safari does not reliably send a window update when only the selected tab
+    /// changes. While active, cheaply check the known tab views. The full scan
+    /// still runs every five seconds for reordering and older Safari versions.
+    private static func watchSelection() {
+        guard timer == nil, NSApp.isActive, ProfileNetworkGuard.session?.keepsTabs == true else { return }
+        let poll = Timer(timeInterval: 0.3, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard !isLeaving, !isReopening, !reopenedInPart else { return }
+                if ProcessInfo.processInfo.systemUptime - lastFullRead >= 5 || observed.values.contains(where: \.changed) {
+                    ProfileNetworkGuard.session?.requestTabSave()
+                }
             }
         }
-        timer.tolerance = 1
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-        _ = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in SafariTabs.note() }
+        poll.tolerance = 0.08
+        RunLoop.main.add(poll, forMode: .common)
+        timer = poll
+    }
+
+    static func follow() {
+        isLeaving = false
+        readCompleteStrip = false
+        knownPages.removeAllObjects()
+        submissions.removeAllObjects()
+        provisional.removeAllObjects()
+        ProfileNetworkGuard.session?.requestTabSave()
+        watchSelection()
+        guard !watching else { return }
+        watching = true
+        let center = NotificationCenter.default
+        _ = center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                timer?.invalidate()
+                timer = nil
+                ProfileNetworkGuard.session?.requestTabSave()
+            }
         }
+        _ = center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                watchSelection()
+                ProfileNetworkGuard.session?.requestTabSave()
+            }
+        }
+        _ = center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { ProfileNetworkGuard.session?.requestTabSave() }
+        }
+    }
+
+    #if DEBUG
+    // The isolated close-button test can reproduce a strip already partly
+    // dismantled when willClose arrives, independently of this Safari version.
+    static var shortenFinalReadForCheck = false
+    #endif
+    private static weak var sampledCloseWindow: NSWindow?
+    private static var beforeClose: OpenTabs?
+
+    static func discardCloseSample() {
+        sampledCloseWindow = nil
+        beforeClose = nil
+    }
+
+    static func captureBeforeClose(_ window: NSWindow) {
+        guard let tabs = note(), tabs.windows.count == 1 else { return }
+        sampledCloseWindow = window
+        beforeClose = tabs
     }
 
     /// Reads Safari's windows and tells the profile's session what they hold (`BrowserSession`),
@@ -382,16 +487,54 @@ enum SafariTabs {
     /// last window may have let its tabs go by the time its closing is heard: read empty then,
     /// what was read a moment before stands. `leaving`: every window is about to be closed for a
     /// stop — read now, and not again as they go.
-    static func note(closing: NSWindow? = nil, isLast: Bool = false, leaving: Bool = false) {
-        guard SafariChromeHost.isHosting, !isLeaving else { return }
-        defer { if isLast || leaving { isLeaving = true } }
+    @discardableResult
+    static func note(closing: NSWindow? = nil, isLast: Bool = false, leaving: Bool = false) -> OpenTabs? {
+        guard SafariChromeHost.isHosting, !isLeaving else { return nil }
+        defer {
+            if closing != nil || leaving { discardCloseSample() }
+            if isLast || leaving {
+                isLeaving = true
+                timer?.invalidate()
+                timer = nil
+                observed.removeAll()
+            }
+        }
         guard !isReopening, !reopenedInPart, BrowsingPreferences.current.restoreTabs,
-              let session = ProfileNetworkGuard.session else { return }
+              let session = ProfileNetworkGuard.session else { return nil }
+        // If the close notification sees no window, or only a partial strip,
+        // finishSavingTabs still needs the complete sample from the button.
+        let pressed = isLast && closing != nil && sampledCloseWindow === closing ? beforeClose : nil
+        if let pressed { session.keepOpenTabs(pressed) }
+        lastFullRead = ProcessInfo.processInfo.systemUptime
         let read = snapshot(excluding: isLast ? nil : closing)
-        guard read.looked else { return }
-        let tabs = OpenTabs(windows: read.windows)
-        if isLast, tabs.windows.isEmpty { return }
+        guard read.looked else { return nil }
+        // Keep older Safari's stop-only fallback when this run has never
+        // exposed a full native strip. Never replace a known strip with it.
+        switch read.coverage {
+        case .partial: return nil
+        case .legacy where readCompleteStrip: return nil
+        case .legacy: break
+        case .complete: readCompleteStrip = true
+        }
+        #if DEBUG
+        let windows: [OpenTabs.Window]
+        if isLast, shortenFinalReadForCheck, read.windows.count == 1, read.windows[0].tabs.count == 7 {
+            windows = [.init(tabs: Array(read.windows[0].tabs.prefix(4)))]
+            NSLog("Fixture simulated a late four-tab read")
+        } else {
+            windows = read.windows
+        }
+        #else
+        let windows = read.windows
+        #endif
+        let tabs = OpenTabs(windows: windows)
+        if let pressed, pressed.windows[0].tabs.count > (tabs.windows.first?.tabs.count ?? 0) {
+            return pressed
+        }
+        if isLast, tabs.windows.isEmpty { return nil }
         session.keepOpenTabs(tabs)
+        if closing != nil, !isLast { session.requestTabSave() }
+        return read.coverage == .complete ? tabs : nil
     }
 
     // MARK: Opening
@@ -525,15 +668,342 @@ enum SafariTabs {
         }
     }
 
+    // MARK: Restoring a saved strip
+
+    /// An address still being opened belongs to the tab, not its position or title.
+    /// A snapshot during loading must retain it. A closed tab drops out naturally.
+    /// Never use the saved address as evidence of what page is actually on screen.
+    // One temporarily unreadable item must not discard new tabs added since
+    // the previous save. Only consult the address while that exact item is
+    // still present. Closing a tab or leaving for an internal page forgets it.
+    private static let knownPages = NSMapTable<NSObject, NSURL>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+    private static let restoringAddresses = NSMapTable<NSObject, NSURL>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
+    // A new tab can still report Safari's start page after Return, especially
+    // when the user immediately switches tabs. Keep an explicit submission on
+    // that exact live item only. Never infer a URL from unsubmitted editor text.
+    private final class Submission {
+        let url: URL
+        let initial: URL?
+        let until = ContinuousClock.now.advanced(by: .seconds(15))
+        init(_ url: URL, initial: URL?) { self.url = url; self.initial = initial }
+    }
+
+    private static let submissions = NSMapTable<NSObject, Submission>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
+    // A link, bookmark or native field action can bypass the Return handler.
+    // Remember the first provisional web navigation on the view itself, even
+    // if Safari briefly reports the start page again after switching tabs.
+    private static let provisional = NSMapTable<WKWebView, Submission>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
+    static func navigationChanged(in page: WKWebView, from previous: URL?) {
+        guard SafariChromeHost.isHosting, ProfileNetworkGuard.session?.keepsTabs == true,
+              BrowsingPreferences.current.restoreTabs else { return }
+        let prior = provisional.object(forKey: page)
+        guard let url = page.url, OpenTabs.isRestorable(url) else {
+            if let current = page.url, current != prior?.initial { provisional.removeObject(forKey: page) }
+            return
+        }
+        guard url.user == nil, url.password == nil,
+              (page.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) != true else {
+            provisional.removeObject(forKey: page)
+            return
+        }
+        provisional.setObject(Submission(url, initial: prior?.initial ?? previous), forKey: page)
+    }
+
+    static func navigationCommitted(in page: WKWebView) {
+        provisional.removeObject(forKey: page)
+    }
+
+    static func submitted(_ url: URL, in window: NSWindow) {
+        guard ProfileNetworkGuard.session?.keepsTabs == true, BrowsingPreferences.current.restoreTabs,
+              let item = selectedItem(in: window) else { return }
+        submissions.removeObject(forKey: item)
+        guard OpenTabs.isRestorable(url), url.user == nil, url.password == nil,
+              !HostedDownloads.shared.addresses.contains(url) else { return }
+        let initial = statedAddress(of: item) ?? webView(of: item)?.url
+        guard initial.map(OpenTabs.isRestorable) != true,
+              (webView(of: item)?.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) != true else { return }
+        submissions.setObject(Submission(url, initial: initial), forKey: item)
+        ProfileNetworkGuard.session?.requestTabSave()
+    }
+
+    private static func pendingAddress(for tab: Tab) -> URL? {
+        let submitted = submissions.object(forKey: tab.item)
+        guard submitted != nil || provisional.count > 0 else { return nil }
+        if tab.url.map(OpenTabs.isRestorable) == true {
+            if submitted != nil, let page = webView(of: tab.item), page.backForwardList.currentItem?.url == tab.url {
+                submissions.removeObject(forKey: tab.item)
+            }
+            return nil
+        }
+        let page = webView(of: tab.item)
+        guard let pending = page.flatMap({ provisional.object(forKey: $0) }) ?? submitted else { return nil }
+        let downloads = HostedDownloads.shared.addresses
+        guard ContinuousClock.now < pending.until, !downloads.contains(pending.url),
+              tab.url == nil || tab.url == pending.initial else {
+            submissions.removeObject(forKey: tab.item)
+            if let page { provisional.removeObject(forKey: page) }
+            return nil
+        }
+        if let live = page?.url, OpenTabs.isRestorable(live) {
+            if page?.backForwardList.currentItem?.url == live { submissions.removeObject(forKey: tab.item) }
+            return downloads.contains(live) ? nil : live
+        }
+        if (page?.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) == true {
+            submissions.removeObject(forKey: tab.item)
+            return nil
+        }
+        return pending.url
+    }
+
+    private static func addressForSnapshot(_ tab: Tab) -> URL? {
+        let downloads = HostedDownloads.shared.addresses
+        let saved = restoringAddresses.object(forKey: tab.item) as URL?
+        if let url = tab.url, OpenTabs.isRestorable(url) {
+            // Safari can publish a provisional URL, then briefly report no URL
+            // when another tab is selected. Only retire the queued address once
+            // WebKit has committed the page. A background read must not consume
+            // the fallback needed by the next read.
+            if saved != nil, webView(of: tab.item)?.backForwardList.currentItem?.url == url {
+                restoringAddresses.removeObject(forKey: tab.item)
+            }
+            return url
+        }
+        if let address = statedAddress(of: tab.item), downloads.contains(address) {
+            restoringAddresses.removeObject(forKey: tab.item)
+            return nil
+        }
+        if let saved {
+            guard !downloads.contains(saved) else {
+                restoringAddresses.removeObject(forKey: tab.item)
+                return nil
+            }
+            return saved
+        }
+        // Respect explicit non-web destinations, including the start page.
+        guard tab.url == nil else { return tab.url }
+        // The getter that worked for the foreground tab may still be empty
+        // for a newly submitted background navigation.
+        for name in addressGetters where !distrusted.contains(name) {
+            let value = object(tab.item, name)
+            let url = (value as? URL) ?? (value as? String).flatMap { URL(string: $0) }
+            if let url, OpenTabs.isRestorable(url) { return downloads.contains(url) ? nil : url }
+        }
+        if let page = webView(of: tab.item), let url = page.url,
+           OpenTabs.isRestorable(url), page.isLoading || page.backForwardList.currentItem?.url == url {
+            return downloads.contains(url) ? nil : url
+        }
+        guard let known = knownPages.object(forKey: tab.item) as URL?, !downloads.contains(known) else { return nil }
+        return known
+    }
+
+    private final class PendingPage {
+        weak var item: NSTabViewItem?
+        let address: URL
+
+        @MainActor
+        var selected: Bool {
+            guard let item else { return false }
+            return item.tabView?.selectedTabViewItem === item
+        }
+
+        init(_ item: NSTabViewItem, _ address: URL) {
+            self.item = item
+            self.address = address
+        }
+    }
+
+    private struct Strip {
+        let window: NSWindow
+        let items: [NSTabViewItem]
+        let saved: OpenTabs.Window
+    }
+
+    /// Safari attaches the web views on the following turns of the main loop.
+    /// Once the strip has settled, select by item identity.
+    /// Repeated Next Tab commands can coalesce and land on the wrong page.
+    private static func assemble(_ saved: OpenTabs.Window, in window: NSWindow) -> Strip? {
+        guard let first = selectedItem(in: window) as? NSTabViewItem,
+              let strip = first.tabView, strip.numberOfTabViewItems == 1 else { return nil }
+        var made = [first]
+        for _ in saved.tabs.dropFirst() {
+            guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window),
+                  strip.numberOfTabViewItems == made.count + 1 else { break }
+            made.append(strip.tabViewItem(at: made.count))
+        }
+        for (item, address) in zip(made, saved.tabs) {
+            restoringAddresses.setObject(address as NSURL, forKey: item)
+        }
+        return Strip(window: window, items: made, saved: saved)
+    }
+
+    /// A menu action can return while Safari is still selecting the new tabs.
+    /// Wait as before unless the last selection and every profile page are in place.
+    /// Reading existing views here must never create a page or start a request.
+    private static func readyToSelect(_ strips: [Strip]) -> Bool {
+        guard let store = ProfileNetworkGuard.session?.dataStore else { return false }
+        return strips.allSatisfy { strip in
+            guard strip.items.count == strip.saved.tabs.count, let last = strip.items.last,
+                  let view = last.tabView, view.selectedTabViewItem === last else { return false }
+            return strip.items.allSatisfy { item in
+                item.tabView === view && existingProfilePage(of: item, in: store) != nil
+            }
+        }
+    }
+
+    /// Only the brief construction of the tab strip is hidden. Network delays
+    /// never hold the window back. Older Safari versions keep the menu path.
+    static func reopen(_ windows: [OpenTabs.Window], first: NSWindow) {
+        guard let leading = windows.first, let address = leading.tabs.first else { return }
+        let assemblyStarted = ContinuousClock.now
+        #if DEBUG
+        FirstTabPresentation.mark("assemble")
+        #endif
+        isReopening = true
+        reopenedInPart = false
+        guard let main = assemble(leading, in: first) else {
+            first.ignoresMouseEvents = false
+            first.alphaValue = 1
+            startWebPage(address, in: first)
+            reopenUsingMenus(windows, first: first)
+            return
+        }
+        var strips = [main]
+        for saved in windows.dropFirst() {
+            guard let controller = SafariChromeHost.openForTabRestore(), let window = controller.window else { break }
+            controller.showWindow(nil)
+            SafariProfileMarker.mark(window)
+            guard let strip = assemble(saved, in: window) else {
+                if let address = saved.tabs.first { startWebPage(address, in: window) }
+                window.ignoresMouseEvents = false
+                window.alphaValue = 1
+                break
+            }
+            strips.append(strip)
+        }
+        #if DEBUG
+        FirstTabPresentation.mark("assembled")
+        #endif
+        reopenedInPart = strips.count != windows.count || strips.contains { $0.items.count != $0.saved.tabs.count }
+        let resumePreviews = reopenedInPart ? nil : SafariRestorePreviews.skipBlankPreviews(in: strips.map(\.window))
+        Task { @MainActor in
+            #if DEBUG
+            FirstTabPresentation.mark("resumed")
+            #endif
+            if !readyToSelect(strips) {
+                #if DEBUG
+                FirstTabPresentation.mark("settling")
+                #endif
+                try? await Task.sleep(for: .milliseconds(160))
+            }
+            #if DEBUG
+            FirstTabPresentation.mark("select")
+            #endif
+            var pages: [PendingPage] = []
+            if !isLeaving {
+                for strip in strips where isOpen(strip.window) {
+                    if strip.items.indices.contains(strip.saved.selected) {
+                        let item = strip.items[strip.saved.selected]
+                        if let view = item.tabView {
+                            _ = PBCatchException { view.selectTabViewItem(item) }
+                            if view.selectedTabViewItem !== item { show(tab: strip.saved.selected, in: strip.window) }
+                        }
+                    }
+                    for index in strip.saved.loadOrder(restoredCount: strip.items.count) {
+                        pages.append(PendingPage(strip.items[index], strip.saved.tabs[index]))
+                    }
+                }
+                // Restore the original front window only while this launch still owns focus.
+                if strips.count > 1, NSApp.keyWindow === strips.last?.window, isOpen(first) {
+                    first.makeKeyAndOrderFront(nil)
+                }
+            }
+            resumePreviews?()
+            if !isLeaving {
+                loadRestoredPages(pages, preparation: assemblyStarted.duration(to: .now))
+            }
+            for strip in strips {
+                strip.window.ignoresMouseEvents = false
+                strip.window.alphaValue = 1
+                #if DEBUG
+                FirstTabPresentation.shown(strip.window)
+                #endif
+            }
+            isReopening = false
+            ProfileNetworkGuard.session?.requestTabSave()
+        }
+    }
+
+    /// Bound background navigations across all windows. Selection always has
+    /// priority. No operation in this queue activates a tab or raises a window.
+    private static func loadRestoredPages(_ pages: [PendingPage], preparation: Duration) {
+        let loading = NSHashTable<WKWebView>.weakObjects()
+        // Start the visible pages before revealing the windows. No network wait.
+        var pending: [PendingPage] = []
+        for entry in pages {
+            if entry.selected { submit(entry, tracking: loading) }
+            else { pending.append(entry) }
+        }
+        let first = pages.first(where: { $0.selected })?.item
+        // Slow strip preparation is a signal that WebKit may also need time
+        // to start its first process. This is a ceiling, never a fixed delay.
+        // A commit releases the queue immediately and user selections bypass it.
+        // With 135 tabs under CPU load, the first request took almost seven
+        // seconds to reach loopback after a three-second assembly. Allow that
+        // startup cost without extending the eight-second cap for a stalled site.
+        let budget = min(Duration.seconds(8), max(.seconds(2), preparation * 3))
+        let pacing = RestoredPagePacing(first: first.flatMap { webView(of: $0) } ?? loading.allObjects.first,
+                                        maximumWait: budget)
+        Task { @MainActor in
+            while !pending.isEmpty && !isLeaving {
+                try? await Task.sleep(for: .milliseconds(60))
+                guard !isLeaving else { return }
+                pending.removeAll { $0.item?.tabView == nil }
+                if let chosen = pending.firstIndex(where: { $0.selected }) {
+                    submit(pending.remove(at: chosen), tracking: loading)
+                } else if !pending.isEmpty, pacing.allowsBackground(loading.allObjects) {
+                    submit(pending.removeFirst(), tracking: loading)
+                }
+            }
+        }
+    }
+
+    private static func submit(_ entry: PendingPage, tracking loading: NSHashTable<WKWebView>) {
+        guard let item = entry.item, let window = item.tabView?.window, isOpen(window) else { return }
+        // Safari can still be loading its own Favorites page. Only a real navigation
+        // or an address the person entered takes precedence over the saved address.
+        guard AddressBarCommit.current?.initialTabID != ObjectIdentifier(item),
+              statedAddress(of: item).map(OpenTabs.isRestorable) != true else { return }
+        if let page = openingPage(in: window, tab: item) {
+            guard page.url.map(OpenTabs.isRestorable) != true else { return }
+            if page.load(URLRequest(url: entry.address)) != nil {
+                loading.add(page)
+                return
+            }
+        }
+        if !SafariChrome.load(entry.address, in: item) {
+            log.error("Safari could not start a restored page. Keeping its address for the next launch.")
+        }
+    }
+
     /// Opens what the profile left open, after its first window came up on the first of its
     /// pages: that window's other tabs, then the other windows with theirs, each with the tab that
     /// was shown in front; the first window ends in front, as it began. The windows are not read
     /// for keeping until every tab is there.
-    static func reopen(_ windows: [OpenTabs.Window], first: NSWindow) {
+    private static func reopenUsingMenus(_ windows: [OpenTabs.Window], first: NSWindow) {
         guard let leading = windows.first, leading.tabs.count > 1 || windows.count > 1 else { return }
         isReopening = true
         Task { @MainActor in
-            defer { isReopening = false }
+            defer {
+                isReopening = false
+                ProfileNetworkGuard.session?.requestTabSave()
+            }
             var opened = 1
             var complete = true
             for (index, kept) in windows.enumerated() {

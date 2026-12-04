@@ -16,6 +16,13 @@ struct SettingsView: View {
     @State var section: SettingsSection = SettingsView.lastSection
     /// The screenshots' updater, in place of the app's (`--render-ui-snapshots`).
     var previewUpdater: AppUpdater?
+    var writeReport: @MainActor (String) -> Bool = { copyReport($0, to: .general) }
+
+    static func copyReport(_ text: String, to board: NSPasteboard) -> Bool {
+        board.clearContents()
+        return board.setString(text, forType: .string)
+    }
+
     /// The account page's license, for the UI snapshots; the app's own otherwise.
     var previewLicense: LicenseModel?
     /// What is typed into the search field (`SettingsSearch`); the screenshots give one.
@@ -23,6 +30,18 @@ struct SettingsView: View {
     /// A setting asked for from elsewhere (the command palette), by its row's title: marked on its
     /// page until another page is chosen or something is typed into the search.
     @State private var revealed: String? = nil
+    @State private var beforeSearch: SettingsSection?
+
+    // Only an edit from the search field cancels a requested highlight.
+    // Clearing the query for a ⌘K jump must keep its new destination.
+    private var searchInput: Binding<String> {
+        Binding(get: { search }, set: { value in
+            if search.isEmpty && !value.isEmpty { beforeSearch = section }
+            if value.isEmpty { beforeSearch = nil }
+            revealed = nil
+            search = value
+        })
+    }
 
     static let size = CGSize(width: 1000, height: 700)
     static let sidebarWidth: CGFloat = 248
@@ -64,12 +83,12 @@ struct SettingsView: View {
         .onReceive(model.$settingsSection.compactMap { $0 }) { requested in
             section = requested
             search = ""
+            beforeSearch = nil
             revealed = model.settingsReveal
             model.settingsSection = nil
             model.settingsReveal = nil
         }
         .onChange(of: section) { _, shown in Self.lastSection = shown }
-        .onChange(of: search) { _, _ in revealed = nil }
     }
 
     /// Where the page last shown is kept: this Mac's preferences, as the app's other settings.
@@ -107,7 +126,16 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 2) {
             // The window's traffic lights sit in this band.
             Color.clear.frame(height: 40)
-            LumenSearchField(text: $search, prompt: L("settings.search"))
+            LumenSearchField(text: searchInput, prompt: L("settings.search"))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.settingsSearch))
+                #endif
+                .onKeyPress(.escape) {
+                    guard !search.isEmpty else { return .ignored }
+                    if let previous = beforeSearch { section = previous }
+                    searchInput.wrappedValue = ""
+                    return .handled
+                }
                 .padding(.bottom, 8)
                 // Return: the page that answers best.
                 .onSubmit {
@@ -135,6 +163,12 @@ struct SettingsView: View {
                             .font(.lumenSecondary)
                             .foregroundStyle(Theme.textTertiary)
                             .padding(10)
+                        Button(L("profiles.search.clear")) { searchInput.wrappedValue = "" }
+                            .buttonStyle(.lumenSecondary)
+                            .padding(.horizontal, 10)
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.clearSettingsSearch))
+                            #endif
                     }
                 }
             }
@@ -161,7 +195,7 @@ struct SettingsView: View {
         case .security: SecuritySettings()
         case .automation: AutomationSettingsView(embedded: true)
         case .shortcuts: ShortcutSettings()
-        case .diagnostics: DiagnosticsSettings()
+        case .diagnostics: DiagnosticsSettings(writeReport: writeReport)
         case .updates: UpdateSettings(previewUpdater: previewUpdater)
         case .about: AboutSettings()
         }
@@ -542,9 +576,171 @@ struct SettingsNote: View {
 
 // MARK: - Diagnostics
 
+/// Keep local profile names out of both support exports. Inspect only on demand.
+private struct ArchiveReviewSettings: View {
+    let repository: ProfileRepository
+    @EnvironmentObject private var model: AppModel
+    @State private var request: UUID?
+    @State private var review: ArchiveStagingReview?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(L("settings.archiveReview.check")) {
+                review = nil
+                request = UUID()
+            }
+            .buttonStyle(.lumenSecondary)
+            .disabled(request != nil && review == nil)
+            #if DEBUG
+            .background(SettingsFlowCheck.mark(.reviewArchives))
+            #endif
+            if let review {
+                Text(String(format: L("settings.archiveReview.count"), review.count, review.profiles.count))
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.archiveCount(review.count)))
+                    #endif
+                if review.operations > 0 {
+                    Text(String(format: L("settings.archiveReview.operations"), review.unfinished, review.staged,
+                                review.published, review.uncertain))
+                        .fixedSize(horizontal: false, vertical: true)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.archiveUnknown(review.uncertain)))
+                        #endif
+                    if !review.copies.isEmpty {
+                        ArchiveCopyReview(repository: repository, copies: review.copies, profiles: model.profiles)
+                            .id(request)
+                    } else {
+                        SettingsNote(text: L("settings.archiveReview.verify"))
+                    }
+                }
+                if review.incomplete {
+                    Text(L("settings.archiveReview.partial")).foregroundStyle(Theme.warning)
+                }
+                if review.count > 0 || review.operations > 0 {
+                    let affected = review.profiles.union(review.journalProfiles)
+                    let names = model.profiles.filter { affected.contains($0.id) }.map(\.name)
+                    if !names.isEmpty {
+                        Text(verbatim: names.joined(separator: ", ")).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if names.count < affected.count { Text(L("settings.archiveReview.unlisted")) }
+                    if review.count > 0 { SettingsNote(text: L("settings.archiveReview.found")) }
+                }
+            } else if request != nil {
+                ProgressView().controlSize(.small)
+            } else {
+                Text(L("settings.archiveReview.hint")).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.lumenSecondary)
+        .padding(.top, 12)
+        .task(id: request) {
+            guard request != nil, review == nil else { return }
+            let store = repository
+            let worker = Task.detached(priority: .utility) { ArchiveStagingReview.inspect(store) }
+            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            if !Task.isCancelled { review = result }
+        }
+    }
+}
+
+/// Results stay in this view and expire when the inventory is refreshed.
+/// Only an explicit recheck holds the profile locks during a checksum pass.
+private struct ArchiveCopyReview: View {
+    let repository: ProfileRepository
+    let copies: [ArchiveStagingReview.Copy]
+    let profiles: [ProfileSummary]
+    @State private var checking: ArchiveStagingReview.Copy?
+    @State private var outcome: (UUID, ArchiveStagingReview.Verification)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L("settings.archiveReview.choose")).foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            let codes = ProfileRowItem.duplicateCodes(profiles)
+            let names = Dictionary(uniqueKeysWithValues: profiles.map { profile in
+                (profile.id, [profile.name, codes[profile.id]].compactMap { $0 }.joined(separator: " "))
+            })
+            ForEach(copies) { copy in
+                row(copy, name: names[copy.profile])
+            }
+        }
+        .task(id: checking?.id) {
+            guard let copy = checking else { return }
+            let store = repository
+            let worker = Task.detached(priority: .utility) { ArchiveStagingReview.verify(copy, in: store) }
+            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, checking == copy else { return }
+            outcome = (copy.id, result)
+            checking = nil
+        }
+    }
+
+    private func row(_ copy: ArchiveStagingReview.Copy, name: String?) -> some View {
+        let profile = name ?? L("settings.archiveReview.missing")
+        let kind = L(copy.safari ? "settings.archiveReview.safari" : "settings.archiveReview.web")
+        let size = copy.bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(Localization.locale))
+        let date = copy.modified.shown(date: .abbreviated, time: .standard)
+        let details = "\(date) · \(size) · \(copy.id.uuidString.prefix(8))"
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "\(profile) · \(kind)").fontWeight(.medium)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: details)
+                .foregroundStyle(Theme.textSecondary).textSelection(.enabled)
+                .help(Text(verbatim: copy.id.uuidString))
+            if checking == copy {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Button(L("common.cancel")) { checking = nil }.buttonStyle(.lumenSecondary)
+                }
+            } else {
+                Button(L("settings.archiveReview.recheck")) {
+                    outcome = nil
+                    checking = copy
+                }
+                .buttonStyle(.lumenSecondary)
+                .disabled(checking != nil)
+                .accessibilityLabel(Text(verbatim: "\(L("settings.archiveReview.recheck")), \(profile), \(kind), \(details)"))
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.archiveRecheck(copy.id)))
+                #endif
+            }
+            if let (id, result) = outcome, id == copy.id {
+                message(result).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.raisedInset))
+    }
+
+    @ViewBuilder private func message(_ result: ArchiveStagingReview.Verification) -> some View {
+        switch result {
+        case .matched:
+            Label(L("settings.archiveReview.matched"), systemImage: "checkmark.circle")
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.archiveMatched))
+                #endif
+        case .busy:
+            Label(L("settings.archiveReview.busy"), systemImage: "clock")
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.archiveBusy))
+                #endif
+        case .unavailable:
+            Label(L("settings.archiveReview.changed"), systemImage: "exclamationmark.triangle")
+                .foregroundStyle(Theme.warning)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.archiveChanged))
+                #endif
+        }
+    }
+}
+
 /// What support needs, without what is the user's: a ZIP saved where the person chooses, and a
 /// short report to paste (`Diagnostics`). Nothing is sent.
 private struct DiagnosticsSettings: View {
+    let writeReport: @MainActor (String) -> Bool
     @EnvironmentObject private var model: AppModel
     @State private var report = ""
     @State private var collecting = false
@@ -553,6 +749,8 @@ private struct DiagnosticsSettings: View {
     @State private var saved: URL?
     @State private var failed = false
     @State private var copied = false
+    @State private var copyFailed = false
+    @State private var refresh = UUID()
 
     var body: some View {
         SettingsPage(title: L("settings.section.diagnostics"), subtitle: L("settings.diagnostics.subtitle")) {
@@ -564,15 +762,6 @@ private struct DiagnosticsSettings: View {
                 }
                 .buttonStyle(.lumenPrimary)
                 .disabled(collecting)
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(report, forType: .string)
-                    copied = true
-                } label: {
-                    Label(L(copied ? "settings.diagnostics.copied" : "settings.diagnostics.copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.lumenSecondary)
-                .disabled(report.isEmpty)
                 if collecting {
                     ProgressView().controlSize(.small)
                     Text(L("settings.diagnostics.collecting"))
@@ -602,6 +791,9 @@ private struct DiagnosticsSettings: View {
                 .padding(.top, 16)
             ScrollView {
                 Text(verbatim: report.isEmpty ? "…" : report) // l10n: the report is for support, in English
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.reportText(report)))
+                    #endif
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Theme.textSecondary)
                     .textSelection(.enabled)
@@ -611,11 +803,51 @@ private struct DiagnosticsSettings: View {
             .frame(height: 190)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.raisedInset))
             .padding(.top, 6)
+            HStack(spacing: 10) {
+                Button {
+                    guard !report.isEmpty else { return }
+                    copied = writeReport(report)
+                    copyFailed = !copied
+                } label: {
+                    Label(L(copied ? "settings.diagnostics.copied" : "settings.diagnostics.copy"),
+                          systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.lumenSecondary)
+                .disabled(report.isEmpty)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.copyReport))
+                #endif
+                Button(L("settings.diagnostics.refresh")) {
+                    report = ""
+                    copied = false
+                    copyFailed = false
+                    refresh = UUID()
+                }
+                .buttonStyle(.lumenGhost)
+                .disabled(report.isEmpty)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.refreshReport))
+                #endif
+            }
+            .padding(.top, 10)
+            if copyFailed {
+                Text(L("settings.diagnostics.copyFailed")).font(.lumenSecondary).foregroundStyle(Theme.danger)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.copyRefused))
+                    #endif
+            }
             SettingsNote(text: L("settings.diagnostics.contents"))
+            if let repository = model.repository {
+                ArchiveReviewSettings(repository: repository)
+                    .id(ObjectIdentifier(repository))
+            }
         }
-        .task {
-            let snapshot = Diagnostics.snapshot(model: model)
-            report = Diagnostics.shortReport(snapshot, checks: await Diagnostics.checks(snapshot))
+        .task(id: refresh) {
+            let text = await Diagnostics.preview(model: model)
+            guard !Task.isCancelled else { return }
+            report = text
+            copied = false
+            copyFailed = false
         }
     }
 
@@ -1041,13 +1273,21 @@ private struct AboutSettings: View {
     /// The links a release names in its Info.plist (`PBWebsiteURL`, `PBSupportURL`); a build
     /// without them shows none.
     static var links: [WebLink] {
-        let info = Bundle.main.infoDictionary ?? [:]
         var links: [WebLink] = []
-        for (key, title) in [("PBWebsiteURL", "settings.about.website"), ("PBSupportURL", "settings.about.support")] {
-            if let text = info[key] as? String, let url = URL(string: text), url.scheme == "https" {
-                links.append(WebLink(name: L(title), url: url))
-            }
-        }
+        if let url = BuildLinks.website { links.append(WebLink(name: L("settings.about.website"), url: url)) }
+        if let url = BuildLinks.support { links.append(WebLink(name: L("settings.about.support"), url: url)) }
         return links
+    }
+}
+
+/// Both About and the installer notice use the links supplied with this build.
+enum BuildLinks {
+    static var website: URL? { link("PBWebsiteURL") }
+    static var support: URL? { link("PBSupportURL") }
+
+    private static func link(_ key: String) -> URL? {
+        guard let text = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              let url = URL(string: text), url.scheme == "https", url.host?.isEmpty == false else { return nil }
+        return url
     }
 }

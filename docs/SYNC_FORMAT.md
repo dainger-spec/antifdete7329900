@@ -115,7 +115,7 @@ buyer can check it the same way the competitor was checked.
 | Backend contract | `SyncTransport` protocol | ready; this is all a backend implements |
 | `HTTPSyncTransport` | `Sync/Transports/HTTPSyncTransport.swift` | client: speaks SYNC_SERVER_API.md and the Lumen server's generation header and error bodies; tested against in-process stubs (`StubSyncServer`, `GenerationStubServer`) |
 | Sync through the Lumen account | `Sync/AccountSync.swift`, `AppModel.syncNow` | the account server with the device token; built to the account server's CONTRACT §16; not run against the live server from this repository |
-| `LocalDirectorySyncTransport` | `Sync/Transports/LocalDirectorySyncTransport.swift` | **local-only**: a folder (NAS share, external disk); CAS is atomic within one process only |
+| `LocalDirectorySyncTransport` | `Sync/Transports/LocalDirectorySyncTransport.swift` | **local-only**: a folder (NAS share, external disk); CAS across cooperating writers on a mount with shared file locks |
 | Sync target and last status | `DeviceSettings` (`settings.bin`, encrypted, never synced) | ready; folders are kept as security-scoped bookmarks so access survives relaunch in the App Sandbox |
 
 ## Backend contract
@@ -179,6 +179,109 @@ counters, and when they change.
 
 **The server doesn't learn:** profile names or count (the object count is a rough upper
 bound), settings, proxy credentials, passwords, URLs, or cookies (names, values, domains).
+
+## What the sync status records on this Mac
+
+The sidebar and Settings use the same last attempt from encrypted `settings.bin`.
+A partial result, read error, conflict, server pause or settings review cannot advance
+the displayed time of the last full exchange. A previous full time survives those
+attempts. Changing the destination clears its result. An active account pause remains
+in force if the user switches away and back. An older file may lack the previous time
+or counts. The app cannot reconstruct those missing observations.
+
+A completed exchange records aggregate counts by profile file type. The Mac column
+counts local files observed during the exchange, at most one per profile for each type.
+The destination column counts matching versions confirmed by a successful write,
+a copy received from the destination or an unchanged local hash and remote revision.
+A deferred write can leave an older version there. A lower count therefore cannot
+establish that the destination has no copy at all. The table is dated because local
+edits and remote changes can follow immediately. Unknown results are shown separately
+from a completed comparison with zero files. If profile membership changes after enumeration,
+the totals remain unknown until another comparison. The final pass checks local file metadata
+without reading the contents again or making another network request. The table stores
+aggregate counts without profile identifiers.
+
+If macOS resolves a stale security-scoped bookmark to the same folder after a
+rename, Lumen renews the bookmark while retaining that folder's last result. The
+attempt records its outcome against the renewed destination, including a failure
+that must preserve the previous full exchange time. This applies only while the
+original destination is still selected. The engine still compares the path when
+deciding whether to reuse per-object state. Choosing another folder clears the
+displayed history.
+
+Settings normally disables destination changes during an exchange. If the model
+changes the destination or switches sync off while a request is outstanding, the
+sidebar and Settings say the previous exchange is finishing. This does not cancel
+writes already in progress. Changes received into the same open vault are still
+reflected locally. A late result cannot set the new destination's success date,
+counts or error. Before retrying after a generation change and after awaiting
+account renewal, the app rechecks the open repository and selected destination.
+
+Each selection has an in-memory identity. Switching from A to B and back to A
+invalidates the original attempt. Renewing a bookmark for the same folder keeps
+that identity. Account sync also tracks the lifetime of the connection. A new
+activation or disconnect invalidates pending work even on the same Mac. Ordinary
+renewals keep the connection. Account requests check before sending and before
+returning data to the engine. A write already accepted by the server can still
+take effect. The next comparison reconciles it. A late server pause is remembered
+only for the still-current connection, including while a folder is selected.
+
+Account results include this Mac's server registration ID in encrypted local
+settings. The app uses it to attribute counts, errors and the previous success
+time after restarting. A different registration sees a prompt to compare again.
+Older results have no registration. They stay readable and an active pause still
+applies until expiry, but the next signed-in comparison starts without inherited
+counts or success time. This optional field affects neither the remote protocol
+nor folder results. Older builds ignore the field and cannot distinguish owners.
+
+A malformed folder object or invalid revision stops the comparison. The reader
+leaves that file intact. The interface suggests waiting for the folder to finish
+downloading locally and retrying. Ordinary filesystem errors remain distinct.
+For account sync, a signed-out Mac shows an action to open Account. Earlier
+results describe the previous exchange. Sign in before retrying account sync.
+
+### Local settings check on a logged-in Mac
+
+Run from the app repository. This creates a separate debug bundle.
+
+```sh
+out=$(mktemp -d)
+CONFIG=debug SANDBOX=0 BUNDLE_ID=io.lumenbrowser.SettingsCheck APP_DIR="$out" scripts/build-app.sh
+scripts/check_settings_flow.sh "$out/Lumen.app"
+```
+
+The script prints temporary directories containing synthetic vaults and screenshots.
+It relaunches the app in English and Russian, exercises folder rename, read failure,
+double retry and destination changes, and checks the Direct and iPR list filters
+after model edits. It clicks controls inside the test process. Combined warnings
+and the signed-out account use fixtures. This covers navigation in Settings and
+renders the smaller sheet. It does not exercise a real account, the network route,
+the complete profile editor or sandbox permissions.
+
+The `late` and `late-reopen` launches exercise two independent vaults on
+one Mac. A debug-only task-local callback changes the destination in the model
+while listing folder A. Both successful and failed exchanges are checked with
+folder B selected, with sync off and after returning directly to A. A multiline note travels both ways. Returning
+to B with an older copy and no common comparison history produces a conflict.
+After retry and relaunch the current note is present in both vaults, the earlier
+version is retained in the first vault and B has its own successful comparison.
+The `account-late` launch exercises the same app code with a simulated server
+backed by a temporary folder and a preview account. It changes the connection
+during preparation, listing, download, accepted upload and a second renewal.
+It checks current versus stale generation retries, a refusal, a pause, registration
+history and the next successful download. A real server, sign-in and a second
+physical Mac remain separate checks.
+
+The `points` launch uses a separate local profile. It selects the row, opens
+the inspector's restore list and checks the actual confirmation text. Cancel must
+preserve both the current tab layout and the list of points. Changing one byte in a
+saved copy must show the integrity warning. After repairing the fixture, the check
+restores, cancels a reversal, reverses twice and reopens the sheet to restore again.
+It compares both addresses and selection after each action. The shortcut uses the
+exact point returned by the last successful transaction. It lasts for the open
+sheet. The ordinary list persists, including the automatic point. The same
+confirmation and free-slot requirement apply to both entry points.
+
 
 ## Engine algorithm
 
@@ -259,8 +362,29 @@ place.
      - **passwords** are merged login by login (`passwords.bin` format 2, see below) — and so
        is a password file that changed only here while the server holds one, as for the other
        mergeable files.
-4. Delete local directories of profiles removed from the index, and report their IDs so
-   the app also removes their WebKit stores.
+4. Report IDs removed from the index. A remote deletion alone leaves local directories
+   available for recovery. Cleanup of an interrupted local deletion also requires the
+   local deletion marker and the index tombstone.
+
+### Changes while a request is outstanding
+
+The index merge takes a fresh snapshot after the download. Replacement checks that
+snapshot again under the repository lock. For labels and profile files the engine
+records absence or a file identity (device, inode, size and change time). A local edit
+during the download defers the comparison. After preparing a temporary file, the
+engine checks again under the same process lock that serializes local replacements.
+A repair moves the unreadable copy aside only after this check. The lock is released
+before network work. Sync still requires stopped profiles. Unrelated processes
+writing directly into the vault do not participate in this lock.
+
+A downloaded profile object must match the revision used to choose the merge or
+restore path. A changed or missing revision waits for the next comparison. One
+decision uses one authenticated download, including when resolving a conflict.
+Before building the report the engine rechecks earlier files, labels and the index.
+A subsequent local edit waits for another exchange, drops out of the confirmed count
+and leaves the previous full success time intact. Changes can still follow observation.
+The tests in `SyncInFlightTests.swift` inject edits and lost acknowledgements at
+specific request boundaries.
 
 A lost CAS race leaves the object in `report.deferred`; the next sync retries it. So does a write
 the server refuses for that object alone — `413` (too large) or `507` (no room left in the plan's
@@ -427,9 +551,40 @@ why); `429`; no answer.
   would have written (an index it merged into another order) is left for the first ordinary sync.
 - **Never half a vault.** The vault is built in `restore-staging/<vault id>/` inside the vault's
   folder and moved into place only once the run ended with every listed file of the index's profiles
-  here: by renames written down first (`move.json`), `vault.json` the last. A move cut short — the
-  app quit, the power lost — is finished at the app's next start, before it looks for a vault
-  (`VaultRestore.finishInterruptedMoves`).
+  present. Renames are recorded first in `move.json`. The header `vault.json` moves last.
+  At startup `VaultRestore.recoverInterruptedMove` checks the full set before continuing
+  offline. A failure keeps the journal and blocks setup and unlock until recovery succeeds.
+- **Local verification.** Starting another download invalidates any previous receipt. After
+  sync, Lumen hashes the tree to be moved, reopens the staged index and profile files,
+  checks the header and listed files, and reads settings and sync state. Profiles whose
+  settings never reached the source can still be reported separately. A completed run
+  writes the 32-byte SHA-256 result to `.restore-sha256` in staging only. Installation
+  checks the digest again before writing the format 2 journal, which includes that digest.
+  Cancellation remains possible until commit. The app runs the checks off the main thread.
+  On restart the same digest covers entries on both sides of any completed prefix of renames.
+  This includes the case where the header moved but the journal remains.
+- **Scope.** The digest includes the vault ID, ordered names, directory boundaries, types
+  and file content. It skips top-level staging bookkeeping and Finder's `.DS_Store`.
+  File hashing reads up to 1 MiB per block. Ordinary record decoding still uses per-record
+  memory. The digest detects accidental changes between reads. It provides no independent
+  source signature, protection from concurrent external edits after verification, or
+  guarantee against storage failure. Format 1 journals have only the original structural
+  checks. The remote sync format is unchanged.
+- **Recovery of the move record.** A plain 32-byte download receipt never starts an
+  installation. Once the primary journal is committed and before the first rename,
+  Lumen atomically replaces the receipt with the UTF-8 line
+  `Lumen committed vault move, version 2` (LF included), the 32-byte SHA-256 of
+  the following payload, and the JSON journal payload. Startup recognises either
+  move record. Two readable records must agree. Repair using the second record
+  requires a valid payload hash, format 2, the expected vault ID, a consistent
+  prefix of completed renames and a match for the full tree digest. Lumen retains
+  an undecodable primary as `.damaged-move-<UUID>` before writing its replacement.
+  A valid primary can also reconstruct a missing or damaged second record before
+  continuing the move. Completion removes the receipt first and the primary last.
+  Explicit discard shares the installation lock and refuses a pending move.
+  Both records reside on one disk. Losing both, or damaging the data, can require
+  independent recovery. Finish recovery with this version before downgrading,
+  since older versions recognise only the primary journal.
 - **Nothing here is written over.** Refused where this Mac has a vault; refused, with the names,
   where the vault's folder holds a vault's files without their `vault.json`, before the download
   and again before the move. What else the folder holds (`account.json`) is not touched.
@@ -477,8 +632,12 @@ then failed left an empty vault that looked like a real one.
   set older than the device's records is noticed by its revisions (Engine algorithm, step 0); a
   server set on deceiving cannot be caught without a signed, monotonic manifest, or a counter kept
   on a trusted device.
-- `LocalDirectorySyncTransport` CAS is atomic only within one process. File-syncing
-  services can still produce conflict copies, which the transport ignores.
+- Folder writers take an advisory lock on the persistent hidden file `.lumen-sync.lock`
+  before reading the current revision and replacing the object. Readers do not need it.
+  Contention can be cancelled and times out after five seconds. The lock file may
+  remain when nobody holds the lock. Removing it during use can split the lock.
+  Separate cloud-drive replicas, old clients and mounts without shared `flock` semantics
+  can still produce conflicting writes. The transport ignores provider conflict copies.
 - A master-password change wraps the same VMK anew and counts the change in the header
   (`passwordRevision`). The app puts the header on the sync location right after the change
   (`publishVaultHeader()`), and every sync does when this device's is the newer (step 1): a new

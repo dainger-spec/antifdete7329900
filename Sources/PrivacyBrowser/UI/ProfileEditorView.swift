@@ -98,6 +98,7 @@ struct ProfileDraft: Equatable {
     var searchEngine = SearchEngine.standard
     /// The person's own labels and notes, and the glyph's colour and letters (nil, empty: the defaults).
     var tags: [String] = []
+    var pendingTag = ""
     var notes = ""
     var avatarColor: Int?
     var avatarLetters = ""
@@ -522,7 +523,10 @@ struct ProfileDraft: Equatable {
         // The standard engine is stored as none, as every profile from before the choice has it:
         // saving such a profile unchanged is no edit.
         configuration.searchEngine = searchEngine == .standard ? nil : searchEngine
-        configuration.tags = ProfileTags.normalized(tags)
+        guard let committedTags = ProfileTags.committing(pendingTag, to: tags) else {
+            throw DraftProblem(L("collection.tagLimit"))
+        }
+        configuration.tags = committedTags
         configuration.notes = notes.nonblankNote
         configuration.avatar = avatarStyle
         if windowChoice == .custom && windowSize == nil {
@@ -589,17 +593,31 @@ struct ProfileEditorView: View {
     }
 
     let target: Target
+    let onCreated: (_ id: UUID, _ launch: Bool) -> Void
+    // The sheet stays alive during dismissal. A second click must never create
+    // another profile, even when the first save needed no asynchronous work.
+    @State private var committed = false
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openSettings) private var openSettings
     @State private var draft = ProfileDraft()
     @State private var loadedDraft: ProfileDraft?
+    @State private var tagConflict: TagEditConflict?
+    @State private var showingTemplates = false
     @State private var confirmingDiscard = false
     @State private var error: String?
     @State private var loaded = false
     @State private var showingGuard = false
     @State private var showingWhatSitesSee = false
-    @State private var topic: ProfileEditorForm.Topic = .profile
+    @State private var topic: ProfileEditorForm.Topic
+
+    init(target: Target, initialTopic: ProfileEditorForm.Topic = .profile,
+         onCreated: @escaping (UUID, Bool) -> Void) {
+        self.target = target
+        self.onCreated = onCreated
+        _topic = State(initialValue: initialTopic)
+    }
+
     /// A check run from the editor: Check, or Save finding a proxy's type.
     @State private var checking = false
     @State private var pendingSaveCheck: Task<Void, Never>?
@@ -634,6 +652,10 @@ struct ProfileEditorView: View {
             }
         }
         .onAppear(perform: load)
+        // AppKit can otherwise dismiss the sheet directly while a text view
+        // owns Escape, bypassing the footer button and the unsaved draft check.
+        .interactiveDismissDisabled()
+        .disabled(committed)
         .onDisappear(perform: cancelPendingSaveCheck)
         // Esc or Cancel with something changed asks first: one Esc lost a whole new profile — its
         // proxy, its pasted cookies, its notes.
@@ -648,6 +670,19 @@ struct ProfileEditorView: View {
         .onReceive(model.manager?.$proxyLocationUnknown.eraseToAnyPublisher() ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { unknown in
             if case .existing(let summary) = target, draft.proxyLocationLookupFailed, !unknown.contains(summary.id) {
                 draft.proxyLocationLookupFailed = false
+            }
+        }
+        .sheet(isPresented: $showingTemplates) {
+            ProfileTemplateView(draft: $draft, isNew: target.isNew)
+        }
+        .sheet(item: $tagConflict) { conflict in
+            TagConflictView(conflict: conflict) { chosen in
+                // A later Save compares against precisely the version just shown.
+                loadedDraft?.tags = conflict.current
+                draft.tags = chosen
+                draft.pendingTag = ""
+                topic = .profile
+                tagConflict = nil
             }
         }
         .sheet(isPresented: $showingGuard) { NetworkGuardSettingsView() }
@@ -739,7 +774,8 @@ struct ProfileEditorView: View {
     private func form(saved: [ProxyListEntry]) -> some View {
         ProfileEditorForm(draft: $draft, topic: $topic, isNew: target.isNew, avatarID: avatarID, error: error,
                           guardReady: networkGuard.state == .ready, guardState: networkGuard.state,
-                          onCancel: cancel, onSave: save, onGuardSettings: { showingGuard = true },
+                          onCancel: cancel, onSave: save, onTemplates: { showingTemplates = true }, onCreateAndLaunch: { save(launch: true) },
+                          onGuardSettings: { showingGuard = true },
                           savedProxies: saved, checkingProxy: checking, onCheckProxy: checkProxy,
                           onAddProxy: { addingProxy = ProxyAddRequest(choice: $0) },
                           knownTags: knownTags, visibleScreen: WindowSizing.visibleScreen,
@@ -805,6 +841,7 @@ struct ProfileEditorView: View {
     /// Cancel: at once when nothing was changed since the form was loaded, after a question when
     /// something was.
     private func cancel() {
+        guard !committed else { return }
         cancelPendingSaveCheck()
         if let loadedDraft, draft.hasEdits(since: loadedDraft) {
             confirmingDiscard = true
@@ -911,9 +948,21 @@ struct ProfileEditorView: View {
         checking = false
     }
 
-    private func save() {
-        guard !checking, !savingCookies, !settingsUnreadable else { return }
+    private func finish(_ id: UUID, launch: Bool) {
+        if target.isNew { onCreated(id, launch) }
+        dismiss()
+    }
+
+    private func save() { save(launch: false) }
+
+    private func save(launch: Bool) {
+        guard !committed, !checking, !savingCookies, !settingsUnreadable else { return }
         error = nil
+        guard ProfileTags.committing(draft.pendingTag, to: draft.tags) != nil else {
+            topic = .profile
+            error = L("collection.tagLimit")
+            return
+        }
         // A profile set to the system camera is not saved until the camera is installed and on: it
         // would get no camera, which reads as broken (the owner, 11 November). The form goes to the
         // Camera part, where the steps are. Below the plan the camera is off at launch whatever it
@@ -948,7 +997,7 @@ struct ProfileEditorView: View {
                     error = L("editor.proxy.error.notWorking")
                     return
                 }
-                save()
+                save(launch: launch)
             }
             return
         }
@@ -960,9 +1009,10 @@ struct ProfileEditorView: View {
             case .new:
                 id = try model.createProfile(name: draft.name, configuration: configuration)
             case .existing(let summary):
-                try model.updateProfile(summary.id, name: draft.name, configuration: configuration)
+                try model.updateProfile(summary.id, name: draft.name, configuration: configuration, originalTags: loadedDraft?.tags)
                 id = summary.id
             }
+            committed = true
             // Pasted a moment ago, and its reading (off the main thread) not over: read now.
             if draft.unreadCookieText != nil { draft.readCookieText() }
             // The cookies pasted or dropped: into the profile now if it runs, else queued
@@ -972,14 +1022,18 @@ struct ProfileEditorView: View {
                 Task {
                     do {
                         _ = try await model.importCookies(cookies, into: id)
+                        finish(id, launch: launch)
                     } catch {
+                        // Leave the saved profile stopped so the user can fix the import.
                         model.showError(String(format: L("editor.cookies.error"), errorText(error)))
+                        finish(id, launch: false)
                     }
-                    dismiss()
                 }
                 return
             }
-            dismiss()
+            finish(id, launch: launch)
+        } catch let conflict as TagEditConflict {
+            tagConflict = conflict
         } catch {
             // Said in the person's words, with the part of the form where it is mended in view.
             let problem = ProfileDraft.saveProblem(error)

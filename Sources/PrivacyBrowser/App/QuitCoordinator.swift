@@ -30,6 +30,9 @@ final class QuitCoordinator {
     private let installUpdate: @MainActor () async -> Void
     private let confirm: (@MainActor () async -> Bool)?
     private var quitTask: Task<Void, Never>?
+    /// Recheck during a long save. Logout can arrive while an ordinary quit is underway.
+    var allowsExtraSaveTime: Bool { quitTask != nil && !replyPending && !Self.powerOffRequested }
+
     private var replyPending = false
     private var sealed = false
     private var updateHandled = false

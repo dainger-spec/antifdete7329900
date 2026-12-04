@@ -81,7 +81,7 @@ public enum ProxyListOrder: String, CaseIterable, Sendable {
     static func latencyRank(_ check: ProxyCheckResult?) -> Int {
         guard let check else { return Int.max - 1 }
         guard check.isAlive else { return Int.max }
-        return check.latencyMilliseconds.map { min(max($0, 0), Int.max - 3) } ?? Int.max - 2
+        return check.proxyConnectMilliseconds.map { min(max($0, 0), Int.max - 3) } ?? Int.max - 2
     }
 
     static func stateRank(_ check: ProxyCheckResult?) -> Int {
@@ -115,8 +115,8 @@ extension ProxyList {
             }
             let (ra, rb) = (rank(a.element), rank(b.element))
             if ra != rb { return ra < rb }
-            let la = a.element.lastCheck?.latencyMilliseconds ?? Int.max
-            let lb = b.element.lastCheck?.latencyMilliseconds ?? Int.max
+            let la = a.element.lastCheck?.proxyConnectMilliseconds ?? Int.max
+            let lb = b.element.lastCheck?.proxyConnectMilliseconds ?? Int.max
             if la != lb { return la < lb }
             return a.offset < b.offset
         }.map { $0.element }

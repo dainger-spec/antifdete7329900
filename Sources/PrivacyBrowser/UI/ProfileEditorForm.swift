@@ -54,6 +54,8 @@ struct ProfileEditorForm: View {
     var guardState: NetworkGuardState? = nil
     var onCancel: () -> Void = {}
     var onSave: () -> Void = {}
+    var onTemplates: (() -> Void)?
+    var onCreateAndLaunch: () -> Void = {}
     var onGuardSettings: () -> Void = {}
     /// The proxy list, for "From the list"; proxies whose type no check has found yet cannot be
     /// chosen (they are given to no profile).
@@ -96,6 +98,10 @@ struct ProfileEditorForm: View {
 
     static let size = CGSize(width: 822, height: 686)
     @State private var visibleTopic: Topic?
+    @State private var fields: [ProfileField] = []
+    @State private var findingField = false
+    @State private var highlight: ProfileField?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -111,6 +117,20 @@ struct ProfileEditorForm: View {
                                       ProfileAvatar(name: draft.name.isEmpty ? "?" : draft.name, id: avatarID,
                                                     size: 42, style: draft.avatarStyle)
                                   }, actions: {
+                                      Button { findingField = true } label: {
+                                          HStack {
+                                              Label(L("editor.find"), systemImage: "magnifyingglass")
+                                              Spacer()
+                                              KeyCap(keys: "⌘F", small: true)
+                                          }
+                                      }
+                                      .buttonStyle(.lumenGhost)
+                                      .editorShortcut(KeyboardShortcut("f", modifiers: .command))
+                                      .padding(.horizontal, 12)
+                                      .padding(.bottom, 8)
+                                      #if DEBUG
+                                      .background(SettingsFlowCheck.mark(.findField))
+                                      #endif
                                       if let onWhatSitesSee {
                                           Button(action: onWhatSitesSee) {
                                               Label(L("profiles.row.whatSitesSee"), systemImage: "eye")
@@ -135,6 +155,8 @@ struct ProfileEditorForm: View {
                         .padding(.bottom, 28)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .environment(\.highlightedProfileField, highlight)
+                    .onPreferenceChange(ProfileFields.self) { fields = $0 }
                     .trackEditorSection { id in
                         guard let part = Topic(rawValue: id), visibleTopic != part else { return }
                         // The initial geometry can arrive before the requested section is scrolled into view.
@@ -153,10 +175,26 @@ struct ProfileEditorForm: View {
                         withAnimation(Theme.appearAnimation) { scroll.scrollTo(topic.id, anchor: .top) }
                     }
                 }
+                .sheet(isPresented: $findingField) {
+                    CommandPaletteView(commands: fields.map { field in
+                        field.command(available: fields) {
+                            highlight = field
+                            withAnimation(reduceMotion ? nil : Theme.appearAnimation) {
+                                scroll.scrollTo(field, anchor: .center)
+                            }
+                        }
+                    }, findingField: true, onClose: { findingField = false })
+                }
+                .task(id: highlight) {
+                    guard highlight != nil else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    highlight = nil
+                }
             }
             footer
         }
         .sheetFrame(width: Self.size.width, height: Self.size.height)
+        .editorExit(onCancel)
         .editorSurface()
         .tint(Theme.accentFill)
     }
@@ -179,10 +217,23 @@ struct ProfileEditorForm: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(isNew ? L("editor.title.new") : L("editor.title.edit"))
-                .lumenHeadingTitle()
-                .foregroundStyle(Theme.textPrimary)
-                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 10) {
+                Text(isNew ? L("editor.title.new") : L("editor.title.edit"))
+                    .lumenHeadingTitle()
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let onTemplates {
+                    Button(action: onTemplates) {
+                        Label(L("template.open"), systemImage: "square.on.square")
+                    }
+                    .buttonStyle(.lumenSecondary)
+                    .disabled(checkingProxy || isSaving || saveRefused)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.templates))
+                    #endif
+                }
+            }
             subtitle
         }
     }
@@ -230,7 +281,6 @@ struct ProfileEditorForm: View {
                             .foregroundStyle(Theme.textSecondary)
                     }
                 } else {
-                    // A new profile has no "next launch" to wait for: where it goes once made.
                     Text(L(isNew ? "editor.footer.note.new" : "editor.footer.note"))
                         .font(.lumenSecondary)
                         .foregroundStyle(Theme.textTertiary)
@@ -240,9 +290,25 @@ struct ProfileEditorForm: View {
                 Button(L("common.cancel"), action: onCancel)
                     .buttonStyle(.lumenGhost)
                     .editorShortcut(.cancelAction)
-                // What the button does: a new profile is created, an existing one saved.
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.cancelEditor))
+                    #endif
+                if isNew {
+                    Button(action: onCreateAndLaunch) {
+                        Label(L("editor.createAndLaunch"), systemImage: "play.fill")
+                    }
+                    .buttonStyle(.lumenSecondary)
+                    .disabled(checkingProxy || isSaving || saveRefused)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.createAndLaunch))
+                    #endif
+                }
+                // Return keeps its existing action.
                 Button(L(isNew ? "editor.create" : "common.save"), action: onSave)
                     .buttonStyle(.lumenPrimary)
+                    #if DEBUG
+                    .background(SettingsFlowCheck.mark(.saveEditor))
+                    #endif
                     .editorShortcut(.defaultAction)
                     .disabled(checkingProxy || isSaving || saveRefused)
             }
@@ -261,14 +327,19 @@ struct ProfileEditorForm: View {
                 EditorDivider()
             }
             EditorField(L("editor.name")) {
-                TextField(L("editor.name"), text: $draft.name, prompt: Text(verbatim: "")).lumenField()
+                TextField(L("editor.name"), text: $draft.name, prompt: Text(verbatim: ""))
+                    .onSubmit(onSave)
+                    .lumenField()
             }
+            .profileField("editor.name", .profile)
             EditorField(L("editor.avatar")) {
                 AvatarChoice(draft: $draft, avatarID: avatarID)
             }
+            .profileField("editor.avatar", .profile)
             EditorField(L("editor.tags")) {
-                TagEditor(tags: $draft.tags, suggestions: knownTags)
+                TagEditor(tags: $draft.tags, suggestions: knownTags, text: $draft.pendingTag)
             }
+            .profileField("editor.tags", .profile)
             EditorField(L("editor.notes")) {
                 LumenNoteEditor(text: $draft.notes, label: L("editor.notes"), placeholder: L("editor.notes.placeholder"))
                 if draft.notes.nonblankNote.count > ProfileConfiguration.maximumNotesLength {
@@ -276,20 +347,30 @@ struct ProfileEditorForm: View {
                 }
                 EditorNote(L("editor.labels.note"))
             }
+            .profileField("editor.notes", .profile)
             HStack(alignment: .top, spacing: 18) {
                 EditorField(L("editor.startURL")) {
                     TextField(L("editor.startURL"), text: $draft.startURL, prompt: Text(verbatim: ""))
                         .lumenField(draft.searchEngine.defaultStartURL?.absoluteString ?? "https://example.com", isEmpty: draft.startURL.isEmpty)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.startAddress))
+                        #endif
                 }
+                .profileField("editor.startURL", .profile)
                 EditorField(L("editor.search")) {
                     EditorChoice(label: L("editor.search"), selection: $draft.searchEngine,
                                  symbol: { _ in "magnifyingglass" },
                                  options: SearchEngine.allCases.map { ($0, $0.name) })
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.searchEngine))
+                        #endif
                     EditorNote(L("editor.search.note"))
                 }
+                .profileField("editor.search", .profile)
                 .frame(width: 226)
             }
             EditorToggle(L("editor.ephemeral.title"), detail: L("editor.ephemeral.detail"), isOn: $draft.ephemeral)
+                .profileField("editor.ephemeral.title", .profile)
         }
     }
 
@@ -298,6 +379,7 @@ struct ProfileEditorForm: View {
     private var keptVersionsPart: some View {
         VStack(alignment: .leading, spacing: 10) {
             EditorGroupTitle(L("editor.versions.title"))
+                .profileField("editor.versions.title", .profile)
             if keptVersions.count > KeptSettings.reviewAbove {
                 EditorNote(String(format: L("editor.versions.review"), keptVersions.count), tone: .warning)
             } else {
@@ -340,8 +422,14 @@ struct ProfileEditorForm: View {
     static func versionDetail(_ version: KeptSettings) -> String {
         guard let configuration = version.configuration else { return L("editor.versions.unreadable") }
         let changed = version.editedAt.map { $0.shown(date: .abbreviated, time: .shortened) } ?? L("editor.versions.neverChanged")
-        let exit = configuration.proxy.map { String(format: L("editor.versions.proxy"), "\($0.host):\($0.port)") }
-            ?? L("editor.versions.direct")
+        let exit: String
+        if configuration.checkPrivateRelayAtLaunch {
+            exit = L("editor.proxy.mode.privateRelay")
+        } else if let proxy = configuration.proxy {
+            exit = String(format: L("editor.versions.proxy"), proxy.displayAddress)
+        } else {
+            exit = L("editor.versions.direct")
+        }
         return String(format: L("editor.versions.detail"), changed, version.keptAt.shown(date: .abbreviated, time: .shortened), exit)
     }
 
@@ -358,17 +446,20 @@ struct ProfileEditorForm: View {
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize()
             }
+            .profileField("editor.generation", .identity)
             if generation.matchesEngine && !draft.customUserAgent {
                 safariVersionChoice
             }
             EditorDivider()
             EditorToggle(L("editor.ua.useCustom"), isOn: $draft.customUserAgent)
+                .profileField("editor.ua.useCustom", .identity)
             if draft.customUserAgent {
                 EditorField(L("editor.ua.field")) {
                     TextField(L("editor.ua.field"), text: $draft.userAgent, prompt: Text(verbatim: ""), axis: .vertical)
                         .lineLimit(2...4)
                         .lumenField("Mozilla/5.0 (…)", isEmpty: draft.userAgent.isEmpty, height: nil)
                 }
+                .profileField("editor.ua.field", .identity)
             } else {
                 EditorField(L("editor.ua.effective")) {
                     Text(generation.userAgent(hostSafariVersion: draft.safariVersion ?? HostSafari.version))
@@ -380,6 +471,7 @@ struct ProfileEditorForm: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).fill(Theme.field))
                 }
+                .profileField("editor.ua.effective", .identity)
             }
         }
     }
@@ -396,6 +488,7 @@ struct ProfileEditorForm: View {
                          options: [(nil, String(format: L("editor.safari.auto"), HostSafari.version))]
                              + versions.map { (Optional($0), Self.versionName($0)) })
         }
+        .profileField("editor.safari.version", .identity)
         EditorNote(String(format: L("editor.safari.honest"), HostSafari.version))
         if let named = draft.safariVersion {
             switch SafariVersions.distance(of: named, fromHost: HostSafari.version) {
@@ -474,6 +567,10 @@ struct ProfileEditorForm: View {
                     ProxyAddButton(title: L("editor.proxy.add"), prominent: false, choose: onAddProxy)
                 }
             }
+            .profileField("editor.proxy.connection", .connection)
+            #if DEBUG
+            .background(SettingsFlowCheck.mark(.connectionField))
+            #endif
             switch draft.proxyMode {
             case .direct:
                 EditorNote(L("editor.proxy.none.note"))
@@ -483,6 +580,7 @@ struct ProfileEditorForm: View {
                         .buttonStyle(.lumenSecondary)
                         .accessibilityIdentifier("LumenOpenICloudSettings")
                 }
+                .profileField("connection.privateRelay", .connection)
                 EditorNote(L("editor.privateRelay.note"))
                 EditorNote(L("editor.privateRelay.scope"), tone: .warning)
             case .saved:
@@ -491,6 +589,7 @@ struct ProfileEditorForm: View {
                 EditorField(L("proxyLine.field")) {
                     ProxyLineField(line: $draft.proxyLine, checking: checkingProxy, onCheck: onCheckProxy)
                 }
+                .profileField("proxyLine.field", .connection)
                 EditorNote(L("editor.proxy.new.note"))
             }
             if draft.hasProxy {
@@ -498,12 +597,14 @@ struct ProfileEditorForm: View {
                     TextField(L("editor.proxy.bypass"), text: $draft.proxyExcludedDomains, prompt: Text(verbatim: ""))
                         .lumenField("localhost, example.com", isEmpty: draft.proxyExcludedDomains.isEmpty)
                 }
+                .profileField("editor.proxy.bypass", .connection)
                 ProxyLocationCard(draft: $draft)
                 if draft.localeMode == .connection {
                     EditorNote(L("editor.tz.fromProxy.note"))
                 }
                 EditorToggle(L("editor.proxy.warnIPChange"), detail: L("editor.proxy.warnIPChange.note"),
                              isOn: $draft.warnOnProxyIPChange)
+                    .profileField("editor.proxy.warnIPChange", .connection)
             }
             EditorDivider()
             EditorField(L("editor.webrtc")) {
@@ -523,6 +624,7 @@ struct ProfileEditorForm: View {
                                  (.unrestricted, L("editor.webrtc.unrestricted")),
                              ])
             }
+            .profileField("editor.webrtc", .connection)
             // What it comes to now, for this profile: its proxy's type, the network guard.
             EditorNote(Self.webRTCOutlookText(webRTCOutlook), tone: Self.webRTCOutlookWarns(webRTCOutlook) ? .warning : .plain)
             if Self.webRTCOutlookLeadsToGuard(webRTCOutlook) {
@@ -552,6 +654,7 @@ struct ProfileEditorForm: View {
                                  + [(.custom, L("editor.window.custom"))],
                              detailSeparator: " — ", groupBySymbol: true)
             }
+            .profileField("editor.window.size", .window)
             if draft.windowChoice == .custom {
                 HStack(spacing: 8) {
                     TextField(L("editor.window.width"), text: $draft.windowWidth, prompt: Text(verbatim: ""))
@@ -614,14 +717,18 @@ struct ProfileEditorForm: View {
                                  options: ProfileDraft.GeoMode.allCases.map { ($0, L($0.labelKey)) })
                 }
             }
+            .profileField("editor.geo", .location)
             if draft.geoMode == .fixed {
                 LocationPicker(latitude: $draft.latitude, longitude: $draft.longitude, accuracy: $draft.accuracy,
                                proxyPlace: draft.proxyPlace)
                 HStack(alignment: .top, spacing: 12) {
                     EditorField(L("editor.geo.lat")) { TextField(L("editor.geo.lat"), text: $draft.latitude, prompt: Text(verbatim: "")).lumenField("52.52", isEmpty: draft.latitude.isEmpty) }
+                        .profileField("editor.geo.lat", .location)
                     EditorField(L("editor.geo.lon")) { TextField(L("editor.geo.lon"), text: $draft.longitude, prompt: Text(verbatim: "")).lumenField("13.405", isEmpty: draft.longitude.isEmpty) }
+                        .profileField("editor.geo.lon", .location)
                     EditorField(L("editor.geo.accuracy")) { TextField(L("editor.geo.accuracy"), text: $draft.accuracy, prompt: Text(verbatim: "")).lumenField("50", isEmpty: draft.accuracy.isEmpty) }
                         .frame(width: 120)
+                        .profileField("editor.geo.accuracy", .location)
                 }
                 EditorNote(L("editor.geo.search.privacy"))
             }
@@ -641,6 +748,7 @@ struct ProfileEditorForm: View {
             Text(L("editor.locale"))
                 .font(.lumenLabel)
                 .foregroundStyle(Theme.textPrimary)
+                .profileField("editor.locale", .location)
             LumenSegmented(selection: localeMode,
                            options: [(value: LocaleSource.connection, title: L("editor.locale.connection")),
                                      (value: LocaleSource.manual, title: L("editor.locale.manual")),
@@ -661,12 +769,14 @@ struct ProfileEditorForm: View {
                              symbol: { _ in "clock" },
                              options: ProfileEditorForm.timeZones.map { ($0, $0) })
             }
+            .profileField("editor.tz", .location)
             EditorField(L("editor.language")) {
                 EditorChoice(label: L("editor.language"), selection: $draft.language,
                              symbol: { $0.isEmpty ? "desktopcomputer" : "globe" },
                              options: [("", L("editor.language.thisMac"))]
                                  + Self.languageChoices(including: draft.language).map { ($0, Self.languageName($0)) })
             }
+            .profileField("editor.language", .location)
         case .random:
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -687,6 +797,7 @@ struct ProfileEditorForm: View {
         }
         EditorNote(L("editor.language.note"))
         EditorToggle(L("editor.menusInAppLanguage"), detail: L("editor.menusInAppLanguage.detail"), isOn: $draft.menusInAppLanguage)
+            .profileField("editor.menusInAppLanguage", .location)
         if draft.menusInAppLanguage {
             EditorNote(L("editor.menusInAppLanguage.on"), tone: .warning)
         }
@@ -739,12 +850,14 @@ struct ProfileEditorForm: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel(L("editor.local"))
             }
+            .profileField("editor.local", .privacy)
             if draft.localRequests == .allowed && !draft.hasProxy {
                 EditorNote(L("editor.local.allowedWarning"), tone: .warning)
             }
             EditorNote(L("editor.local.note"))
             EditorDivider()
             EditorToggle(L("editor.safeBrowsing"), isOn: $draft.safeBrowsing)
+                .profileField("editor.safeBrowsing", .privacy)
             EditorNote(L("editor.privacy.footer"))
         }
     }
@@ -770,6 +883,7 @@ struct ProfileEditorForm: View {
                                      (.substitute, L("editor.camera.mode.substitute")),
                                  ])
                 }
+                .profileField("editor.camera.mode", .camera)
                 switch draft.camera.mode {
                 case .off:
                     EditorNote(L("editor.camera.off.note"))
@@ -791,6 +905,7 @@ struct ProfileEditorForm: View {
     private var cameraPlanLocked: some View {
         VStack(alignment: .leading, spacing: 10) {
             EditorGroupTitle(L("editor.camera.plan.title"))
+                .profileField("editor.camera.plan.title", .camera)
             EditorNote(L("editor.camera.plan.note"))
             // Where the plan is seen and changed, one click away: the note alone left the person
             // to find it.
@@ -820,6 +935,7 @@ struct ProfileEditorForm: View {
                                  (.systemCamera, L("editor.camera.delivery.system")),
                              ])
             }
+            .profileField("editor.camera.delivery", .camera)
             cameraSourceControls
             cameraDeviceControls
             if draft.camera.delivery == .systemCamera { systemCameraSection }
@@ -836,6 +952,7 @@ struct ProfileEditorForm: View {
         cameraCrop
         EditorDivider()
         EditorGroupTitle(L("editor.camera.filters"))
+            .profileField("editor.camera.filters", .camera)
         cameraFilters
     }
 
@@ -846,6 +963,7 @@ struct ProfileEditorForm: View {
     private var systemCameraSection: some View {
         EditorDivider()
         EditorGroupTitle(L("editor.camera.system"))
+            .profileField("editor.camera.system", .camera)
         EditorNote(L("editor.camera.system.note"))
         EditorNote(L("editor.camera.system.formats"))
         switch systemCamera.state {
@@ -908,6 +1026,7 @@ struct ProfileEditorForm: View {
                              (.video, L("editor.camera.source.video")),
                          ])
         }
+        .profileField("editor.camera.source", .camera)
         if draft.camera.source == .image {
             cameraMediaRow(name: draft.cameraImageName, hasData: draft.camera.imageData != nil,
                            choose: onChooseCameraImage, clear: { draft.clearCameraImage() })
@@ -928,6 +1047,7 @@ struct ProfileEditorForm: View {
                 .labelsHidden()
                 .fixedSize()
         }
+        .profileField("editor.camera.color", .camera)
         // Size and rate are the JavaScript shim's: the system camera offers a built-in camera's
         // sizes and the page picks (`editor.camera.system.formats`).
         if draft.camera.delivery == .jsShim {
@@ -948,6 +1068,7 @@ struct ProfileEditorForm: View {
                              (.stretch, L("editor.camera.fit.stretch")),
                          ])
         }
+        .profileField("editor.camera.fit", .camera)
     }
 
     private var cameraSizeFields: some View {
@@ -956,16 +1077,19 @@ struct ProfileEditorForm: View {
                 TextField(L("editor.camera.width"), text: $draft.cameraWidth, prompt: Text(verbatim: ""))
                     .lumenField("1280", isEmpty: draft.cameraWidth.isEmpty)
             }
+            .profileField("editor.camera.width", .camera)
             .frame(width: 110)
             EditorField(L("editor.camera.height")) {
                 TextField(L("editor.camera.height"), text: $draft.cameraHeight, prompt: Text(verbatim: ""))
                     .lumenField("720", isEmpty: draft.cameraHeight.isEmpty)
             }
+            .profileField("editor.camera.height", .camera)
             .frame(width: 110)
             EditorField(L("editor.camera.frameRate")) {
                 TextField(L("editor.camera.frameRate"), text: $draft.cameraFrameRate, prompt: Text(verbatim: ""))
                     .lumenField("30", isEmpty: draft.cameraFrameRate.isEmpty)
             }
+            .profileField("editor.camera.frameRate", .camera)
             .frame(width: 110)
             Spacer(minLength: 0)
         }
@@ -992,8 +1116,10 @@ struct ProfileEditorForm: View {
                                  (.unset, L("editor.camera.facing.unset")),
                              ])
             }
+            .profileField("editor.camera.facing", .camera)
         }
         EditorToggle(L("editor.camera.mirror"), isOn: $draft.camera.mirror)
+            .profileField("editor.camera.mirror", .camera)
         EditorField(L("editor.camera.label")) {
             HStack(spacing: 8) {
                 TextField(L("editor.camera.label"), text: $draft.camera.deviceLabel,
@@ -1004,6 +1130,7 @@ struct ProfileEditorForm: View {
                     .fixedSize()
             }
         }
+        .profileField("editor.camera.label", .camera)
         EditorNote(L("editor.camera.label.note"))
         if shim {
             EditorField(L("editor.camera.audio")) {
@@ -1021,8 +1148,10 @@ struct ProfileEditorForm: View {
                                  (.off, L("editor.camera.audio.off")),
                              ])
             }
+            .profileField("editor.camera.audio", .camera)
             EditorToggle(L("editor.camera.screenShare"), detail: L("editor.camera.screenShare.detail"),
                          isOn: $draft.camera.alsoScreenShare)
+                .profileField("editor.camera.screenShare", .camera)
         }
     }
 
@@ -1045,6 +1174,7 @@ struct ProfileEditorForm: View {
                 cameraSlider(rows[index].key, rows[index].value, range: rows[index].range, suffix: rows[index].suffix)
             }
             EditorToggle(L("editor.camera.filter.grayscale"), isOn: $draft.camera.filters.grayscale)
+                .profileField("editor.camera.filter.grayscale", .camera)
             HStack {
                 Spacer(minLength: 0)
                 Button(L("editor.camera.filter.reset")) { draft.camera.filters = .none }
@@ -1058,6 +1188,7 @@ struct ProfileEditorForm: View {
     private var cameraCrop: some View {
         EditorToggle(L("editor.camera.crop.enabled"), detail: L("editor.camera.crop.detail"),
                      isOn: $draft.camera.crop.enabled)
+            .profileField("editor.camera.crop.enabled", .camera)
         if draft.camera.crop.enabled {
             cameraSlider("editor.camera.crop.x", $draft.camera.crop.x, range: 0...1, suffix: "%")
             cameraSlider("editor.camera.crop.y", $draft.camera.crop.y, range: 0...1, suffix: "%")
@@ -1078,19 +1209,23 @@ struct ProfileEditorForm: View {
     private var cameraPlayback: some View {
         VStack(alignment: .leading, spacing: 10) {
             EditorToggle(L("editor.camera.playback.loop"), isOn: $draft.camera.playback.loop)
+                .profileField("editor.camera.playback.loop", .camera)
             EditorToggle(L("editor.camera.playback.paused"), detail: L("editor.camera.playback.paused.detail"),
                          isOn: $draft.camera.playback.paused)
+                .profileField("editor.camera.playback.paused", .camera)
             cameraSlider("editor.camera.playback.rate", $draft.camera.playback.rate, range: 0.25...4, suffix: "×")
             HStack(alignment: .top, spacing: 12) {
                 EditorField(L("editor.camera.playback.start")) {
                     TextField(L("editor.camera.playback.start"), text: $draft.cameraVideoStart, prompt: Text(verbatim: ""))
                         .lumenField("0", isEmpty: draft.cameraVideoStart.isEmpty)
                 }
+                .profileField("editor.camera.playback.start", .camera)
                 .frame(width: 120)
                 EditorField(L("editor.camera.playback.end")) {
                     TextField(L("editor.camera.playback.end"), text: $draft.cameraVideoEnd, prompt: Text(verbatim: ""))
                         .lumenField("0", isEmpty: draft.cameraVideoEnd.isEmpty)
                 }
+                .profileField("editor.camera.playback.end", .camera)
                 .frame(width: 120)
                 Spacer(minLength: 0)
             }
@@ -1238,30 +1373,36 @@ struct ProfileEditorForm: View {
     private var data: some View {
         VStack(alignment: .leading, spacing: 14) {
             EditorGroupTitle(L("editor.cookies"))
+                .profileField("editor.cookies", .data)
             CookiePaste(draft: $draft, onChooseFile: onChooseCookieFile, onDropFile: onDropCookieFile)
             EditorNote(L(isNew ? "editor.cookies.note.new" : "editor.cookies.note.existing"))
             EditorToggle(L("editor.cookies.snapshots"), isOn: $draft.cookieRecovery)
                 .disabled(draft.ephemeral)
+                .profileField("editor.cookies.snapshots", .data)
             EditorNote(L(draft.ephemeral ? "editor.cookies.snapshots.footer.ephemeral" : "editor.cookies.snapshots.footer"))
             EditorDivider()
             EditorGroupTitle(L("editor.section.history"))
             EditorToggle(L("editor.history.record"), isOn: $draft.historyEnabled)
+                .profileField("editor.history.record", .data)
             if draft.historyEnabled {
                 EditorField(L("editor.history.keep")) {
                     EditorChoice(label: L("editor.history.keep"), selection: $draft.historyRetentionDays,
                                  symbol: { _ in "clock.arrow.circlepath" },
                                  options: ProfileDraft.retentionChoices.map { ($0.days, L($0.labelKey)) })
                 }
+                .profileField("editor.history.keep", .data)
             }
             EditorNote(L("editor.history.footer"))
             EditorDivider()
             EditorGroupTitle(L("editor.section.passwords"))
             EditorToggle(L("editor.passwords.autoFill"), isOn: $draft.passwordAutoFill)
+                .profileField("editor.passwords.autoFill", .data)
             EditorNote(L("editor.passwords.footer"))
             EditorDivider()
             EditorGroupTitle(L("editor.section.sync"))
             EditorToggle(L("editor.sync.cookies"), isOn: $draft.syncCookies)
                 .disabled(draft.ephemeral)
+                .profileField("editor.sync.cookies", .data)
             EditorNote(L(draft.ephemeral ? "editor.sync.footer.ephemeral" : "editor.sync.footer"))
         }
     }
@@ -1335,7 +1476,7 @@ private struct AvatarChoice: View {
 private struct TagEditor: View {
     @Binding var tags: [String]
     var suggestions: [String]
-    @State private var text = ""
+    @Binding var text: String
     /// The tags' colours (the vault's): each chip with its dot.
     @Environment(\.tagColors) private var tagColors
 
@@ -1350,11 +1491,17 @@ private struct TagEditor: View {
             }
             TextField(L("editor.tags"), text: $text, prompt: Text(verbatim: ""))
                 .lumenField(L("editor.tags.placeholder"), isEmpty: text.isEmpty)
+                #if DEBUG
+                .background(SettingsFlowCheck.mark(.editorTags))
+                #endif
                 .onSubmit(add)
                 .onChange(of: text) { _, typed in
                     if typed.contains(",") { add() }
                 }
-                .disabled(tags.count >= ProfileTags.maximumCount)
+                .disabled(tags.count >= ProfileTags.maximumCount && text.isEmpty)
+            if ProfileTags.committing(text, to: tags) == nil {
+                Text(L("collection.tagLimit")).font(.lumenSecondary).foregroundStyle(Theme.warning)
+            }
             let offered = suggestions.filter { !ProfileTags.contains(tags, $0) }
             if !offered.isEmpty && tags.count < ProfileTags.maximumCount {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1377,10 +1524,9 @@ private struct TagEditor: View {
 
     /// What is typed, split at commas, added after the tags there are (each once).
     private func add() {
-        let added = ProfileTags.parse(text)
+        guard let result = ProfileTags.committing(text, to: tags) else { return }
+        tags = result
         text = ""
-        guard !added.isEmpty else { return }
-        tags = ProfileTags.normalized(tags + added)
     }
 }
 

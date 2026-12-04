@@ -4,6 +4,79 @@ import XCTest
 final class OpenTabsTests: XCTestCase {
     private func url(_ text: String) -> URL { URL(string: text)! }
 
+    func testRemovalDoesNotDeleteAnotherWritersReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("tabs.bin")
+        try SecureFile.write(Data([1]), to: file)
+        let observed = try SecureFile.Observation(file)
+        try SecureFile.write(Data([2]), to: file)
+        XCTAssertThrowsError(try observed.removeIfPresent()) { XCTAssertTrue($0 is SecureFile.Changed) }
+        XCTAssertEqual(try Data(contentsOf: file), Data([2]))
+    }
+
+    #if os(macOS)
+    @MainActor func testFailedRemovalRetriesWhenFolderBecomesWritable() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("tabs-permissions-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let repo = try ProfileRepository(vault: MasterVault.create(in: root, password: "fixture", iterations: 1_000))
+        let id = try repo.create(name: "Tabs", configuration: ProfileConfiguration()).id
+        let saved = OpenTabs(windows: [.init(tabs: [url("https://example.org/")])])
+        try repo.saveOpenTabs(saved, for: id)
+        let folder = repo.openTabsURL(for: id).deletingLastPathComponent().path
+        let mode = try XCTUnwrap(fm.attributesOfItem(atPath: folder)[.posixPermissions])
+        defer { try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: folder) }
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+        guard !fm.isWritableFile(atPath: folder) else { throw XCTSkip("Requires an unprivileged test process") }
+        XCTAssertThrowsError(try repo.removeOpenTabs(for: id))
+        XCTAssertEqual(try repo.openTabs(for: id)?.windows, saved.windows)
+
+        var errors = 0
+        let writer = OpenTabsAutosave(delay: .milliseconds(5), retry: .milliseconds(30), write: { tabs in
+            if tabs.windows.isEmpty { try repo.removeOpenTabs(for: id) }
+            else { try repo.saveOpenTabs(tabs, for: id) }
+        }, failed: { _ in errors += 1 })
+        writer.opening(saved)
+        var sampled = false
+        writer.request { sampled = true; return saved }
+        let start = ContinuousClock.now
+        while !sampled && start.duration(to: .now) < .seconds(3) { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(sampled)
+        writer.request { OpenTabs(windows: []) }
+        let attempt = ContinuousClock.now
+        while errors == 0 && attempt.duration(to: .now) < .seconds(3) { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertGreaterThan(errors, 0)
+        try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: folder)
+        // No new window event. The scheduled retry alone must remove the file.
+        let retry = ContinuousClock.now
+        while try repo.openTabs(for: id) != nil, retry.duration(to: .now) < .seconds(3) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await writer.finish(with: nil)
+        XCTAssertNil(try repo.openTabs(for: id))
+        XCTAssertNoThrow(try repo.removeOpenTabs(for: id))
+    }
+    #endif
+
+    func testLoadOrderPrioritisesNeighboursWithoutChangingTheStrip() {
+        let tabs = Array(repeating: url("https://example.org"), count: 7)
+        let window = OpenTabs.Window(tabs: tabs, selected: 4)
+        XCTAssertEqual(window.loadOrder(restoredCount: 7), [4, 5, 3, 6, 2, 1, 0])
+        XCTAssertEqual(window.loadOrder(restoredCount: 3), [2, 1, 0])
+        XCTAssertEqual(window.loadOrder(restoredCount: 0), [])
+        XCTAssertEqual(window.loadOrder(restoredCount: 1), [0])
+        for selected in -1...tabs.count {
+            let strip = OpenTabs.Window(tabs: tabs, selected: selected)
+            let order = strip.loadOrder(restoredCount: tabs.count + 1)
+            XCTAssertEqual(order.sorted(), Array(tabs.indices))
+            XCTAssertEqual(order.first, min(max(0, selected), tabs.count - 1))
+        }
+        XCTAssertEqual(window.tabs, tabs)
+        XCTAssertEqual(window.selected, 4)
+    }
+
     func testOnlyWebAddressesAreKeptAndTheShownTabFollows() {
         let tabs = OpenTabs(windows: [
             .init(tabs: [url("about:blank"), url("https://a.example/one"), url("file:///Users/me/secret.pdf"),
@@ -17,11 +90,52 @@ final class OpenTabsTests: XCTestCase {
         ], "a window left without a page is dropped; an index past the end shows the first tab")
     }
 
-    func testAtMostSoManyWindowsAndTabs() {
-        let many = (0..<(OpenTabs.maximumTabs + 5)).map { url("https://example.com/\($0)") }
-        let tabs = OpenTabs(windows: Array(repeating: .init(tabs: many), count: OpenTabs.maximumWindows + 3))
-        XCTAssertEqual(tabs.windows.count, OpenTabs.maximumWindows)
-        XCTAssertTrue(tabs.windows.allSatisfy { $0.tabs.count == OpenTabs.maximumTabs })
+    func testLargeWindowRoundTripsPastOneHundredIncludingDuplicatesAndSelection() throws {
+        let many = (0..<240).map { url("https://example.com/\($0 % 173)") }
+        let source = OpenTabs.Window(tabs: many, selected: 227)
+        let windows = Array(repeating: OpenTabs.Window(tabs: [url("about:blank")]), count: 23) + [source]
+        let saved = OpenTabs(windows: windows)
+        XCTAssertEqual(saved.windows, [source])
+        XCTAssertEqual(try JSONDecoder().decode(OpenTabs.self, from: JSONEncoder().encode(saved)).windows, [source])
+    }
+
+    func testSevenIdenticalTabsSurviveSavingAlongsideALargeWindow() throws {
+        let repeated = url("https://example.org/")
+        let count = OpenTabs.maximumTotalTabs - 7
+        let other = (0..<count).map { url("https://example.org/\($0)") }
+        for selected in 0..<7 {
+            var observed = [ObservedTab(window: 42, url: nil)]
+            for index in other.indices {
+                observed.append(ObservedTab(window: 1, url: other[index], isSelected: index == count - 1))
+                if index < 7 {
+                    observed.append(ObservedTab(window: 42, url: repeated, isSelected: index == selected))
+                }
+            }
+            let saved = OpenTabs(windows: OpenTabs.windows(of: observed))
+            let data = try JSONEncoder().encode(saved)
+            let reopened = try JSONDecoder().decode(OpenTabs.self, from: data)
+            XCTAssertEqual(reopened.windows, [
+                .init(tabs: Array(repeating: repeated, count: 7), selected: selected),
+                .init(tabs: other, selected: count - 1)
+            ])
+        }
+    }
+
+    func testTotalBudgetIsSharedAndRetainsEachSelectedPage() {
+        let many = (0..<OpenTabs.maximumTotalTabs + 5).map { url("https://example.com/\($0)") }
+        let small = OpenTabs.Window(tabs: Array(many.prefix(7)), selected: 1)
+        let large = OpenTabs.Window(tabs: many, selected: many.count - 1)
+        let saved = OpenTabs(windows: [large, small, large])
+        XCTAssertEqual(saved.windows[1], small)
+        XCTAssertEqual(saved.windows.flatMap(\.tabs).count, OpenTabs.maximumTotalTabs)
+        for i in [0, 2] {
+            let window = saved.windows[i]
+            XCTAssertEqual(window.tabs[window.selected], many.last)
+            XCTAssertGreaterThan(window.tabs.count, 900)
+        }
+        let full = OpenTabs(windows: Array(repeating: large, count: OpenTabs.maximumWindows + 3))
+        XCTAssertEqual(full.windows.count, OpenTabs.maximumWindows)
+        XCTAssertTrue(full.windows.allSatisfy { $0.tabs.count == 100 })
     }
 
     func testKeptEncryptedForThisMacAndFilteredAgainWhenRead() throws {

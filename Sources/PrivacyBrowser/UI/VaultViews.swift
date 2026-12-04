@@ -215,6 +215,7 @@ struct LockPasswordField: View {
             .animation(.linear(duration: 0.42), value: attempts)
         }
         .onAppear { if takesFocus { focused = true } }
+        .onChange(of: attempts) { if takesFocus { focused = true } }
     }
 }
 
@@ -436,7 +437,7 @@ struct SetupView: View {
             // first screen, before the vault exists). Not after "forgot password": a restart would
             // lose the line that says where the previous vault was moved. Not while a vault is
             // being brought: a restart would stop it.
-            if model.setupIsFirstScreen && model.movedAsideVaultPath == nil && (!restoring || restore.step == .source) {
+            if model.setupIsFirstScreen && model.movedAsideVault == nil && (!restoring || restore.step == .source) {
                 FirstLaunchLanguagePicker()
                     .padding(.top, ProfilesScreen.inspectorTop)
                     .padding(.trailing, 20)
@@ -449,11 +450,17 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 0) {
                 MasterPasswordFacts()
                     .padding(.top, 24)
-                if let moved = model.movedAsideVaultPath {
-                    // After "forgot password": the previous vault was moved, not deleted.
-                    LockNote(symbol: "archivebox", text: String(format: L("setup.movedAside"), moved))
-                        .textSelection(.enabled)
-                        .padding(.top, 20)
+                if let moved = model.movedAsideVault {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LockNote(symbol: "archivebox", text: model.returnInstructions(for: moved))
+                            .textSelection(.enabled)
+                        LockLink(title: L("index.reveal")) { SystemOpen.revealInFinder([moved]) }
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.revealPreviousVault))
+                            #endif
+                            .padding(.leading, 24)
+                    }
+                    .padding(.top, 20)
                 }
                 LockPasswordField(label: L("setup.field.password"), password: $password, error: model.masterPasswordRefusal != nil)
                     .padding(.top, 26)
@@ -629,6 +636,9 @@ struct UnlockView: View {
                     .padding(.top, 36)
                 if model.unlockFailed && password.isEmpty {
                     Label(L("unlock.wrong"), systemImage: "exclamationmark.circle")
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.unlockProblem))
+                        #endif
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.danger)
                         .padding(.top, 10)
@@ -657,6 +667,9 @@ struct UnlockView: View {
                 VStack(spacing: 14) {
                     LockActionButton(title: L("unlock.action.unlock"), working: model.isWorking,
                                      workingTitle: L("unlock.working"), enabled: !password.isEmpty, action: unlock)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.unlockSubmit))
+                        #endif
                         .keyboardShortcut(.defaultAction)
                     if model.touchID.unlocksNow && !model.touchIDSpent {
                         LockTouchIDButton(title: L("touchid.unlock"), enabled: !model.isWorking) {
@@ -665,6 +678,9 @@ struct UnlockView: View {
                     }
                     LockLink(title: L("unlock.reset.action")) { confirmingReset = true }
                         .disabled(model.isWorking)
+                        #if DEBUG
+                        .background(SettingsFlowCheck.mark(.setAsideVault))
+                        #endif
                 }
                 .padding(.top, 28)
                 if model.unlockFailed && !BuildKind.madeForRelease {
@@ -709,7 +725,7 @@ struct UnlockView: View {
             Button(L("unlock.reset.confirm"), role: .destructive) { model.startOver() }
             Button(L("common.cancel"), role: .cancel) {}
         } message: {
-            Text(L("unlock.reset.message"))
+            Text(model.touchID.isOn ? L("unlock.reset.withTouchID") : L("unlock.reset.message"))
         }
     }
 

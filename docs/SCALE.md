@@ -5,6 +5,28 @@ make, what they take on disk, whether the Profiles window still works with hundr
 many can run at once before the Mac gives out, and whether quitting with many running loses
 anything. Nobody had measured it; the owner has 22 profiles and had never run more than ten at once.
 
+For the separate single-profile test with 10 or 100 restored tabs, see
+[tab restoration](TAB_RESTORE.md#compare-startup-and-memory-on-one-mac).
+That test attributes WebContent to the window through its existing views and
+reports coverage. It can run while unrelated applications are open. The
+multi-profile measurements below use a different attribution method.
+
+## Local checks of the current manager
+
+Use a dedicated SettingsCheck debug bundle with an isolated test vault.
+`python3 scripts/check_editor_flow.py "$app" --safari --language en --phase many --catalogue 500`
+creates a synthetic catalogue and opens six ordinary Safari windows against
+loopback pages. Add `--idle-minutes 120` to check those processes over time.
+The measurements exclude separate WebKit, GPU and network processes.
+
+Run the same command with `--phase queue` or `--phase queue-lock` in place of
+`--phase many --catalogue 500`. The first shortens the window deadline in the
+fixture, checks a late acknowledgement and retries only the failed launch.
+The second locks the test vault during the first wave of a 32-profile request.
+The remaining work must stay cancelled after unlock. It does not open 32 windows.
+The manager retains individual stop errors beyond the alert's five-message limit.
+Dismiss the list to clear it. Locking clears it too.
+
 ## How it is measured
 
 `scripts/scale_check.py` runs `Lumen --scale-check` (`ScaleCheck.swift`) with the

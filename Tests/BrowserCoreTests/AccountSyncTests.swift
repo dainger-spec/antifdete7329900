@@ -169,4 +169,193 @@ final class AccountSyncTests: XCTestCase {
         XCTAssertEqual(status.tooLarge, 1)
         XCTAssertNil(DeviceSettings.SyncStatus(report: SyncReport()).overQuota)
     }
+
+    func testFullSyncTimeSurvivesPartialResultsErrorsAndReopeningTheVault() throws {
+        let vault = try MasterVault.create(in: base.appendingPathComponent("history"), password: "pw", iterations: 1_000)
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(date: first, report: SyncReport()), for: .account)
+        var partial = SyncReport()
+        partial.deferred = ["a", "b"]
+        partial.deferredOverQuota = ["a"]
+        partial.deferredTooLarge = ["b"]
+        settings.recordSync(.init(date: first.addingTimeInterval(10), report: partial), for: .account)
+        XCTAssertEqual(settings.lastSync?.issue, .quota)
+        XCTAssertEqual(settings.lastSync?.deferred, 2)
+        XCTAssertEqual(settings.lastSync?.lastSuccess, first)
+        let failed = first.addingTimeInterval(20)
+        settings.recordSync(.init(date: failed, error: "offline"), for: .account)
+        try settings.save(to: vault)
+        settings = try DeviceSettings.load(from: vault)
+        XCTAssertEqual(settings.lastSync?.issue, .failed)
+        XCTAssertEqual(settings.lastSync?.date, failed)
+        XCTAssertEqual(settings.lastSync?.lastSuccess, first)
+        let next = first.addingTimeInterval(30)
+        settings.recordSync(.init(date: next, report: SyncReport()), for: .account)
+        XCTAssertNil(settings.lastSync?.issue)
+        XCTAssertEqual(settings.lastSync?.lastSuccess, next)
+    }
+
+    func testSyncWarningsDoNotClaimFullSuccessAndReviewCountsUniqueProfiles() {
+        var report = SyncReport()
+        report.deferredTooLarge = ["large"]
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: report).issue, .size)
+        report.deferredTooLarge = []
+        report.deferred = ["pending"]
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: report).issue, .deferred)
+        report.deferred = []
+        report.resolvedConflicts = ["conflict"]
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: report).issue, .conflicts)
+        report.resolvedConflicts = []
+        report.passwordHeader = .differentElsewhere
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: report).issue, .review)
+        report.passwordHeader = .same
+        let profile = UUID()
+        report.restoredSettings = [profile]
+        report.settingsVersionsToReview = [profile, UUID()]
+        XCTAssertEqual(DeviceSettings.SyncStatus(report: report).issue, .review)
+        report.unreadable = [.init(profileID: profile, file: "config.bin", keptAs: nil)]
+        let status = DeviceSettings.SyncStatus(report: report)
+        XCTAssertEqual(status.unreadable, 1)
+        XCTAssertEqual(status.settingsToReview, 2)
+        XCTAssertEqual(status.issue, .unreadable)
+        XCTAssertNil(status.lastSuccess)
+    }
+
+    func testOlderStatusWithoutHistoryAndLateCompletionAfterDestinationChange() throws {
+        let old = #"{"format":2,"syncTarget":{"account":{}},"lastSync":{"date":"2026-01-01T00:00:00Z","pushed":1,"pulled":0,"merged":0,"conflicts":0,"deferred":0}}"#
+        var settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: Data(old.utf8))
+        let first = try XCTUnwrap(settings.lastSync?.date)
+        settings.syncTarget = .account
+        XCTAssertEqual(settings.lastSync?.lastSuccess, first)
+        settings.syncTarget = .folder(bookmark: Data([1]), path: "/one")
+        XCTAssertNil(settings.lastSync)
+        settings.recordSync(.init(report: SyncReport()), for: .account)
+        XCTAssertNil(settings.lastSync)
+        settings.recordSync(.init(error: "offline"), for: try XCTUnwrap(settings.syncTarget))
+        XCTAssertNil(settings.lastSync?.lastSuccess)
+        settings.syncTarget = .folder(bookmark: Data([2]), path: "/two")
+        XCTAssertNil(settings.lastSync)
+        settings.syncTarget = nil
+        XCTAssertNil(settings.lastSync)
+    }
+
+    func testRenewingResolvedFolderPreservesHistoryAndBindsNextResultToNewBookmark() throws {
+        let old = DeviceSettings.SyncTarget.folder(bookmark: Data([1]), path: "/before")
+        let moved = DeviceSettings.SyncTarget.folder(bookmark: Data([2]), path: "/after")
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        var settings = DeviceSettings(syncTarget: old)
+        settings.recordSync(.init(date: first, report: SyncReport()), for: old)
+        settings.recordSync(.init(error: "interrupted"), for: old)
+        settings.renewFolderBookmark(for: old, bookmark: Data([2]), path: "/after")
+        settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: JSONCoding.encoder.encode(settings))
+        XCTAssertEqual(settings.syncTarget, moved)
+        XCTAssertEqual(settings.lastSync?.lastSuccess, first)
+        XCTAssertEqual(settings.lastSync?.error, "interrupted")
+        settings.recordSync(.init(report: SyncReport()), for: old)
+        XCTAssertEqual(settings.lastSync?.issue, .failed)
+        let next = first.addingTimeInterval(60)
+        settings.recordSync(.init(date: next, report: SyncReport()), for: moved)
+        XCTAssertEqual(settings.lastSync?.lastSuccess, next)
+        XCTAssertNil(settings.lastSync?.issue)
+    }
+
+    func testRenewalCannotReplaceAnotherDestinationOrCarryHistoryToIt() {
+        let old = DeviceSettings.SyncTarget.folder(bookmark: Data([1]), path: "/same-name")
+        let other = DeviceSettings.SyncTarget.folder(bookmark: Data([2]), path: "/same-name")
+        var settings = DeviceSettings(syncTarget: old)
+        settings.recordSync(.init(report: SyncReport()), for: old)
+        settings.syncTarget = other
+        settings.renewFolderBookmark(for: old, bookmark: Data([3]), path: "/moved")
+        XCTAssertEqual(settings.syncTarget, other)
+        XCTAssertNil(settings.lastSync)
+        settings.syncTarget = .account
+        settings.renewFolderBookmark(for: .account, bookmark: Data([4]), path: "/moved")
+        XCTAssertEqual(settings.syncTarget, .account)
+    }
+
+    func testAccountHistoryBelongsToOneRegistrationEvenAfterReopen() throws {
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(date: first, report: SyncReport()), for: .account, registrationID: "a")
+        settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: JSONCoding.encoder.encode(settings))
+        XCTAssertEqual(settings.syncStatus(registrationID: "a")?.lastSuccess, first)
+        XCTAssertNil(settings.syncStatus(registrationID: "b"))
+        XCTAssertEqual(settings.syncStatus(registrationID: nil)?.lastSuccess, first)
+        settings.recordSync(.init(error: "offline"), for: .account, registrationID: "b")
+        XCTAssertNil(settings.syncStatus(registrationID: "b")?.lastSuccess)
+        XCTAssertNil(settings.syncStatus(registrationID: "a"))
+    }
+
+    func testLegacyHistoryKeepsActivePauseWithoutClaimingAnotherAccountsCounts() throws {
+        let until = Date(timeIntervalSince1970: 4_102_444_800)
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(report: SyncReport()), for: .account)
+        XCTAssertNil(settings.syncStatus(registrationID: "new"))
+        settings.rememberAccountHold(.init(error: "held", heldUntil: until))
+        settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: JSONCoding.encoder.encode(settings))
+        let visible = settings.syncStatus(registrationID: "new")
+        XCTAssertEqual(visible?.heldUntil, until)
+        XCTAssertNil(visible?.lastSuccess)
+        XCTAssertNil(visible?.copies)
+        XCTAssertNil(settings.syncStatus(registrationID: "new", now: until))
+        XCTAssertNotNil(settings.lastSync?.lastSuccess, "Reading an older result must leave it intact")
+    }
+
+    func testRegistrationNeverFiltersFolderHistoryOrAppliesAnotherDevicesHold() {
+        let folder = DeviceSettings.SyncTarget.folder(bookmark: Data([1]), path: "/folder")
+        var settings = DeviceSettings(syncTarget: folder)
+        settings.recordSync(.init(report: SyncReport()), for: folder, registrationID: "a")
+        let until = Date(timeIntervalSince1970: 4_102_444_800)
+        settings.rememberAccountHold(.init(error: "held", heldUntil: until), registrationID: "a")
+        XCTAssertNotNil(settings.syncStatus(registrationID: "b")?.lastSuccess)
+        settings.syncTarget = .account
+        XCTAssertEqual(settings.syncStatus(registrationID: "a")?.heldUntil, until)
+        XCTAssertNil(settings.syncStatus(registrationID: "b"))
+    }
+
+    func testLateAccountPauseLeavesFolderHistoryAloneAndNeverShortensAnExistingPause() throws {
+        let folder = DeviceSettings.SyncTarget.folder(bookmark: Data([1]), path: "/folder")
+        let until = Date(timeIntervalSince1970: 4_102_444_800)
+        var settings = DeviceSettings(syncTarget: folder)
+        settings.recordSync(.init(report: SyncReport()), for: folder)
+        let success = settings.lastSync
+        settings.rememberAccountHold(.init(error: "later", heldUntil: until))
+        settings.rememberAccountHold(.init(error: "earlier", heldUntil: until.addingTimeInterval(-60)))
+        XCTAssertEqual(settings.lastSync, success)
+        settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: JSONCoding.encoder.encode(settings))
+        settings.syncTarget = .account
+        XCTAssertEqual(settings.lastSync?.heldUntil, until)
+        XCTAssertNil(settings.lastSync?.lastSuccess)
+        settings.rememberAccountHold(.init(error: "expired", heldUntil: .distantPast))
+        XCTAssertEqual(settings.lastSync?.heldUntil, until)
+    }
+
+    func testLatePauseAfterReturnToAccountKeepsItsOwnPreviousSuccess() {
+        let until = Date(timeIntervalSince1970: 4_102_444_800)
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(report: SyncReport()), for: .account)
+        let success = settings.lastSync?.lastSuccess
+        settings.rememberAccountHold(.init(error: "expired", heldUntil: .distantPast))
+        XCTAssertNil(settings.lastSync?.issue)
+        settings.rememberAccountHold(.init(error: "held", heldUntil: until))
+        XCTAssertEqual(settings.lastSync?.lastSuccess, success)
+        XCTAssertEqual(settings.lastSync?.heldUntil, until)
+    }
+
+    func testAccountHoldSurvivesSwitchAndReloadWithoutBlockingFolder() throws {
+        let until = Date(timeIntervalSince1970: 4_102_444_800)
+        var settings = DeviceSettings(syncTarget: .account)
+        settings.recordSync(.init(error: "held", heldUntil: until), for: .account)
+        let folder = DeviceSettings.SyncTarget.folder(bookmark: Data([1]), path: "/folder")
+        settings.syncTarget = nil
+        settings.syncTarget = folder
+        XCTAssertNil(settings.lastSync)
+        settings.recordSync(.init(report: SyncReport()), for: folder)
+        settings = try JSONCoding.decoder.decode(DeviceSettings.self, from: JSONCoding.encoder.encode(settings))
+        XCTAssertNil(settings.lastSync?.heldUntil)
+        settings.syncTarget = .account
+        XCTAssertEqual(settings.lastSync?.heldUntil, until)
+        XCTAssertNil(settings.lastSync?.lastSuccess)
+    }
 }

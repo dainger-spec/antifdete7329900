@@ -19,10 +19,12 @@ private extension EnvironmentValues {
 private struct ChoiceRow {
     let title: String
     let symbol: String
+    let country: String?
     let name: String
     let detail: String?
 
-    init(_ title: String, symbol: String, separator: String?) {
+    init(_ title: String, symbol: String, country: String?, separator: String?) {
+        self.country = country
         self.title = title
         self.symbol = symbol
         if let separator, let split = title.range(of: separator, options: .backwards) {
@@ -93,6 +95,9 @@ struct EditorChoiceHost: ViewModifier {
                             ChoiceList(choice: choice, field: geometry[choice.anchor], room: geometry.size) {
                                 open = nil
                             }
+                            #if DEBUG
+                            .background(SettingsFlowCheck.mark(.openChoice))
+                            #endif
                             .id(choice.id)
                             .transition(.opacity)
                         }
@@ -116,7 +121,25 @@ private struct EditorShortcut: ViewModifier {
     }
 }
 
+/// Text views can send cancelOperation instead of invoking the footer shortcut.
+/// Give an open choice first refusal, just as the shortcut does.
+private struct EditorExit: ViewModifier {
+    @Environment(\.openChoice) private var open
+    let cancel: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onExitCommand {
+            if open.wrappedValue != nil { open.wrappedValue = nil }
+            else { cancel() }
+        }
+    }
+}
+
 extension View {
+    func editorExit(_ cancel: @escaping () -> Void) -> some View {
+        modifier(EditorExit(cancel: cancel))
+    }
+
     func editorShortcut(_ shortcut: KeyboardShortcut) -> some View {
         modifier(EditorShortcut(shortcut: shortcut))
     }
@@ -127,6 +150,7 @@ struct EditorChoice<Value: Hashable>: View {
     @Binding var selection: Value
     let symbol: (Value) -> String
     let options: [(value: Value, title: String)]
+    var countries: [Value: String] = [:]
     var dividerBefore: Value?
     var detailSeparator: String?
     var groupBySymbol = false
@@ -141,12 +165,15 @@ struct EditorChoice<Value: Hashable>: View {
 
     var body: some View {
         let selected = options.firstIndex { $0.value == selection }
-        let current = selected.map { ChoiceRow(options[$0].title, symbol: symbol(options[$0].value), separator: detailSeparator) }
+        let current = selected.map { ChoiceRow(options[$0].title, symbol: symbol(options[$0].value), country: countries[options[$0].value], separator: detailSeparator) }
         Button {
             open.wrappedValue = expanded ? nil : id
         } label: {
             HStack(spacing: 12) {
                 HStack(spacing: 8) {
+                    if let country = current?.country {
+                        CountryFlag(code: country, size: 15).accessibilityHidden(true)
+                    }
                     Text(verbatim: current?.name ?? "—")
                         .font(.lumenBody)
                         .foregroundStyle(Theme.textPrimary)
@@ -183,7 +210,7 @@ struct EditorChoice<Value: Hashable>: View {
         .help(current?.title ?? label)
         .anchorPreference(key: ChoiceAnchor.self, value: .bounds) { anchor in
             guard expanded else { return nil }
-            let rows = options.map { ChoiceRow($0.title, symbol: symbol($0.value), separator: detailSeparator) }
+            let rows = options.map { ChoiceRow($0.title, symbol: symbol($0.value), country: countries[$0.value], separator: detailSeparator) }
             let dividers = Set(rows.indices.dropFirst().filter { index in
                 (groupBySymbol && rows[index].symbol != rows[index - 1].symbol)
                     || dividerBefore.map { $0 == options[index].value } == true
@@ -316,11 +343,17 @@ private struct ChoiceList: View {
             choice.choose(index)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: item.symbol)
-                    .font(.system(size: 14))
-                    .foregroundStyle(selected ? Theme.backdrop : Theme.textSecondary)
-                    .frame(width: 18)
-                    .accessibilityHidden(true)
+                Group {
+                    if let country = item.country {
+                        CountryFlag(code: country, size: 15)
+                    } else {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 14))
+                            .foregroundStyle(selected ? Theme.backdrop : Theme.textSecondary)
+                    }
+                }
+                .frame(width: 18)
+                .accessibilityHidden(true)
                 Text(verbatim: item.name)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Theme.backdrop : Theme.textPrimary)

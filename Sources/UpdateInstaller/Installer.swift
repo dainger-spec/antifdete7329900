@@ -110,24 +110,39 @@ public final class Installer {
     /// it at the end whatever came of the install: the new version if it is in place and started
     /// (as always), else the version there was.
     public func run() async -> UpdateOutcome {
+        await runWithReceipt().outcome
+    }
+
+    /// The app can consume a saved outcome as soon as it starts. Checking
+    /// whether the file still exists would show a second, misleading alert.
+    public func runWithReceipt() async -> (outcome: UpdateOutcome, recorded: Bool) {
         let began = environment.now()
-        let outcome = await install(began: began)
+        var recorded = true
+        let outcome = await install(began: began) { recorded = false }
         if let wish = UpdateRelaunchWish.read(from: staging),
            wish.at > began.addingTimeInterval(-UpdateStepAside.clockTolerance),
            environment.now().timeIntervalSince(wish.at) > -UpdateStepAside.clockTolerance,
+           outcome.kind != .recoveryNeeded,
            outcome.result == .refused || outcome.result == .gaveUp, environment.processes(app).isEmpty {
             try? await environment.launch(app)
         }
         UpdateRelaunchWish.remove(from: staging)
-        return outcome
+        return (outcome, recorded)
     }
 
-    private func install(began: Date) async -> UpdateOutcome {
+    private func install(began: Date, unrecorded: () -> Void) async -> UpdateOutcome {
         var from = "?", to = "?", version = "?"
         var consumed = false
         let staging = staging
         let app = app
         let environment = environment
+        // The request, consumed ZIP and extraction can all share this volume.
+        // Retry a failed outcome write after their deferred cleanup has released space.
+        var retryOutcome: UpdateOutcome?
+        defer {
+            do { try retryOutcome?.write(to: staging) }
+            catch { unrecorded() }
+        }
         // The marker a Lumen opened meanwhile finds (`UpdateStepAside`): rewritten at every step,
         // and every few seconds while this waits; gone before any app is started, and at the end.
         var step = UpdateInstallStep.checking
@@ -148,7 +163,7 @@ public final class Installer {
             UpdateInstallMarker.remove(from: staging)
             let outcome = UpdateOutcome(result: result, detail: detail, fromBuild: from, toBuild: to, version: version,
                                         at: environment.now(), reason: reason)
-            try? outcome.write(to: staging)
+            do { try outcome.write(to: staging) } catch { retryOutcome = outcome }
             return outcome
         }
         /// Waits up to the step-aside grace for every process of `bundle` to end by itself.
@@ -227,12 +242,24 @@ public final class Installer {
 
         let work = app.deletingLastPathComponent().appendingPathComponent(".\(app.lastPathComponent).update-\(UUID().uuidString)",
                                                                          isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: work) }
+        // On a full shared volume release the partial extraction before writing the outcome.
+        var cleanupNeeded = true
+        defer { if cleanupNeeded { try? FileManager.default.removeItem(at: work) } }
+        func outOfSpace() -> UpdateOutcome {
+            consumed = false
+            do {
+                try FileManager.default.removeItem(at: work)
+                cleanupNeeded = false
+            } catch { /* The deferred cleanup can retry. */ }
+            return finish(.refused, .insufficientSpace, "not enough space to install the verified archive")
+        }
         let candidate: URL
         do {
             candidate = try extract(archive, into: work)
             try check(candidate, against: request.item, installed: installed)
             Self.releaseFromQuarantine(candidate)
+        } catch where StorageSpace.exhausted(by: error) {
+            return outOfSpace()
         } catch {
             return finish(.refused, .badRelease, "\(error)")
         }
@@ -248,16 +275,28 @@ public final class Installer {
         }
         mark(.installing)
         guard renamex_np(candidate.path, app.path, UInt32(RENAME_SWAP)) == 0 else {
-            return finish(.refused, .swapFailed, "the swap failed (errno \(errno)); the installed app is untouched")
+            let failure = errno
+            if failure == ENOSPC || failure == EDQUOT { return outOfSpace() }
+            return finish(.refused, .swapFailed, "the swap failed (errno \(failure)); the installed app is untouched")
         }
         // From here `candidate` is the old app. Swapped back, it is the installed one again; if even
         // that fails, it is kept beside the app instead of going with the work folder.
         func swapBack() -> String? {
             if renamex_np(candidate.path, app.path, UInt32(RENAME_SWAP)) == 0 { return nil }
             let failure = errno
-            let kept = app.deletingLastPathComponent().appendingPathComponent("\(app.deletingPathExtension().lastPathComponent) (previous version).app")
-            try? FileManager.default.moveItem(at: candidate, to: kept)
-            return "swapping back failed (errno \(failure)); the previous app is at \(kept.path)"
+            let parent = app.deletingLastPathComponent()
+            let name = app.deletingPathExtension().lastPathComponent
+            let kept = parent.appendingPathComponent("\(name) (previous version).app")
+            let alternate = parent.appendingPathComponent("\(name) (previous version \(UUID().uuidString)).app")
+            for destination in [kept, alternate] {
+                if renamex_np(candidate.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
+                    return "swapping back failed (errno \(failure)); the previous app is at \(destination.path)"
+                }
+                if errno != EEXIST { break }
+            }
+            // This directory now holds the only known previous copy. Never clean it up.
+            cleanupNeeded = false
+            return "swapping back failed (errno \(failure)); could not move the previous app from \(candidate.path)"
         }
         // One started between that look and the swap runs from the old app at its new place (the
         // kernel names a running executable by where it is now): given the grace to step aside,
@@ -267,12 +306,14 @@ public final class Installer {
                 consumed = false
                 return finish(.gaveUp, .startedAgain, startedAgain)
             }
-            return finish(.gaveUp, .startedAgain, "\(startedAgain); \(failure)")
+            return finish(.gaveUp, .recoveryNeeded, "\(startedAgain); \(failure)")
         }
         do {
             try check(app, against: request.item, installed: installed)
         } catch {
-            return finish(.refused, .didNotStart, "the new app does not check in place (\(error))" + (swapBack().map { "; \($0)" } ?? ""))
+            let detail = "the new app does not check in place (\(error))"
+            if let failure = swapBack() { return finish(.gaveUp, .recoveryNeeded, "\(detail); \(failure)") }
+            return finish(.refused, .didNotStart, detail)
         }
         mark(.relaunching)
         // A Lumen opened from here on is the new version: no marker for it to step aside for.
@@ -280,7 +321,7 @@ public final class Installer {
         do {
             try await environment.launch(app)
         } catch {
-            if let failure = swapBack() { return finish(.rolledBack, .didNotStart, "the new app did not start (\(error)); \(failure)") }
+            if let failure = swapBack() { return finish(.gaveUp, .recoveryNeeded, "the new app did not start (\(error)); \(failure)") }
             try? await environment.launch(app)
             return finish(.rolledBack, .didNotStart, "the new app did not start (\(error)); the previous one is back")
         }
@@ -295,9 +336,29 @@ public final class Installer {
         let ditto = Process()
         ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         ditto.arguments = ["-x", "-k", archive.path, work.path]
+        // ditto returns the same status for a damaged ZIP and a failed disk write.
+        // Drain stderr while it runs, including after a match, so a full pipe cannot stall it.
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "C"
+        ditto.environment = environment
+        let errors = Pipe()
+        ditto.standardError = errors
         try ditto.run()
+        var diagnostic = ExtractionDiagnostic()
+        do {
+            while let chunk = try errors.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
+                diagnostic.accept(chunk)
+            }
+        } catch {
+            try? errors.fileHandleForReading.close()
+            ditto.waitUntilExit()
+            throw error
+        }
         ditto.waitUntilExit()
-        guard ditto.terminationStatus == 0 else { throw Refusal("ditto could not extract the archive (status \(ditto.terminationStatus))") }
+        guard ditto.terminationStatus == 0 else {
+            if diagnostic.outOfSpace { throw POSIXError(.ENOSPC) }
+            throw Refusal("ditto could not extract the archive (status \(ditto.terminationStatus))")
+        }
         let entries = try FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent != "__MACOSX" && !$0.lastPathComponent.hasPrefix(".") }
         guard entries.count == 1, let bundle = entries.first, bundle.pathExtension == "app" else {
@@ -334,5 +395,20 @@ public final class Installer {
         for case let relative as String in enumerator {
             removexattr(bundle.appendingPathComponent(relative).path, name, XATTR_NOFOLLOW)
         }
+    }
+}
+
+/// Keep only enough bytes for a message split across reads. Never store paths from stderr.
+struct ExtractionDiagnostic {
+    private static let messages = ["No space left on device", "Disk quota exceeded"].map { Data($0.utf8) }
+    private static let overlap = (messages.map(\.count).max() ?? 1) - 1
+    private var tail = Data()
+    private(set) var outOfSpace = false
+
+    mutating func accept(_ chunk: Data) {
+        guard !outOfSpace else { return }
+        tail.append(chunk)
+        outOfSpace = Self.messages.contains { tail.range(of: $0) != nil }
+        tail = Data(tail.suffix(Self.overlap))
     }
 }

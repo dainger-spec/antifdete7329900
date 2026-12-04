@@ -4,6 +4,77 @@ import XCTest
 @testable import BrowserCore
 
 final class VMFileTransferTests: XCTestCase {
+    func testCancelLargeCopyThenRetryWithoutReplacingExistingFile() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("guest")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let name = "Отчёт 🌙.dat"
+        let source = root.appendingPathComponent(name)
+        let bytes = Data(repeating: 91, count: 16 * 1024 * 1024 + 17)
+        try bytes.write(to: source)
+        try Data([7]).write(to: target.appendingPathComponent(name))
+        var partial = false
+        XCTAssertThrowsError(try VMFileTransfer.copy(source, to: target, name: name, fromGuest: false) { done, total in
+            if done > 0 && done < total { partial = true; throw CancellationError() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(partial)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [name])
+        var last: Int64 = -1
+        let result = try VMFileTransfer.copy(source, to: target, name: name, fromGuest: false) { done, total in
+            XCTAssertGreaterThanOrEqual(done, last)
+            XCTAssertEqual(total, Int64(bytes.count))
+            last = done
+        }
+        XCTAssertEqual(last, Int64(bytes.count))
+        XCTAssertEqual(result.lastPathComponent, "Отчёт 🌙 (2).dat")
+        XCTAssertEqual(try Data(contentsOf: result), bytes)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent(name)), Data([7]))
+    }
+
+    func testEmptyFileAndSourceChangedDuringCopy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("input")
+        try Data().write(to: source)
+        let empty = try VMFileTransfer.copy(source, to: root, name: "empty", fromGuest: false) { _, _ in }
+        XCTAssertEqual(try Data(contentsOf: empty), Data())
+        try Data(repeating: 1, count: 3 * 1024 * 1024).write(to: source)
+        XCTAssertThrowsError(try VMFileTransfer.copy(source, to: root, name: "changed", fromGuest: false) { done, total in
+            if done > 0 && done < total { try Data([1]).write(to: source) }
+        })
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: root.path)), ["input", "empty"])
+    }
+
+    func testBatchRetryUsesPositionsAndKeepsEarlierDeliveriesOnCancel() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("guest")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        try Data([1]).write(to: first)
+        let progress = Progress.discreteProgress(totalUnitCount: 300)
+        var batch = VMFileTransfer.Batch()
+        batch.send(first, to: target, name: "one.txt", progress: progress)
+        batch.send(second, to: target, name: "one.txt", progress: progress)
+        XCTAssertEqual(progress.completedUnitCount, 200)
+        progress.cancel()
+        batch.send(first, to: target, name: "cancelled", progress: progress) { XCTFail("Prepared after cancel") }
+        XCTAssertEqual(batch.sent, 1)
+        XCTAssertEqual(batch.failed, [1])
+        XCTAssertEqual(batch.errors.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), ["one.txt"])
+        try Data([2]).write(to: second)
+        var retry = VMFileTransfer.Batch()
+        for (index, file) in [first, second].enumerated() where batch.failed.contains(index) {
+            retry.send(file, to: target, name: "one.txt", progress: Progress.discreteProgress(totalUnitCount: 100))
+        }
+        XCTAssertEqual(retry.sent, 1)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("one.txt")), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("one (2).txt")), Data([2]))
+    }
+
     func testBothDirectionsKeepBytesAndExistingNames() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

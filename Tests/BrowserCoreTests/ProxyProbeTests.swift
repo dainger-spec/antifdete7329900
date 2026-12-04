@@ -177,6 +177,36 @@ final class ProxyProbeTests: XCTestCase {
         XCTAssertEqual(diagnosis.answer, "SSH-2.0-OpenSSH_9.6")
     }
 
+    func testConnectionTimeExcludesSlowTunnelResponse() throws {
+        // Reproduce a roughly 1.8 s tunnel without slowing down the usual suite.
+        let slow = ProcessInfo.processInfo.environment["LUMEN_TEST_SLOW_PROXY"] == "1"
+        let delay: TimeInterval = slow ? 1.8 : 0.25
+        for kind in [ProxySettings.Kind.httpConnect, .socks5] {
+            let server = try FakeProxyServer(.delayedWorkingProtocol(kind, delay: delay))
+            defer { server.stop() }
+            var check = probe
+            check.timeouts.answer = delay + 1.5
+            check.protocolSelection = .configured
+            let result = check.runNow(proxy(kind, server))
+            let tcp = try XCTUnwrap(result.connectTimes)
+            XCTAssertEqual(tcp.count, 3)
+            XCTAssertEqual(server.acceptedConnections, 3)
+            XCTAssertEqual(result.latencies.count, tcp.count)
+            for (total, connect) in zip(result.latencies, tcp) {
+                XCTAssertGreaterThanOrEqual(connect, 1)
+                XCTAssertGreaterThanOrEqual(total - connect, Int(delay * 1000) - 30)
+            }
+            // The list and the open profile read the saved result, sometimes much later.
+            let checkResult = ProxyCheckResult(latencyMilliseconds: result.medianLatency, diagnosis: result)
+            let persisted = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONEncoder().encode(checkResult))
+            let shown = try XCTUnwrap(persisted.proxyConnectMilliseconds)
+            let tunnel = try XCTUnwrap(persisted.latencyMilliseconds)
+            XCTAssertEqual(shown, tcp.sorted()[1])
+            XCTAssertGreaterThanOrEqual(tunnel - shown, Int(delay * 1000) - 30)
+            if slow { print("Local \(kind) TCP \(tcp), tunnel \(result.latencies), displayed \(shown) ms") }
+        }
+    }
+
     // MARK: SOCKS5
 
     func testASOCKS5ProxyIsFoundWhateverTheListSaysAndTheTargetIsNamedToIt() throws {
@@ -450,7 +480,7 @@ final class FakeProxyServer: @unchecked Sendable {
         case http(login: (String, String)?, status: Int, complete: Bool = true)
         /// SOCKS5 and HTTP on the same port, without logins.
         case mixed
-        case delayedWorkingProtocol(ProxySettings.Kind)
+        case delayedWorkingProtocol(ProxySettings.Kind, delay: TimeInterval = 0.25)
     }
 
     let behavior: Behavior
@@ -543,11 +573,11 @@ final class FakeProxyServer: @unchecked Sendable {
         case .mixed:
             guard let first = read(client, 1)?.first else { return finish(client) }
             if first == 0x05 { socks(client, login: nil, connectReply: 0, silent: false) } else { http(client, first: first, login: nil, status: 200) }
-        case .delayedWorkingProtocol(let working):
+        case .delayedWorkingProtocol(let working, let delay):
             guard let first = read(client, 1)?.first else { return finish(client) }
             let kind: ProxySettings.Kind = first == 0x05 ? .socks5 : .httpConnect
             if kind == working {
-                Thread.sleep(forTimeInterval: 0.25)
+                Thread.sleep(forTimeInterval: delay)
                 guard !lock.withLock({ stopped }) else { return }
             }
             if kind == .socks5 {

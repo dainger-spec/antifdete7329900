@@ -22,7 +22,40 @@ final class LicenseModel: ObservableObject {
     /// The account server of this build; nil — no licensing in this build (a development build
     /// without a server): profiles open as before.
     let configuration: AccountConfiguration?
-    @Published private(set) var record: AccountRecord
+    // A normal renewal keeps the same connection. Disconnecting and connecting
+    // again invalidates outstanding sync work, even on the very same Mac.
+    private(set) var syncConnectionID = UUID() {
+        didSet { renewedThisRun = false }
+    }
+    @Published private(set) var record: AccountRecord {
+        didSet {
+            if oldValue.isSignedIn != record.isSignedIn || oldValue.deviceID != record.deviceID {
+                syncConnectionID = UUID()
+            }
+        }
+    }
+
+    private func connected(_ next: AccountRecord) {
+        syncConnectionID = UUID()
+        record = next
+    }
+
+    #if DEBUG
+    func reconnectPreviewForCheck(as registration: String? = nil) {
+        precondition(isPreview)
+        var next = record
+        if let registration { next.deviceID = registration }
+        connected(next)
+    }
+    #endif
+    var teamProjectsURL: URL? {
+        guard let entitlement = state?.entitlement, entitlement.limits.seats > 1,
+              let page = configuration?.site("/account/team"),
+              var components = URLComponents(url: page, resolvingAgainstBaseURL: false) else { return nil }
+        components.fragment = "projects"
+        return components.url
+    }
+
     /// Nil when licensing is off in this build.
     @Published private(set) var state: LicenseState?
     /// A conversation with the server is under way (sign-in, activation, refresh, sign-out).
@@ -411,12 +444,13 @@ final class LicenseModel: ObservableObject {
         if let tokens {
             log.notice("License renewal: with the tokens of \(Int(tokens.count), privacy: .public) synced profile(s)")
         }
+        let requestedConnection = syncConnectionID
         let requestedDevice = record.deviceToken
         let requestedID = record.deviceID
         let report = await client.refreshReport(record, profileCount: count, label: renewalLabel, profileTokens: tokens, wall: Date(),
                                                 uptime: ProcessInfo.processInfo.systemUptime)
         // The user may have disconnected or activated another device while the request was in flight.
-        guard record.deviceID == requestedID, record.deviceToken == requestedDevice else {
+        guard syncConnectionID == requestedConnection, record.deviceID == requestedID, record.deviceToken == requestedDevice else {
             refreshing = false
             renewAgain = nil
             if record.isSignedIn { await refresh(because: .launch) }
@@ -674,7 +708,7 @@ final class LicenseModel: ObservableObject {
         case .success(let activation):
             // The label is the one the answer named this Mac by (`LicenseClient.activate`), sent
             // again with each renewal: what the server keeps, not what was typed here.
-            record = activation.record
+            connected(activation.record)
             record.renewalFailure = nil
             sentProfileCount = count
             // The activation carries no tokens, and what an account before this one refused says
@@ -1049,7 +1083,7 @@ final class LicenseModel: ObservableObject {
         var reconnection: AccountFailure?
         switch result {
         case .success(let activation):
-            record = activation.record
+            connected(activation.record)
             record.emailLinked = emailLinked
             record.session = session
             floor = record.clock

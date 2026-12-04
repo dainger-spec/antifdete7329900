@@ -16,6 +16,7 @@ final class InstallerTests: XCTestCase {
 
     /// What the stand-ins saw.
     var launched: [URL] = []
+    var beforeLaunch: ((URL) throws -> Void)?
     var launchFails = false
     var processLists: [[BundleProcess]] = []
     /// The bundles the installer looked for processes in, in order.
@@ -109,6 +110,7 @@ final class InstallerTests: XCTestCase {
             },
             launch: { [unowned self] url in
                 self.launched.append(url)
+                try self.beforeLaunch?(url)
                 if self.launchFails { throw NSError(domain: "LaunchServices", code: -10810) }
             },
             sleep: { [unowned self] seconds in self.clock = self.clock.addingTimeInterval(seconds) },
@@ -127,9 +129,26 @@ final class InstallerTests: XCTestCase {
 
     // MARK: Installing
 
+    func testExtractionSpaceMessagesAcrossReads() {
+        for message in ["No space left on device", "Disk quota exceeded"] {
+            let bytes = Data(("ditto: destination: " + message + "\n").utf8)
+            for split in 0...bytes.count {
+                var diagnostic = ExtractionDiagnostic()
+                diagnostic.accept(bytes.prefix(split))
+                diagnostic.accept(bytes.dropFirst(split))
+                diagnostic.accept(Data(repeating: 0, count: 8192))
+                XCTAssertTrue(diagnostic.outOfSpace, "split at \(split)")
+            }
+        }
+        var other = ExtractionDiagnostic()
+        other.accept(Data("ditto: archive is corrupt".utf8))
+        XCTAssertFalse(other.outOfSpace)
+    }
+
     func testAVerifiedReleaseReplacesTheAppAndStartsIt() async throws {
         try stage()
-        let outcome = await installer().run()
+        let (outcome, recorded) = await installer().runWithReceipt()
+        XCTAssertTrue(recorded)
         XCTAssertEqual(outcome.result, .installed, outcome.detail)
         XCTAssertEqual(build(of: installed), "2")
         XCTAssertNoThrow(try CodeSignature.check(installed, identifier: identifier, teamID: nil))
@@ -138,6 +157,20 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(UpdateOutcome.read(from: staging)?.result, .installed, "left for the app's next launch")
         XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent(UpdateStaging.requestName).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent("PrivacyBrowser-2.zip").path))
+    }
+
+    func testHelperKnowsWhenNeitherAttemptCouldRecordTheRollback() async throws {
+        try stage()
+        // A directory at the destination rejects both atomic replacements,
+        // even when cleanup has made more disk space available.
+        let blocked = staging.appendingPathComponent(UpdateStaging.outcomeName)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+        launchFails = true
+        let (outcome, recorded) = await installer().runWithReceipt()
+        XCTAssertFalse(recorded)
+        XCTAssertEqual(outcome.result, .rolledBack, outcome.detail)
+        XCTAssertEqual(build(of: installed), "1")
+        XCTAssertNil(UpdateOutcome.read(from: staging))
     }
 
     func testANewAppThatCannotStartIsSwappedBack() async throws {
@@ -149,6 +182,51 @@ final class InstallerTests: XCTestCase {
         XCTAssertNoThrow(try CodeSignature.check(installed, identifier: identifier, teamID: nil))
         XCTAssertEqual(launched.count, 2, "the new app, then the previous one")
         XCTAssertEqual(try leftovers(), [])
+    }
+
+    func testFailedRollbackPreservesBothThePreviousVersionAndAnExistingCopy() async throws {
+        try stage()
+        let parent = installed.deletingLastPathComponent()
+        let existing = parent.appendingPathComponent("PrivacyBrowser (previous version).app")
+        try makeApp(at: existing, version: "0.0.9", build: "0")
+        beforeLaunch = { url in
+            // Another operation moved the new bundle before LaunchServices could open it.
+            try FileManager.default.moveItem(at: url, to: parent.appendingPathComponent("Moved.app"))
+        }
+        launchFails = true
+        try UpdateRelaunchWish(at: start).write(to: staging)
+        let outcome = await installer().run()
+        XCTAssertEqual(outcome.result, .gaveUp)
+        XCTAssertEqual(outcome.kind, .recoveryNeeded)
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(build(of: existing), "0")
+        let entries = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        let saved = try XCTUnwrap(entries.first { build(of: $0) == "1" })
+        let reported = try XCTUnwrap(outcome.detail.components(separatedBy: "the previous app is at ").last)
+        XCTAssertEqual(URL(fileURLWithPath: reported).standardizedFileURL.path, saved.standardizedFileURL.path)
+        XCTAssertNoThrow(try CodeSignature.check(saved, identifier: identifier, teamID: nil))
+    }
+
+    func testFailedRollbackLeavesWorkFolderWhenParentBecomesReadOnly() async throws {
+        try XCTSkipIf(geteuid() == 0, "Root can still rename in a read-only directory")
+        try stage()
+        let fm = FileManager.default
+        let parent = installed.deletingLastPathComponent()
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+        beforeLaunch = { url in
+            try fm.moveItem(at: url, to: parent.appendingPathComponent("Moved.app"))
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+        }
+        launchFails = true
+        let outcome = await installer().run()
+        XCTAssertEqual(outcome.kind, .recoveryNeeded)
+        let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        let work = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(".PrivacyBrowser.app.update-") })
+        let saved = work.appendingPathComponent("PrivacyBrowser.app")
+        XCTAssertEqual(build(of: saved), "1")
+        let reported = try XCTUnwrap(outcome.detail.components(separatedBy: "could not move the previous app from ").last)
+        XCTAssertEqual(URL(fileURLWithPath: reported).standardizedFileURL.path, saved.standardizedFileURL.path)
+        XCTAssertNoThrow(try CodeSignature.check(saved, identifier: identifier, teamID: nil))
     }
 
     // MARK: Waiting, never killing

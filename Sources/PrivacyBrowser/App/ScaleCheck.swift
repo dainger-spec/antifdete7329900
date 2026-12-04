@@ -600,11 +600,15 @@ enum ScaleCheck {
     }
 
     private static func footprint(of pid: pid_t) -> UInt64? {
+        processUsage(of: pid)?.ri_phys_footprint
+    }
+
+    static func processUsage(of pid: pid_t) -> rusage_info_v4? {
         var info = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
-        return result == 0 ? info.ri_phys_footprint : nil
+        return result == 0 ? info : nil
     }
 
     private static func name(of pid: pid_t) -> String {

@@ -179,12 +179,64 @@ enum SafariChromeHost {
         }
     }
 
+    /// Safari can order a one-tab window on screen inside its window factory,
+    /// before the caller gets the controller. Observe only the synchronous
+    /// creation interval. AppKit lays out the new window while it is still
+    /// hidden. The rest of the restore then owns its visibility until selection.
+    @MainActor
+    private final class RestoringWindow: NSObject {
+        private let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        private var held: [(window: NSWindow, alpha: CGFloat, ignoresMouse: Bool)] = []
+
+        func open() -> NSWindowController? {
+            let center = NotificationCenter.default
+            for event in [NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification,
+                          NSWindow.didUpdateNotification] {
+                center.addObserver(self, selector: #selector(layout(_:)), name: event, object: nil)
+            }
+            let controller = SafariChrome.openWindow(address: nil)
+            let target = controller?.window
+            center.removeObserver(self)
+            // An exception, an unsupported window or a different window created
+            // during layout must never leave a window invisible or unclickable.
+            let browser = target.flatMap { SafariChromeHost.isBrowserWindow($0) ? $0 : nil }
+            for entry in held where entry.window !== browser {
+                entry.window.ignoresMouseEvents = entry.ignoresMouse
+                entry.window.alphaValue = entry.alpha
+            }
+            guard let browser else { return nil }
+            #if DEBUG
+            // Also sample the factory result when no visibility notification
+            // arrived. A visible one-tab strip here is already too early.
+            FirstTabPresentation.shown(browser)
+            #endif
+            // Keep the previous fallback for systems without early layout.
+            browser.ignoresMouseEvents = true
+            browser.alphaValue = 0
+            return controller
+        }
+
+        @objc private func layout(_ event: Notification) {
+            guard let window = event.object as? NSWindow, !existing.contains(ObjectIdentifier(window)),
+                  !held.contains(where: { $0.window === window }), SafariChromeHost.isBrowserWindow(window) else { return }
+            #if DEBUG
+            FirstTabPresentation.shown(window)
+            if !window.isVisible { FirstTabPresentation.mark("hiddenBeforeOrder") }
+            #endif
+            held.append((window, window.alphaValue, window.ignoresMouseEvents))
+            window.ignoresMouseEvents = true
+            window.alphaValue = 0
+        }
+    }
+
+    static func openForTabRestore() -> NSWindowController? { RestoringWindow().open() }
+
     /// Opens Safari's window for `session` and lets Safari build the profile's web view in its
     /// tab. False when the chrome is not hosted here, and the caller opens our own window as before.
 
     /// `restoring`: the tabs the profile left open at its last stop (Settings → Startup → Restore
-    /// tabs), which a start opens again instead of the start page — this window on the first of
-    /// them, the rest after it (`SafariTabs.reopen`). A window asked for later has none.
+    /// tabs). A single page opens normally. For a saved strip, SafariTabs prepares
+    /// the window and selects the previous tab before showing it.
     static func open(session: BrowserSession, url: URL?, restoring tabs: OpenTabs? = nil) -> Bool {
         guard isPrepared else { return false }
         watchWindows()
@@ -192,8 +244,10 @@ enum SafariChromeHost {
         // and that web view must already get the profile's data store.
         ProfileNetworkGuard.register(session: session)
         let kept = tabs?.windows ?? []
-        let address = kept.first?.tabs.first ?? url ?? session.configuration.startURL
-        guard let controller = SafariChrome.openWindow(address: address), let window = controller.window,
+        let restoringStrip = kept.count > 1 || (kept.first?.tabs.count ?? 0) > 1
+        let address = restoringStrip ? nil : (kept.first?.tabs.first ?? url ?? session.configuration.startURL)
+        let opened = restoringStrip ? openForTabRestore() : SafariChrome.openWindow(address: address)
+        guard let controller = opened, let window = controller.window,
               isBrowserWindow(window) else {
             log.error("Safari's chrome did not open a window for \(session.profileName, privacy: .private); using ours")
             failure = .windowDidNotOpen
@@ -224,7 +278,7 @@ enum SafariChromeHost {
         if let bar = NSApp.mainMenu { SafariWindowGuard.guardMenuKeys(in: bar) }
         // What the windows hold is the profile's to open again at its next start (`SafariTabs`).
         SafariTabs.follow()
-        if !kept.isEmpty { SafariTabs.reopen(kept, first: window) }
+        if restoringStrip { SafariTabs.reopen(kept, first: window) }
         log.notice("A profile runs in Safari's chrome")
         return true
     }
@@ -371,6 +425,22 @@ enum SafariChromeHost {
     private static func watchWindows() {
         guard !isWatchingWindows else { return }
         isWatchingWindows = true
+        // Safari can detach tabs before willClose. Sample while the strip is
+        // still intact, without intercepting the click or committing a close.
+        // A cancelled click leaves normal autosaving and later edits intact.
+        _ = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
+            MainActor.assumeIsolated {
+                // The next interaction invalidates a cancelled press. AppKit
+                // can pump the main queue while tracking the close button.
+                SafariTabs.discardCloseSample()
+                guard event.type == .leftMouseDown, let window = event.window, isBrowserWindow(window),
+                      let button = window.standardWindowButton(.closeButton), button.isEnabled,
+                      button.bounds.contains(button.convert(event.locationInWindow, from: nil)),
+                      ProfileNetworkGuard.session?.keepsTabs == true else { return }
+                SafariTabs.captureBeforeClose(window)
+            }
+            return event
+        }
         _ = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
             guard let closing = note.object as? NSWindow else { return }
             MainActor.assumeIsolated {
@@ -378,7 +448,7 @@ enum SafariChromeHost {
                 // stop or a quit before the seal.
                 if isBrowserWindow(closing) { SavedWindowFrame.save(closing.frame, for: savedFrameSize) }
                 guard !isClosingEveryWindow, isBrowserWindow(closing), !closingKeepsProfile.contains(closing) else { return }
-                let others = NSApp.windows.filter { $0 !== closing && $0.isVisible && isBrowserWindow($0) }
+                let others = NSApp.windows.filter { $0 !== closing && ($0.isVisible || $0.isMiniaturized) && isBrowserWindow($0) }
                 if others.isEmpty {
                     // The last window's tabs are what the profile leaves open (`SafariTabs`).
                     SafariTabs.note(closing: closing, isLast: true)
@@ -453,13 +523,18 @@ enum HostedPageHistory {
         let attempt: @MainActor (WKWebView) -> Void = { webView in
             guard let url = webView.url, isRecorded(webView, url),
                   webView.backForwardList.currentItem?.url == url, url != follower.lastRecorded else { return }
+            SafariTabs.navigationCommitted(in: webView)
             follower.lastRecorded = url
             if webView.window?.isVisible == true { ProfileSessionHost.recordFirstPageCommit() }
             ProfileNetworkGuard.session?.library.recordVisit(url: url, title: webView.title)
         }
         follower.observations = [
-            webView.observe(\.url, options: [.new]) { webView, _ in
-                MainActor.assumeIsolated { attempt(webView) }
+            webView.observe(\.url, options: [.old, .new]) { webView, change in
+                MainActor.assumeIsolated {
+                    SafariTabs.navigationChanged(in: webView, from: change.oldValue ?? nil)
+                    attempt(webView)
+                    ProfileNetworkGuard.session?.requestTabSave()
+                }
             },
             webView.observe(\.isLoading, options: [.new]) { webView, _ in
                 MainActor.assumeIsolated { attempt(webView) }

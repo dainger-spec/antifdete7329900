@@ -6,6 +6,28 @@ import AppKit
 @testable import BrowserCore
 
 final class VMClipboardTransferTests: XCTestCase {
+    func testPauseExpiresOfferAndResumeWaitsForExplicitPasteOrNewCopy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = VMLibrary(root: root).machine(for: UUID())
+        try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
+        let transfer = VMClipboardTransfer(files: files)
+        var sync = VMClipboardSync(transfer: transfer)
+        try sync.copy(at: 10, now: 1, changeCount: { 10 }, read: { "sample" })
+        let first = try XCTUnwrap(sync.pendingID)
+        try sync.retireOffer(for: 10, now: 11)
+        XCTAssertNil(sync.pendingID)
+        XCTAssertFalse(sync.needsText(at: 10))
+        sync.retryExpiredOffer(at: 10)
+        try sync.copy(at: 10, now: 15, changeCount: { 10 }, read: { "sample" })
+        XCTAssertNotEqual(try XCTUnwrap(sync.pendingID), first)
+        try sync.retireOffer(for: 11, now: 16)
+        XCTAssertNil(sync.pendingID)
+        XCTAssertTrue(sync.needsText(at: 11))
+        try transfer.discard()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: files.share.path).isEmpty)
+    }
+
     func testOnlyAStablePasteboardRevisionIsReadAndTransferred() throws {
         var revision = 7
         let selected = revision

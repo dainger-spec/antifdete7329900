@@ -220,10 +220,31 @@ takes no arguments and makes no network request.
    architecture) with the Team ID the installed app names; removes the quarantine flag from it;
 6. swaps the two bundles with one `renamex_np(RENAME_SWAP)`, checks the new one again in place,
    and starts it; if it does not check or cannot start, swaps back and starts the previous one.
-   Should even swapping back fail, the previous app is kept beside it as `… (previous
-   version).app`, never deleted;
+   If the swap back fails, the helper tries to keep the previous app beside it as
+   `… (previous version).app`. An occupied name gets a unique suffix. If neither move
+   succeeds the helper retains the work directory. It records the path privately, reports
+   that recovery is needed and skips any pending request to reopen the unconfirmed app.
 7. leaves `outcome.json` (installed, rolled back, refused, gave up — the reason as a code, and the
    log's English detail) for the app's next launch. One helper at a time (a lock in the folder).
+
+**Insufficient disk space.** If extraction or the swap runs out of space or quota, the
+installed app stays in place. The helper releases the partial extraction before writing
+the outcome, so the notice can fit even when staging shares that volume. It keeps the
+verified ZIP. A new install request checks the ZIP again. For `ditto`, which returns a
+generic failure status, the helper reads its C-locale diagnostics in bounded chunks and
+recognizes explicit disk or quota failures. Other failed extractions still fail closed.
+A space failure while writing the initial request also keeps the staged ZIP. Install Now
+reports it immediately. An ordinary quit records a deferral for the next launch when
+preferences can still be saved. If the helper cannot write its final outcome it retries
+after deferred cleanup of the extraction, request and any consumed ZIP. If both writes
+fail, the next launch may have no explanation to display.
+The helper that ships in the **starting** build performs the installation. Changes here
+take effect once a build containing that helper has been installed.
+
+A process interruption immediately before or after the atomic swap can leave a hidden
+`.Lumen.app.update-…` directory beside the app. It may hold the previous copy. Retain it
+until the installed version and recovery needs are known. The launch guard ignores
+a dead helper. Power loss and file system damage are separate cases.
 
 **A Lumen opened during an install** (0.1.18's tester: Lumen reopened a moment after quitting, the
 install given up, and the next start said "the app was started again before it could be replaced"
@@ -295,7 +316,7 @@ in the self-test, which runs the app's own code for it):
 | `warmup.bin`, `warmup-schedule.bin`, `warmup-last.bin` | the warm-up plan, its schedule, its last run | no marker (`warmup-last.bin`: new, written the same way); **an unreadable one was shown as none and written over** | `format` read (absent = 1); newer refused, never written; unreadable: said on the warm-up screen, moved aside at the next save (`.unreadable`) |
 | `warmup-history.bin` | a profile's last 50 warm-ups with their sites | new (November 2026) | written like `warmup-last.bin`; newer refused, never written over; unreadable: moved aside as `warmup-history.bin.unreadable` and a new history begun. A run's result, a site's outcome and arrival are text: a later version's value is kept as written and shown as the nearest known. A plan chosen from templates (`WarmUpChoice.source` "templates") is not readable by a version from before templates: such a version shows the profile's saved plan as unreadable and does not write over it. |
 | `proxies.bin` | the proxy list | `format` = 1, anything else refused | newer refused with the newer-version message, never written; unknown kinds of entry: R4. Format 2 once it holds a proxy given by Lumen's service (`ProxyOrigin`): a version from before origins would read that proxy as the user's own and write it back without its origin (R4); a list of the user's own proxies stays format 1, written as before. Nothing in this version gives a proxy from the service, so it writes format 1 only; the version that brings the service raises the vault's generation first (R3). Format 3 once a proxy holds an IP-change link or changes its IP at launch (`ProxyListEntry.changeIPURL`, `changesIPOnLaunch`): a version from before would write that proxy back without them (R4), so it refuses the list whole — this Mac's proxy list only, the profiles keep their own copies of their proxies; a list without links is written in format 1 (or 2) as before. Format 4 (0.1.18) once it holds a proxy reached through a relay the app runs (`ProxySettings.localRelay`): an OpenVPN connection, which a version from before them would read as SOCKS5 at the VPN server and drop its configuration when it saves the list, or a share link's proxy (VLESS, VMess, Trojan, Shadowsocks), whose entry a version from before links skips and would drop the same way (R4) |
-| `settings.bin` | sync target, automation API settings | no marker — a failed read falls back to defaults **that are then saved over the file** | `format` read (absent = 1); newer: said at unlock, and the defaults are never saved over it. Unreadable for any other reason: said at unlock, the defaults shown, and at the first change the file is moved aside as `settings.bin.unreadable` (then `-2`, …), never written over. Format 2 while the sync target is the **Lumen account** (`{"account": {}}`), a case a version from before it cannot read: that version refuses the file as a newer version's and leaves it as it is, rather than take it for damaged and move it aside; with any other target, format 1 as before |
+| `settings.bin` | local settings for this Mac | no marker — a failed read falls back to defaults **that are then saved over the file** | `format` read (absent = 1); newer: said at unlock, and the defaults are never saved over it. Unreadable for any other reason: said at unlock, the defaults shown, and at the first change the file is moved aside as `settings.bin.unreadable` (then `-2`, …), never written over. Format 1 for ordinary legacy settings, 2 for the account target, 3 whenever settings include pins, saved filters, projects or their startup choice, templates, pending tag renames, paused account sync or extended sync results. Without those fields the next save uses 1 or 2 again. On interactive unlock, extended files from earlier previews with marker 1 or 2 are re-sealed with marker 3. An unsuccessful upgrade warns and retries at the next unlock or save. Ordinary reads and restore checks do not migrate files. Versions 0.1.34 and 0.1.35 refuse to read or replace marker 3, so local settings may show defaults there. Keep an independent copy before downgrading. No synced profile format changes here |
 | `sync-state.bin` | what sync last saw, and the place it is of (a folder, a server and the vault) | no marker (a map) | the map (format 1, names no place) is still read: its records count as another place's, and the first sync after the update compares everything anew; format 2 (`{"format": 2, "items", "serverGeneration"}`) while a server generation is kept (the Lumen server, docs/SYNC_FORMAT.md, Engine algorithm, step 0), its server and vault the place — a version from before generations refuses it and does not sync, rather than take the server's older copies for newer; format 3 (`{"format": 3, "items", "place"}`) with a place and no generation (a folder, a server of one's own that keeps none) — a version from before places would keep those records for another folder or the account, and take that place's older copies for newer, so it refuses it (R4). Newer: the sync stops before it fetches or pushes anything (starting over would push this device's files over newer ones) |
 | `webdata.pbsa`, `safarihome.pbsa` | WebKit's data, Safari's home, archived | `PBSA` + version byte 1, anything else refused — **and a refused Safari home archive left an empty home behind, which the next unlock or an export of the profile sealed over the archive** | newer refused before anything is read from it; the profile does not start; no home is left; nothing is sealed over it. The same for a Safari home archive that cannot be restored for any other reason (damaged, a full disk): no home is left, and a home without a single file is never sealed over an archive |
 | `*.pbprofile` | a profile export | `format` = 1 in its header, anything else refused | 2 since saved passwords have versions (a version that reads 1 would import a version kept after a conflict as an ordinary login, over the other); 3 when a login holds a one-time code; 4 (0.1.18) when the profile's proxy is reached through a relay the app runs — an OpenVPN connection or a share link's; 5 for profiles requiring the Private Relay launch check; 1 still imported; newer: the newer-version message, nothing imported |
@@ -343,11 +364,62 @@ read before any vault is unlocked.
   credentials — with the same two headers from every Mac (`User-Agent: Lumen`,
   `Accept-Language: en`), and the appcast refused above 1 MB. Its server trust is the system's; the
   one exception is the end-to-end scenarios' local feed, accepted by its certificate's hash only in
-  their own mode (§8). The archive is downloaded by the same
-  session into a temporary file and moved into the staging folder, where its length, SHA-256 and
-  Ed25519 signature are checked before it counts as downloaded. A release downloaded and never
-  installed — a newer one came out before a quit — goes when the newer one has checked; at each
-  launch the folder keeps no archive but the one staged and the one a request names.
+  their own mode (§8).
+
+### Archive transfer and recovery
+
+`UpdateArchiveDownload` uses the same session. It writes to an owner-only, locked
+`Lumen-download-<signed SHA-256>.part` in staging. The installer never consumes a partial.
+The byte limit applies before each write. Length, SHA-256 and Ed25519 must all match
+before the file moves to the final archive name. This also applies to a complete partial
+found after a crash. The installer independently checks the archive again.
+
+- Resume requests use the file length, identity encoding and an open-ended HTTP range.
+  A 206 response must describe exactly the missing suffix and the signed total.
+  A 200 response starts writing from zero. A mismatched range or a 416 gets one fresh
+  request. A bad digest or signature discards the candidate and leaves the prior release intact.
+- A temporary connection failure, short response or selected temporary HTTP error gets
+  at most two retries, after one and three seconds. After that the next manual attempt or
+  normal update check can reuse the prefix. Cancel stops a transfer or retry wait and
+  removes its partial. Starting a newer download clears unused partials for other digests.
+- Progress counts bytes written. The rate uses recent samples over roughly eight seconds,
+  excluding the prefix. Five seconds without new data hides the stale ETA. Waiting,
+  reconnecting and checking have separate labels. Verification runs off the main actor.
+
+Run `swift test --filter 'UpdateDownloadTests|UpdateRateTests|UpdateTests'` on macOS.
+For a slow-download report, compare the same signed ZIP on the same Mac and network.
+Record transfer time, first byte, size, HTTP status, retries and time spent verifying.
+The website installer and the in-app ZIP use different delivery paths. A fast download
+on one connection cannot explain a delay on another.
+
+### Proposed staged rollout (design only)
+
+Start with an opt-in pilot on a separate signed feed. Current clients select the newest
+compatible build in the common feed and ignore unknown JSON fields. Keep the candidate
+out of that feed and off the public download page until general release is approved.
+Keep the pilot's accepted timestamp separate from the stable feed's timestamp. Switching
+channels preserves each freshness check and never installs an older build.
+
+For clients that understand gradual rollout, sign the candidate build, rollout identifier
+and percentage in the pilot feed. Generate a random local value once per installation.
+Hash it with the rollout identifier to select a stable bucket from 0 to 99. Keep that value
+and bucket on the Mac. Increasing the percentage retains everyone already eligible.
+Manual checks follow the same eligibility rules. Explicit pilot enrolment must explain
+how to return to the stable channel.
+
+Proposed sequence after internal checks is 5%, 25%, then all pilot participants. Review
+upgrade, first launch, retained profiles and recovery on supported macOS versions at each
+step. For a small pilot, invite specific volunteers and obtain their feedback before
+widening access. Do not infer success from a lack of reports. Stop for confirmed data loss,
+launch failures, signature failures or an unexplained rise in installation failures.
+
+To pause, publish a newly signed, newer pilot manifest that withdraws the candidate.
+Pilot clients should recheck eligibility before handing a staged pilot archive to the
+installer and defer when the manifest is unavailable. Already installed copies need a
+higher corrective build. For an urgent fix, skip percentages after verification and explicit
+release approval. Publish the verified artifacts before the fresh signed common feed.
+Test old clients, both channels, offline handover, withdrawal, stale manifests, stable
+bucket assignment and a corrective build before enabling this design.
 
 ## 6. Signing, notarization, `scripts/release.sh`
 
@@ -709,8 +781,9 @@ horizon, a title, a line, the content, the buttons):
   me", found) — never over the lock screen's password field: found while locked, it waits for the
   unlock — and from Lumen › Check for Updates…, the palette, Settings › Updates' Install Now and
   the sidebar's row, which stays while a release waits.
-- **Installing** — "Installing the update — don't close Lumen": the download's bar with MB and
-  the time left (Cancel), then checking (the profiles stopped and encrypted, the quit's gate) →
+- **Installing** — "Installing the update — don't close Lumen": the download bar shows bytes,
+  recent speed and time left. Waiting and reconnecting replace stale estimates. Cancel stops the
+  transfer or retry. Checking covers archive verification, profile sealing and the quit gate →
   installing → restarting. The window cannot be closed. Lumen quits; the installer's window — the
   same view, in the same place — takes over and opens the new version. The person does nothing.
 - **Failed** — a check or a download that failed, in the interface's words (the system's own error
@@ -719,6 +792,13 @@ horizon, a title, a line, the content, the buttons):
   quit's gate; an installer that did not start), said calmly — never an "Error" alert, never the
   installer's English, which goes to the log only — with **Install Now** while the release is still
   here, else **Try Again**.
+- **Recovery needed** — when returning the previous app failed, the window
+  asks the user to keep all copies and contact support. Return closes the notice.
+  A build with an HTTPS support link also offers **Support**, using the same
+  destination as About. The notice never starts another install or sends a report.
+  This changes the notice only. The updater's normal schedule is unchanged.
+  The `notices` phase of `scripts/check_settings_flow.sh` renders both languages
+  in the standard window and checks Return for recovery and ordinary failures.
 - **Installed** — the first launch of the new version: "Update installed — Lumen 0.1.x", what is
   new, **Continue**; once per update, over the lock screen on a veil. It takes no keyboard: the
   password's field keeps it, and the first key typed puts the card away and goes on to the field
@@ -740,6 +820,69 @@ In the UI snapshots: `update-found`, `update-found-stopping`, `update-checking`,
 `PB_SNAPSHOTS_ONLY=updates` renders the update's alone.
 
 ## 8. How it is proven
+
+### Local installation checks on macOS
+
+Run `python3 scripts/check_local_update.py --also-current` in a logged-in Mac session
+with Swift, the local 0.1.34 and 0.1.35 commits, OpenSSL with `-addext`, and several GiB
+free. Use `--from-version 0.1.35` to narrow the historical runs. Each pair gets a unique
+bundle ID, temporary vault, ad hoc signatures, ephemeral update keys and a loopback
+HTTPS feed. The first two runs exercise the **historical** downloaders and helpers.
+The optional final pair uses the working tree on both sides with a synthetic lower
+starting version to exercise the new helper. The version labels never change release metadata.
+
+Only disposable sources include `scripts/fixtures/LocalUpdate.swift`. LaunchServices
+starts the replacement at the original path. After the normal launch guard, the fixture
+enters the app's verification command in place of opening the account window. The runner
+checks the helper outcome, signature, executable, two profiles, notes, tags, bookmarks,
+two tab layouts, selection, restore and undo, and two placeholder VM files. Test bundles
+and logs remain in the printed private directory. The unique test identifier can also
+leave preferences and cache entries on that Mac. No system trust changes or packet capture
+are needed. This covers the non-sandboxed Debug app without optional extensions.
+
+Run `python3 scripts/check_released_update.py --disk` with both original ZIPs and the
+0.1.35 appcast under `build/release-<version>/`. It compiles the working installer and
+uses copies of the Developer ID signed releases. It checks the signed feed, installation,
+simulated launch failure and rollback, and abrupt process exits either side of the swap.
+The launch callback only reads build numbers. The optional disk case mounts a private
+640 MiB APFS image, limits space there, checks the persisted refusal and retries from
+the same ZIP after freeing space. A second run forces an oversized synthetic launch
+failure on that volume and verifies that the outcome fits after rollback and cleanup.
+Success requires a signed installed bundle. No real
+release bundle is launched. A final packaged release still needs its own installation,
+normal window, extension and notarization checks.
+
+### Local profile compatibility checks on macOS
+
+Run `scripts/check_profile_upgrade.sh` to build isolated storage fixtures from 0.1.34 and
+0.1.35 and the working tree. Pass other trusted release commits as arguments to change the
+baseline. Each old build creates synthetic settings, multiline notes, tags, a bookmark,
+two tab layouts and a restore point. The current build opens the vault, restores the older
+point and undoes it. The original build reopens the completed result. This covers file
+compatibility. The signed app replacement and relaunch still need their own release check.
+
+For a larger local check, run `LUMEN_UPGRADE_MIB=512 scripts/check_profile_upgrade.sh`.
+Allow several GiB of temporary disk space. This also exercises current-to-current
+restore and undo. Each fixture seals two distinct synthetic payloads in the directory
+archive format, unseals them after replacement and undo, and checks every block
+including a short final block. Each process reports its own peak resident memory.
+The release sources are unchanged, so compare the **upgrade** process across changes.
+On Darwin, streaming reads in archive packing, unpacking and restore verification
+use a local autorelease pool per read. Otherwise Foundation can retain temporary
+buffers until a whole operation ends. The file formats are unchanged.
+
+Run `swift test --filter RestorePointTests` for corruption, interrupted replacement and
+rollback, including a macOS subprocess that exits at each file move. To exercise
+4,096 small entries per archive, use `LUMEN_MANY_FILES=1 swift test --filter
+RestorePointTests.testManySmallFilesSurviveIntegrityRefusalRestoreAndUndo`. The
+fixture changes a byte, checks that the live archive survives, repairs the copy,
+then checks every extracted file after restore and undo. For an actual full disk
+use `LUMEN_TEST_DISK_IMAGE=1 swift test --filter RestoreVolumeTests` locally. It mounts its
+own 64 MiB HFS+ image, checks the mount and capacity, fills that volume with fixture data,
+reclaims the space and retries the operations. A separate 128 MiB APFS image exercises clones
+with less free space than the logical size of the point. Both images are detached after use.
+These tests need no real vault.
+
 
 - **Publishing (CI, Linux, every push):** `scripts/test_r2_publish.sh` runs `scripts/r2_publish.sh`
   against a local R2 (`scripts/r2_local.py`) that computes every request's AWS signature again with

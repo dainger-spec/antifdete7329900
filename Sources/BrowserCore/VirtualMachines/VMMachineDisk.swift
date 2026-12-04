@@ -41,6 +41,25 @@ public final class VMMachineAccess {
 extension VMLibrary.MachineFiles {
     public func claim() throws -> VMMachineAccess { try VMMachineAccess(directory: directory) }
 
+    /// After an interrupted save the framework can still hold the images
+    /// even though the previous helper has released the directory. Probe
+    /// under our directory lock, before changing any guest or sleep files.
+    /// Virtualization takes its own locks when starting the machine.
+    public func storageAvailable() throws -> Bool {
+        for file in [auxiliaryStorage, disk] {
+            let fd = open(file.path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                if code == EINTR { continue }
+                if code == EWOULDBLOCK { return false }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+        }
+        return true
+    }
+
     @discardableResult
     public func prepareDisk(baseDirectory: URL?, newIdentity: () -> Data) throws -> VMMachineAccess {
         let manager = FileManager.default

@@ -202,6 +202,7 @@ targets.append(contentsOf: [
     .testTarget(name: "SafariFactoryTests", dependencies: ["ObjCExceptions"]),
     // The cover over a virtual machine's start (docs/VM.md): the helper shows it, the app's UI
     // snapshots draw it. SwiftUI, and no Virtualization.framework: the app still links none.
+    .target(name: "ProjectWindows", dependencies: ["BrowserCore"]),
     .target(
         name: "MachineCover",
         dependencies: ["BrowserCore"],
@@ -210,7 +211,7 @@ targets.append(contentsOf: [
     .executableTarget(
         name: "PrivacyBrowser",
         dependencies: ["BrowserCore", "TunnelCore", "TunnelTransport", "NetworkGuardCore", "ObjCExceptions", "CameraRendering",
-                       "MachineCover", "OpenVPNLink", "UpdateProgress"],
+                       "MachineCover", "ProjectWindows", "OpenVPNLink", "UpdateProgress"],
         path: "Sources/PrivacyBrowser"
     ),
     // The update's progress window (docs/UPDATES.md §7): the app shows it while it downloads and
@@ -239,7 +240,7 @@ targets.append(contentsOf: [
     // network through its profile's proxy (VMNetCore). The app itself links neither.
     .executableTarget(
         name: "LumenVM",
-        dependencies: ["BrowserCore", "VMNetCore", "MachineCover"],
+        dependencies: ["BrowserCore", "VMNetCore", "MachineCover", "ProjectWindows"],
         path: "Sources/LumenVM"
     ),
 ])

@@ -62,9 +62,23 @@ cannot run virtual machines." in English once the person had asked for it.)
 | Download | about 25 GB, once, from Apple; removed after the installation |
 | Base system on disk | about 20–25 GB |
 | Each machine on disk | what its macOS changes after the clone: usually 3–6 GB, growing with use |
-| Memory | 3, 4, 6 or 8 GB per profile, only while it runs; a new machine gets 8 on a Mac with 24 GB or more, 6 with 16, 4 below. Machines running at once that leave the Mac less than 4 GB (two on a Mac with 8 GB) are said to above the list — a warning, not a refusal |
+| Memory | 3, 4, 6 or 8 GB per machine, plus 12 or 16 where the Mac keeps at least 8 GB. The default is 8 on a Mac with 24 GB or more, 6 with 16, and 4 below that. |
 | At once | **two** machines — Apple's limit for macOS guests on one Mac, enforced by the framework |
 | Start | 20–40 seconds, as a Mac starts |
+
+Select a stopped machine to see its launch estimate. The inspector shows the configured
+virtual CPUs, guest memory, total assigned memory and the remaining budget for macOS and apps.
+It includes other Lumen machines that are starting, running or stopping, plus base installation
+or setup. A running machine keeps its original allocation when you edit its next launch.
+The editor counts the proposed value once. With less than 4 GiB left, the row and inspector
+warn about slowdowns. These figures describe settings. Actual memory pressure also depends
+on other applications and virtualization overhead.
+
+Disk space is measured in the background for the selected machine. Refresh the estimate
+with the arrow button. Launch checks the volume again. The minimum is 2 GiB plus the cost
+of a whole copy when needed. A missing capacity reading stays unknown. Allow extra room
+for guest writes and for saving memory on close. The list of machines does no disk scans
+to draw these estimates.
 
 The disks are sparse files, and a machine's disk is an APFS clone of the base's (`clonefile`): the
 blocks the two have in common are stored once. On a volume that cannot clone (not APFS) the disk is
@@ -72,10 +86,15 @@ copied whole — the full size of the base, per machine.
 
 **What macOS's own Storage settings show.** System Settings → General → Storage → "Large Files"
 lists every `disk.img` at its whole allocated size — the base's and each machine's, 25–30 GB each —
-because it does not know which blocks a clone shares. Six such lines (the owner's Mac, 21 November)
-are the base and five machines, not six copies: what removing each would give back is what Lumen's
-Disk Space sheet says, from each file's private blocks (`VMLibrary.allocatedSize(ownOnly:)`). Two
-things do make the disk grow past that, and the sheet shows both since 0.1.20:
+which can count shared blocks several times. Lumen counts the full base once and estimates
+each machine's own space with `VMLibrary.allocatedSize(ownOnly:)`. The storage panel and
+base removal confirmation also show the base's private bytes when the filesystem reports
+them for every file. Removing the base can free very little while clones still use its data.
+
+All figures are estimates. A file without a private size contributes its entire allocation
+to the machine estimate. After removing or replacing the base, blocks still shared by
+multiple machines can be absent from the total. Snapshots, metadata and delayed reclamation
+also affect free space. The sheet includes two other sources of disk usage.
 
 - **Machines no profile names any more.** A machine's folder is removed only with its profile
   (`deleteMachineBecauseThePersonAsked`); a folder whose profile is gone from the list another way —
@@ -533,18 +552,22 @@ What holds it together, in `MachineRunner` and `VMSavedState`:
   wake is made without them (`MachineConfiguration`): it is **silent**, which the setting says. A
   machine the framework still refuses is shut down when closed, as before, and the row says so
   (`.unsupported`).
-- **Nothing is lost on the way.** A save that fails (the machine cannot be paused, the framework
-  says no, the disk has no room for the state) is no reason to lose what is open in it: the
-  machine goes on and is shut down as a Mac is — and says so (`notKept`): the row reads
-  "shutting down…" from that moment, not "saving…", and keeps why until the machine's next start —
-  a full disk by name, anything else with the system's words. A state saved whose note could not
-  be written is removed and said the same way. "Shut Down macOS" in the row's menu and in the
-  window's is a real shutdown; "Start Anew…" gives a sleeping machine's state up, after a question.
-- **Closing during startup or wake.** The helper waits for the framework to finish starting
-  or restoring the machine before it pauses and saves it. An explicit “Shut Down macOS”
-  takes priority over another close request. If a restore fails while a close is pending,
-  the helper exits. The helper waits up to 45 seconds for startup when closing. A previously
-  saved state that the framework has yet to consume remains available for the next launch.
+- **If a save fails**, the helper attempts an orderly shutdown and tells the app
+  (`notKept`). Unsaved work inside the guest can be lost. Check disk space when the row
+  reports a shortage. A state without its matching note cannot be used.
+- **Start Anew** asks for confirmation against the current pair of files. Declining,
+  failing the app's launch checks or failing helper preparation leaves the pair in place.
+  The helper checks file identity, size and modification time under the machine lock.
+  A different pair needs fresh confirmation. Immediately before a cold start or resume,
+  the helper invalidates the old note and removes the saved state. Failure to invalidate
+  stops launch. Once invalidated, the old state cannot be recovered if macOS fails to start.
+- **Closing during startup or wake.** Repeated requests share one 45-second deadline.
+  Explicit shutdown takes priority. After a successful wake the helper performs the pending
+  close. If [restore](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/restoremachinestatefrom(url:completionhandler:))
+  fails before resume while Close and Keep is pending, a matching state and note remain
+  available for a retry. The row explains the failure. A later ordinary Open can still
+  fall back to a cold start if macOS rejects the state again. The presence of both files
+  alone cannot guarantee that macOS will accept them.
 - **What macOS takes only at a start.** A keyboard layout whose live activation is pending or a change to browser mode's menu bar takes effect
   on the next login (the status says `LUMEN_KEYBOARD_STATE=next`,
   `LUMEN_MENU_BAR_STATE=next`), and a machine put to sleep is woken, never started. So while one of
@@ -686,6 +709,24 @@ encrypted like the proxy list), and are not readable while it is locked. The fol
 Time Machine.
 
 Lock and Quit shut the machines down first (`VMCenter.stopAll`) and wait for them.
+
+The normal deadline is 75 seconds, followed by up to 12 seconds for forced termination.
+Only an ordinary Quit can wait longer for a guest that is still writing. After 40 seconds
+each guest gets an independent background sampler. Every four seconds it checks the
+nonempty state file's length and modification time. The first observation is a baseline.
+After the normal deadline, a change within the last 30 seconds buys more time, with a
+four-minute ceiling from the start of the wait (checked every two seconds). The last exit
+still wakes the app immediately. Setup and stalled guests get no extension. Lock, an
+immediate update, logout and power-off keep the normal deadline. A Lock or logout joining
+an ordinary Quit withdraws the extension at the next check. A write is only a reason to
+wait. The helper still has to finish and commit the matching state metadata.
+
+With an isolated VM-enabled SettingsCheck build, run `scripts/check_vm_save_timeout.py
+--app <app> --model <test-hardware-model>` once normally and once with `--late-save`.
+These use a disposable guest, with no installed OS or network. The first case suspends
+its helper during a save until timeout. The second delays a real save, repeats the close
+and allows completion after the normal deadline, then wakes the saved machine. Neither
+case measures physical disk throughput or shuts down the host.
 
 A machine's disk is deleted by one path, `VMCenter.deleteMachineBecauseThePersonAsked`, called only
 from the machines' own Delete confirmation (`scripts/check_deletion_paths.py` holds the code to
@@ -997,3 +1038,55 @@ What is checked where:
     minute ("What a machine costs this Mac while nobody looks at it", steps 1–3). Brought back,
     the machine's screen is there in a second or two, nothing in it was clicked or typed into, and
     no password is asked. The same after this Mac's own screen was locked for a minute.
+
+### Guest activity (guest tools 21)
+
+The inspector requests a sample while the selected machine is running and its inspector window is visible. Each request has a fresh random identifier. The reader accepts only a bounded, matching reply. After a successful reply it waits five seconds. Missing tools or a late reply leave activity unavailable and the reader retries. One measurement already in progress can finish after the inspector closes. The last exchange in the shared directory cannot satisfy a new request.
+
+The guest samples the second CPU interval from `iostat` over one second. It multiplies active, wired and physically compressed page counts from `vm_stat` by the reported page size. These categories describe the guest and should not be added together to estimate host usage. No process list is exchanged. The shared directory is writable by the guest, so these values are informational only.
+
+Shut down and start an older machine to refresh tools. Waking a saved machine alone can leave the old worker running. Machines without automatic tool updates need guest setup again. For a manual check compare the inspector with Activity Monitor inside the guest, switch between machines, hide the window, sleep and resume. Delayed replies must never appear under another machine.
+
+### Sending files and pausing clipboard exchange
+
+While sending files into a VM, the title bar shows the current item and its percentage. Use the transfer menu to cancel. Completed files remain in the incoming folder. A normal cancellation removes the unfinished temporary copy. If some copies fail, retry sends only the failed positions in the original selection. Duplicate names get a suffix. Receiving files on the Mac continues to use the existing Finder flow.
+
+The cancellable path checks for cancellation between bounded reads and before publishing the final name. A blocked filesystem call can delay cancellation. Abrupt helper termination may leave a hidden temporary file. No partial file is published under the requested name. For a manual check send two same-named files from different folders and a large third file, cancel during the third and inspect the guest folder. Check cancellation during shutdown separately.
+
+A temporary guest pause during an asynchronous clipboard read no longer ends the polling task. Pending Mac offers still expire while paused. Test both directions with disposable text, switch windows and check pause, resume and a full shutdown. Automated tests use temporary files and synthetic revisions.
+
+## Checking storage and failed saves locally
+
+Run `LUMEN_TEST_DISK_IMAGE=1 swift test --filter RestoreVolumeTests.testMachine`
+to compare private allocation and the change in free space on an isolated APFS volume,
+and check an ordinary file on HFS+. The APFS case removes a modified clone, its base
+and the remaining clone in that order.
+
+On Apple silicon, run `python3 scripts/check_vm_save_space.py --app /path/to/Lumen.app --model /path/to/test/hardware-model.bin`.
+The test creates a fresh machine identity and an empty sparse disk. It reserves space
+only inside a disposable 6 GiB image. It checks the failed save, cleanup, cold start,
+successful save and wake. It does not exercise applications inside an installed guest.
+
+An explicit out-of-space error keeps its existing classification. A generic state save
+failure (VZErrorDomain 11) can also occur on a full volume. Before discarding partial
+state, the helper samples free space on that volume. When below the normal start floor,
+it sends the optional `lowSpaceAtSave` observation. The manager offers Disk Space and
+keeps the original error distinct. Unknown capacity alone triggers no warning.
+
+To inspect the panel in both languages, build the dedicated debug app described in
+`scripts/check_settings_flow.sh` and run the `vm-storage-display` phase on a fresh
+APFS fixture for each language. It renders the storage breakdown and a failed-save
+notice and checks the action after the helper exits.
+
+For the distinction between startup and readiness, use
+`scripts/vm_close_check.py --app <app> --base <test-base> --ready-times`.
+Use an idle, signed-out test base with automatic guest login, Tools and enough free space
+for two independent guests. The script times one cold boot, then two together. It waits
+for each guest's own fresh ready revision, asks its window for placement, saves the pair
+concurrently and wakes both. The ready signal indicates that guest settings have been
+applied. It does not measure presentation of the first frame or keyboard response.
+The guest network is closed and the test does not open Safari inside the guest.
+
+To exercise quit classification, confirmation and repeated Quit without sending any
+system Apple event, compile `Sources/PrivacyBrowser/App/QuitCoordinator.swift` together
+with `scripts/fixtures/VMQuitCheck.swift` using `swiftc` and run the resulting test binary.

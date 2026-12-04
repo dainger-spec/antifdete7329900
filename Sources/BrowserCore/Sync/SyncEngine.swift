@@ -12,17 +12,26 @@ public enum SyncConflictResolution: Sendable {
 }
 
 public struct SyncReport: Equatable, Sendable {
+    /// Counts of profile files observed during this run. One file per profile and kind.
+    /// Recheck local file identities at the end without reading their contents again.
+    public struct CopyCounts: Codable, Equatable, Sendable {
+        public internal(set) var local = 0
+        public internal(set) var confirmed = 0
+    }
+    public internal(set) var copies: [String: CopyCounts] = [:]
+    /// A partial enumeration cannot supply totals, even when the observed list is empty.
+    var countedAllProfiles = true
+
     public var pushed: [String] = []
     public var pulled: [String] = []
-    /// Objects whose compare-and-swap lost a race; retried on the next sync.
+    /// Objects changed during comparison here or remotely, or refused for size or quota.
     public var deferred: [String] = []
     /// Objects changed on both sides where one version won and the other was kept as
     /// `<file>.conflict` (or dropped, by `resolveConflict: .keepLocal`): config, passwords.
     public var resolvedConflicts: [String] = []
     /// Objects changed on both sides and merged record by record (bookmarks, history, cookies).
     public var merged: [String] = []
-    /// Profiles deleted on another device and removed locally. The app layer must also
-    /// remove their WebKit data stores.
+    /// Profiles removed from the index by a remote deletion. Their local files are retained.
     public var deletedProfileIDs: [UUID] = []
     /// The sync location's vault header against this device's (`SyncEngine.publishVaultHeader`).
     public var passwordHeader: PasswordHeader = .same
@@ -264,6 +273,7 @@ public final class SyncEngine: @unchecked Sendable {
     }
 
     public func sync() async throws -> SyncReport {
+        try repository.recoverInterruptedRestores()
         var report = SyncReport()
         var state = try loadState()
         let generational = transport as? ServerGenerationTransport
@@ -290,9 +300,26 @@ public final class SyncEngine: @unchecked Sendable {
         report.passwordHeader = try await publishVaultHeader(listed: remoteObjects)
 
         let profilesBefore = Set(repository.list().map(\.id))
-        try await syncIndex(remote: remote, state: &state.items, report: &report)
-        try await syncLabels(remote: remote, state: &state.items, report: &report)
+        let comparedIndex: ProfileIndex
+        do {
+            comparedIndex = try await syncIndex(remote: remote, state: &state.items, report: &report)
+        } catch is SecureFile.Changed {
+            report.deferred.append("index")
+            report.countedAllProfiles = false
+            return report
+        }
+        let labels = try TagColors.file(for: repository.vault)
+        guard let labelURL = labels.url else { throw CoreError.invalidConfiguration("Missing labels location") }
+        let labelCopy = try SecureFile.Observation(labelURL)
+        do {
+            try await syncLabels(file: labels, copy: labelCopy, remote: remote, state: &state.items, report: &report)
+        } catch is SecureFile.Changed {
+            report.deferred.append("labels")
+        }
 
+        // A later request can still be outstanding when an earlier file is edited.
+        // Retain only local file identities until the final status is assembled.
+        var observed: [(name: String, file: ProfileSyncFile, copy: SecureFile.Observation, confirmed: Bool)] = []
         let index = repository.currentIndex()
         for entry in index.entries {
             let id = entry.summary.id
@@ -318,15 +345,41 @@ public final class SyncEngine: @unchecked Sendable {
                         try SecureFile.writeBeside(data, of: repository.url(of: file, for: id), suffix: "conflict")
                     }
                 }
-                try await syncFile(name: "profile/\(id.uuidString)/\(file.rawValue)", url: repository.url(of: file, for: id),
-                                   profileID: id, neededToStart: file.isNeededToStart,
-                                   merge: merge, newer: newer, check: check, opens: opens, keep: keep,
-                                   remote: remote, state: &state.items, report: &report)
+                let name = "profile/\(id.uuidString)/\(file.rawValue)"
+                let copy = try SecureFile.Observation(repository.url(of: file, for: id))
+                var confirmed = false
+                do {
+                    try await syncFile(name: name, copy: copy, confirmed: &confirmed, profileID: id, file: file,
+                                       merge: merge, newer: newer, check: check, opens: opens, keep: keep,
+                                       remote: remote, state: &state.items, report: &report)
+                } catch is SecureFile.Changed, is RemoteChanged {
+                    report.deferred.append(name)
+                }
+                observed.append((name, file, copy, confirmed))
             }
             if repository.keptSettings(for: id).count > KeptSettings.reviewAbove { report.settingsVersionsToReview.append(id) }
         }
 
-        let profilesAfter = Set(index.entries.map(\.summary.id))
+        var deferred = Set(report.deferred)
+        func changed(_ name: String) {
+            if deferred.insert(name).inserted { report.deferred.append(name) }
+        }
+        let finalIndex = repository.currentIndex()
+        if finalIndex != comparedIndex { changed("index") }
+        if try !labelCopy.status().unchanged { changed("labels") }
+        for entry in observed {
+            let status = try entry.copy.status()
+            if !status.unchanged { changed(entry.name) }
+            if status.exists {
+                report.copies[entry.file.rawValue, default: .init()].local += 1
+                if entry.confirmed && status.unchanged {
+                    report.copies[entry.file.rawValue, default: .init()].confirmed += 1
+                }
+            }
+        }
+
+        let profilesAfter = Set(finalIndex.entries.map(\.summary.id))
+        report.countedAllProfiles = profilesAfter == Set(index.entries.map(\.summary.id))
         report.deletedProfileIDs = profilesBefore.subtracting(profilesAfter).sorted { $0.uuidString < $1.uuidString }
         repository.removeOrphanedDirectories()
         return report
@@ -394,11 +447,10 @@ public final class SyncEngine: @unchecked Sendable {
 
     // MARK: Index
 
-    private func syncIndex(remote: [String: Int], state: inout [String: ItemState], report: inout SyncReport) async throws {
+    private func syncIndex(remote: [String: Int], state: inout [String: ItemState], report: inout SyncReport) async throws -> ProfileIndex {
         let name = "index"
         let objectID = codec.objectID(for: name)
         let local = repository.currentIndex()
-        let localBytes = try JSONCoding.encoder.encode(local)
         let known = state[name]
         // An index this device could not read (missing, unreadable) is not an empty one: the
         // server's copy is fetched and taken in whatever its revision, and nothing of this device's
@@ -407,15 +459,22 @@ public final class SyncEngine: @unchecked Sendable {
         let localWasRead = repository.indexState == .read
 
         if let remoteRevision = remote[objectID], remoteRevision != known?.revision || !localWasRead {
-            guard let blob = try await transport.fetch(objectID: objectID) else { return }
+            guard let blob = try await transport.fetch(objectID: objectID) else {
+                report.deferred.append(name)
+                return local
+            }
             let decoded = try codec.decode(blob)
+            guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected index object") }
+            let remoteRevision = decoded.revision
             // A newer version's index stops the sync: nothing is merged, nothing written either side.
             try DocumentFormat.check(decoded.payload.data, supported: ProfileRepository.indexFormat, what: "index.bin")
             let remoteIndex = try JSONCoding.decoder.decode(ProfileIndex.self, from: decoded.payload.data)
-            let merged = ProfileIndex.merge(local, remoteIndex)
+            // Include profiles created or renamed while the reply was outstanding.
+            let current = repository.currentIndex()
+            let merged = ProfileIndex.merge(current, remoteIndex)
             let mergedBytes = try JSONCoding.encoder.encode(merged)
-            if mergedBytes != localBytes {
-                try repository.replaceIndex(merged)
+            if merged != current {
+                try repository.replaceIndex(merged, replacing: current)
                 report.pulled.append(name)
             }
             if mergedBytes != decoded.payload.data {
@@ -424,11 +483,15 @@ public final class SyncEngine: @unchecked Sendable {
             } else {
                 state[name] = ItemState(revision: remoteRevision, sha256: Self.hash(mergedBytes))
             }
-        } else if localWasRead, Self.hash(localBytes) != known?.sha256 {
+            return merged
+        }
+        let localBytes = try JSONCoding.encoder.encode(local)
+        if localWasRead, Self.hash(localBytes) != known?.sha256 {
             let remoteRevision = remote[objectID]
             try await push(name: name, data: localBytes, revision: (remoteRevision ?? 0) + 1,
                            expected: remoteRevision, state: &state, report: &report)
         }
+        return local
     }
 
     // MARK: Tag colours
@@ -439,10 +502,10 @@ public final class SyncEngine: @unchecked Sendable {
     /// server's is taken in and this one kept beside it as `labels.bin.unreadable` — never pushed,
     /// never written over. A newer version's copy, here or there, stops the sync with nothing
     /// written on either side. With nothing there and no colour here, nothing is pushed.
-    private func syncLabels(remote: [String: Int], state: inout [String: ItemState], report: inout SyncReport) async throws {
+    private func syncLabels(file: EncryptedDocumentFile<TagColors>, copy: SecureFile.Observation,
+                            remote: [String: Int], state: inout [String: ItemState], report: inout SyncReport) async throws {
         let name = "labels"
         let objectID = codec.objectID(for: name)
-        let file = try TagColors.file(for: repository.vault)
         var localOpens = true
         let local: TagColors
         do {
@@ -461,16 +524,21 @@ public final class SyncEngine: @unchecked Sendable {
         let localChanged = localOpens && Self.hash(localBytes) != known?.sha256
         let remoteChanged = remoteRevision != nil && remoteRevision != known?.revision
 
-        if let remoteRevision, remoteChanged || localChanged || !localOpens {
-            guard let blob = try await transport.fetch(objectID: objectID) else { return }
+        if remoteRevision != nil, remoteChanged || localChanged || !localOpens {
+            guard let blob = try await transport.fetch(objectID: objectID) else {
+                report.deferred.append(name)
+                return
+            }
+            try copy.requireUnchanged()
             let decoded = try codec.decode(blob)
+            let remoteRevision = decoded.revision
             guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(decoded.payload.logicalName)") }
             try DocumentFormat.check(decoded.payload.data, supported: TagColors.supportedFormat, what: "labels.bin")
             let theirs = try JSONCoding.decoder.decode(TagColors.self, from: decoded.payload.data)
             let merged = TagColors.merge(local, theirs)
             let mergedBytes = try JSONCoding.encoder.encode(merged)
             if mergedBytes != localBytes || !localOpens {
-                try file.save(merged)
+                try copy.write(file.encode(merged), keepingUnreadable: !localOpens)
                 report.pulled.append(name)
             }
             if mergedBytes != decoded.payload.data {
@@ -485,6 +553,22 @@ public final class SyncEngine: @unchecked Sendable {
     }
 
     // MARK: Opaque encrypted files
+
+    private struct RemoteChanged: Error {}
+    private typealias RemoteCopy = (payload: SyncPayload, revision: Int, objectID: String)
+
+    /// The choice between a restore and a conflict depends on the listed revision.
+    /// If a peer advanced it meanwhile, compare again on the next pass.
+    private func fetch(_ name: String, revision: Int?, observing copy: SecureFile.Observation) async throws -> RemoteCopy {
+        guard let revision, let blob = try await transport.fetch(objectID: codec.objectID(for: name)) else {
+            throw RemoteChanged()
+        }
+        try copy.requireUnchanged()
+        let decoded = try codec.decode(blob)
+        guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected sync object") }
+        guard decoded.revision == revision else { throw RemoteChanged() }
+        return decoded
+    }
 
     /// `merge` (bookmarks, history, cookies) combines both versions record by record — whenever
     /// this device's copy changed and the server holds one, whether or not the server's changed
@@ -502,14 +586,16 @@ public final class SyncEngine: @unchecked Sendable {
     /// the server's good copy, the one a person could take back with Sync Now — and never written
     /// over. A copy unchanged on both sides is not opened: nothing is done with it. `neededToStart`
     /// (the settings): this device's copy lost, the server's is taken back.
-    private func syncFile(name: String, url: URL, profileID: UUID, neededToStart: Bool,
+    private func syncFile(name: String, copy: SecureFile.Observation, confirmed: inout Bool,
+                          profileID: UUID, file: ProfileSyncFile,
                           merge: ((Data, Data) throws -> Data)?,
                           newer: ((Data, Data) throws -> ProfileRepository.NewerVersion?)?,
                           check: (Data) throws -> Void, opens: (Data) -> Bool,
                           keep: (Data, KeptSettings.Origin) throws -> Void,
                           remote: [String: Int], state: inout [String: ItemState], report: inout SyncReport) async throws {
         let objectID = codec.objectID(for: name)
-        let localData = FileManager.default.fileExists(atPath: url.path) ? try SecureFile.read(url) : nil
+        let localData = FileManager.default.fileExists(atPath: copy.url.path) ? try SecureFile.read(copy.url) : nil
+        try copy.requireUnchanged()
         let known = state[name]
         let remoteRevision = remote[objectID]
         let localChanged = localData.map { Self.hash($0) != known?.sha256 } ?? false
@@ -518,18 +604,20 @@ public final class SyncEngine: @unchecked Sendable {
         // The settings lost here (a backup put back without them, a stop between moving an
         // unreadable copy aside and writing the server's): the profile does not start without
         // them, so the server's copy is taken whether or not it changed since this device had it.
-        if localData == nil, neededToStart, remoteRevision != nil {
-            try await pull(name: name, objectID: objectID, url: url, check: check, state: &state, report: &report)
+        if localData == nil, file.isNeededToStart, remoteRevision != nil {
+            let decoded = try await fetch(name, revision: remoteRevision, observing: copy)
+            confirmed = try install(decoded, copy: copy, check: check, state: &state, report: &report)
             return
         }
         if localChanged || remoteChanged, let localData, !opens(localData) {
-            try await takeServerCopy(name: name, objectID: objectID, url: url, profileID: profileID, remoteRevision: remoteRevision,
+            confirmed = try await takeServerCopy(name: name, copy: copy, profileID: profileID, remoteRevision: remoteRevision,
                                      check: check, opens: opens, state: &state, report: &report)
             return
         }
 
         switch (localChanged, remoteChanged) {
         case (false, false):
+            confirmed = localData != nil && remoteRevision != nil
             return
         case (true, false) where merge == nil || remoteRevision == nil:
             // The settings changed here only, but older than the server's (R2): not an edit, a
@@ -538,60 +626,57 @@ public final class SyncEngine: @unchecked Sendable {
             // decide only which is the profile's settings; neither is dropped. The same settings
             // with only what the browser keeps for itself changed (the proxy location found at a
             // launch) are no version: pushed as before.
-            if let newer, let localData, remoteRevision != nil, let blob = try await transport.fetch(objectID: objectID) {
-                let decoded = try codec.decode(blob)
-                guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(decoded.payload.logicalName)") }
+            if let newer, let localData, let remoteRevision {
+                let decoded = try await fetch(name, revision: remoteRevision, observing: copy)
                 if !decoded.payload.deleted {
                     try check(localData)
                     try check(decoded.payload.data)
                     if let verdict = try newer(localData, decoded.payload.data), verdict.remoteWins, verdict.keepsConflictCopy {
                         try keep(localData, .restored)
-                        try SecureFile.write(decoded.payload.data, to: url)
+                        try copy.write(decoded.payload.data)
                         state[name] = ItemState(revision: decoded.revision, sha256: Self.hash(decoded.payload.data))
+                        confirmed = true
                         report.pulled.append(name)
                         report.restoredSettings.append(profileID)
                         return
                     }
                 }
             }
-            try await push(name: name, data: localData!, revision: (remoteRevision ?? 0) + 1,
+            confirmed = try await push(name: name, data: localData!, revision: (remoteRevision ?? 0) + 1,
                            expected: remoteRevision, state: &state, report: &report)
         case (false, true):
-            try await pull(name: name, objectID: objectID, url: url, check: check, state: &state, report: &report)
+            let decoded = try await fetch(name, revision: remoteRevision, observing: copy)
+            confirmed = try install(decoded, copy: copy, check: check, state: &state, report: &report)
         case (true, _):
             // Both copies changed — or only this device's copy of a mergeable file did, while the
             // server holds one: merged with it as well, never pushed over it. A copy made anew from
             // nothing (the file lost, one bookmark added since) holds only what was added since;
             // pushed as it was, it took everything else off every other device. The merge goes
             // record by record, with each deletion's tombstone, so what was deleted here still is.
-            if let localData { try check(localData) }
-            if let merge, let localData {
-                guard let blob = try await transport.fetch(objectID: objectID) else { return }
-                let decoded = try codec.decode(blob)
-                guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(decoded.payload.logicalName)") }
-                if !decoded.payload.deleted { try check(decoded.payload.data) }
+            guard let localData else { return }
+            try check(localData)
+            let decoded = try await fetch(name, revision: remoteRevision, observing: copy)
+            if !decoded.payload.deleted { try check(decoded.payload.data) }
+            if let merge {
                 let merged = try merge(localData, decoded.payload.data)
-                try SecureFile.write(merged, to: url)
+                try copy.write(merged)
                 report.merged.append(name)
-                try await push(name: name, data: merged, revision: decoded.revision + 1,
+                confirmed = try await push(name: name, data: merged, revision: decoded.revision + 1,
                                expected: decoded.revision, state: &state, report: &report)
                 return
             }
-            if let newer, let localData {
-                guard let blob = try await transport.fetch(objectID: objectID) else { return }
-                let decoded = try codec.decode(blob)
-                guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(decoded.payload.logicalName)") }
-                if !decoded.payload.deleted { try check(decoded.payload.data) }
+            if let newer {
                 if let verdict = try newer(localData, decoded.payload.data) {
                     if verdict.keepsConflictCopy { report.resolvedConflicts.append(name) }
                     if verdict.remoteWins {
                         if verdict.keepsConflictCopy { try keep(localData, .thisMac) }
-                        try SecureFile.write(decoded.payload.data, to: url)
+                        try copy.write(decoded.payload.data)
                         state[name] = ItemState(revision: decoded.revision, sha256: Self.hash(decoded.payload.data))
+                        confirmed = !decoded.payload.deleted
                         report.pulled.append(name)
                     } else {
                         if verdict.keepsConflictCopy { try keep(decoded.payload.data, .otherDevice) }
-                        try await push(name: name, data: localData, revision: decoded.revision + 1,
+                        confirmed = try await push(name: name, data: localData, revision: decoded.revision + 1,
                                        expected: decoded.revision, state: &state, report: &report)
                     }
                     return
@@ -599,14 +684,7 @@ public final class SyncEngine: @unchecked Sendable {
             }
             // Whichever side is kept, the remote copy is looked at first: a newer version's copy
             // is not written over, nor pulled. The side not kept is kept beside, as a version.
-            var remoteData: Data?
-            if let blob = try await transport.fetch(objectID: objectID) {
-                let decoded = try codec.decode(blob)
-                if !decoded.payload.deleted {
-                    try check(decoded.payload.data)
-                    remoteData = decoded.payload.data
-                }
-            }
+            let remoteData = decoded.payload.deleted ? nil : decoded.payload.data
             report.resolvedConflicts.append(name)
             // Without a record of what was last synced (the records forgotten: §16.2, 5; or lost),
             // this device's state is the one to go on with: its version stays, the other is kept
@@ -615,11 +693,11 @@ public final class SyncEngine: @unchecked Sendable {
             switch resolution {
             case .keepLocal:
                 if let remoteData { try keep(remoteData, .otherDevice) }
-                try await push(name: name, data: localData!, revision: remoteRevision! + 1,
-                               expected: remoteRevision, state: &state, report: &report)
+                confirmed = try await push(name: name, data: localData, revision: decoded.revision + 1,
+                               expected: decoded.revision, state: &state, report: &report)
             case .keepRemote:
-                try keep(localData!, .thisMac)
-                try await pull(name: name, objectID: objectID, url: url, check: check, state: &state, report: &report)
+                try keep(localData, .thisMac)
+                confirmed = try install(decoded, copy: copy, check: check, state: &state, report: &report)
             }
         }
     }
@@ -629,47 +707,48 @@ public final class SyncEngine: @unchecked Sendable {
     /// (`-2`, `-3`, … when one is there already): nothing unreadable is ever deleted or written
     /// over. Without one, nothing is written on either side. Either way the report says so. A
     /// newer version's copy on the server stops the sync, as everywhere (`check`).
-    private func takeServerCopy(name: String, objectID: String, url: URL, profileID: UUID, remoteRevision: Int?,
+    private func takeServerCopy(name: String, copy: SecureFile.Observation, profileID: UUID, remoteRevision: Int?,
                                 check: (Data) throws -> Void, opens: (Data) -> Bool,
-                                state: inout [String: ItemState], report: inout SyncReport) async throws {
-        var decoded: (payload: SyncPayload, revision: Int, objectID: String)?
-        if remoteRevision != nil, let blob = try await transport.fetch(objectID: objectID) {
-            let found = try codec.decode(blob)
-            guard found.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(found.payload.logicalName)") }
-            decoded = found
+                                state: inout [String: ItemState], report: inout SyncReport) async throws -> Bool {
+        let decoded: RemoteCopy?
+        if let remoteRevision {
+            decoded = try await fetch(name, revision: remoteRevision, observing: copy)
+        } else {
+            decoded = nil
         }
         guard let decoded, !decoded.payload.deleted, opens(decoded.payload.data) else {
-            report.unreadable.append(.init(profileID: profileID, file: url.lastPathComponent, keptAs: nil))
-            return
+            report.unreadable.append(.init(profileID: profileID, file: copy.url.lastPathComponent, keptAs: nil))
+            return false
         }
         try check(decoded.payload.data)
-        let aside = try SecureFile.moveAside(url, suffix: "unreadable")
-        try SecureFile.write(decoded.payload.data, to: url)
+        let aside = try copy.write(decoded.payload.data, keepingUnreadable: true)
         state[name] = ItemState(revision: decoded.revision, sha256: Self.hash(decoded.payload.data))
         report.pulled.append(name)
-        report.unreadable.append(.init(profileID: profileID, file: url.lastPathComponent, keptAs: aside.lastPathComponent))
+        report.unreadable.append(.init(profileID: profileID, file: copy.url.lastPathComponent, keptAs: aside?.lastPathComponent))
+        return true
     }
 
-    private func pull(name: String, objectID: String, url: URL, check: (Data) throws -> Void,
-                      state: inout [String: ItemState], report: inout SyncReport) async throws {
-        guard let blob = try await transport.fetch(objectID: objectID) else { return }
-        let decoded = try codec.decode(blob)
-        guard decoded.payload.logicalName == name else { throw CoreError.corruptData("unexpected object \(decoded.payload.logicalName)") }
+    private func install(_ decoded: RemoteCopy, copy: SecureFile.Observation, check: (Data) throws -> Void,
+                         state: inout [String: ItemState], report: inout SyncReport) throws -> Bool {
+        let name = decoded.payload.logicalName
         if !decoded.payload.deleted {
             try check(decoded.payload.data)
-            try SecureFile.write(decoded.payload.data, to: url)
+            try copy.write(decoded.payload.data)
         }
         state[name] = ItemState(revision: decoded.revision, sha256: Self.hash(decoded.payload.data))
         report.pulled.append(name)
+        return !decoded.payload.deleted
     }
 
+    @discardableResult
     private func push(name: String, data: Data, revision: Int, expected: Int?,
-                      state: inout [String: ItemState], report: inout SyncReport) async throws {
+                      state: inout [String: ItemState], report: inout SyncReport) async throws -> Bool {
         let blob = try codec.encode(SyncPayload(logicalName: name, deleted: false, data: data), revision: revision)
         do {
             try await transport.store(objectID: codec.objectID(for: name), revision: revision, data: blob, expectedRevision: expected)
             state[name] = ItemState(revision: revision, sha256: Self.hash(data))
             report.pushed.append(name)
+            return true
         } catch CoreError.syncConflict {
             report.deferred.append(name)
         } catch {
@@ -679,6 +758,7 @@ public final class SyncEngine: @unchecked Sendable {
             report.deferred.append(name)
             if status == 507 { report.deferredOverQuota.append(name) } else { report.deferredTooLarge.append(name) }
         }
+        return false
     }
 
     /// 413 or 507 when `error` is the server's refusal of one object for its size or for the space

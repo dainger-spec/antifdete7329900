@@ -23,6 +23,25 @@ final class WebKitDataLayoutTests: XCTestCase {
 
     private var uuid: String { profileID.uuidString.lowercased() }
 
+    func testUnlockScanMatchesIndividualDiscoveryAcrossBothRoots() throws {
+        let layout = WebKitDataLayout(library: library, bundleID: bundleID, sandboxed: false)
+        let nested = UUID(), cache = UUID(), foreign = UUID(), linked = UUID(), deep = UUID()
+        _ = try mkdir("WebKit/\(bundleID)/WebsiteDataStore/\(uuid)/\(nested.uuidString)")
+        _ = try mkdir("Caches/\(bundleID)/WebKit/WebsiteDataStore/\(cache.uuidString)")
+        _ = try mkdir("WebKit/other/\(foreign.uuidString)")
+        _ = try mkdir("Caches/\(bundleID)/a/b/c/d/e/\(deep.uuidString)")
+        let outside = try mkdir("outside/\(linked.uuidString)")
+        try FileManager.default.createSymbolicLink(at: library.appendingPathComponent("WebKit/\(bundleID)/\(linked.uuidString)"),
+                                                   withDestinationURL: outside)
+        let ids: Set<UUID> = [profileID, nested, cache, foreign, linked, deep, UUID()]
+        XCTAssertEqual(layout.storesPresent(in: []), [])
+        XCTAssertEqual(layout.storesPresent(in: [profileID]), [profileID])
+        XCTAssertEqual(layout.storesPresent(in: ids), [profileID, nested, cache])
+        XCTAssertEqual(layout.storesPresent(in: ids), ids.filter { !layout.discoverDirectories(for: $0).isEmpty })
+        let boxed = WebKitDataLayout(library: library, bundleID: bundleID, sandboxed: true)
+        XCTAssertEqual(boxed.storesPresent(in: ids), ids.filter { !boxed.discoverDirectories(for: $0).isEmpty })
+    }
+
     func testDiscoveryAndRoundTripNotSandboxed() throws {
         let layout = WebKitDataLayout(library: library, bundleID: bundleID, sandboxed: false)
         let data = try mkdir("WebKit/\(bundleID)/WebsiteDataStore/\(uuid)")

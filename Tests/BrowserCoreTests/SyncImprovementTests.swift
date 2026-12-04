@@ -15,6 +15,26 @@ final class SyncMergeTests: XCTestCase {
         try? FileManager.default.removeItem(at: base)
     }
 
+    func testIncompleteFolderObjectIsPreservedAndReadableAfterRetry() async throws {
+        let folder = base.appendingPathComponent("folder")
+        let transport = LocalDirectorySyncTransport(directory: folder)
+        let bytes = Data("fixture".utf8)
+        try await transport.store(objectID: "sample", revision: 1, data: bytes, expectedRevision: nil)
+        let file = folder.appendingPathComponent("sample.json")
+        let complete = try Data(contentsOf: file)
+        for invalid in [Data(complete.prefix(8)), Data(#"{"revision":0,"blob":""}"#.utf8)] {
+            try invalid.write(to: file, options: .atomic)
+            do {
+                _ = try await transport.listObjects()
+                XCTFail("A malformed file must stop comparison")
+            } catch is LocalDirectorySyncTransport.InvalidObject {}
+            XCTAssertEqual(try Data(contentsOf: file), invalid)
+        }
+        try complete.write(to: file, options: .atomic)
+        let recovered = try await transport.fetch(objectID: "sample")
+        XCTAssertEqual(recovered, bytes)
+    }
+
     func testBookmarksAndHistoryMergeAcrossDevices() async throws {
         let transport = LocalDirectorySyncTransport(directory: base.appendingPathComponent("server"))
         let repoA = try ProfileRepository(vault: MasterVault.create(in: base.appendingPathComponent("A"), password: "pw", iterations: 1_000))

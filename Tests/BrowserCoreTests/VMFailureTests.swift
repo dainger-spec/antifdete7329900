@@ -7,6 +7,28 @@ import XCTest
 /// helper's own; how the helper's events carry it; and what is said before a start onto a disk
 /// that is nearly full (`VMStartRoom`).
 final class VMFailureTests: XCTestCase {
+    func testSaveSpaceObservationPreservesTheActualErrorAndOlderMessages() throws {
+        let generic = NSError(domain: VMFailureKind.virtualizationDomain, code: 11)
+        let limit = VMStartRoom.floorBytes
+        let warning = VMHelperEvent.unsavedState(generic, available: limit - 1)
+        let decoded = try XCTUnwrap(VMHelperEvent.parse(warning.line()))
+        XCTAssertEqual(decoded.kind, .notKept)
+        XCTAssertEqual(decoded.lowSpaceAtSave, true)
+        XCTAssertNil(decoded.failureKind)
+        XCTAssertEqual(decoded.message, generic.localizedDescription)
+        for space in [nil, -1, limit, limit + 1] {
+            XCTAssertNil(VMHelperEvent.unsavedState(generic, available: space).lowSpaceAtSave)
+        }
+        XCTAssertNil(VMHelperEvent.unsavedState(nil, available: 0).lowSpaceAtSave)
+        XCTAssertNil(VMHelperEvent.unsavedState(NSError(domain: "unrelated", code: 11), available: 0).lowSpaceAtSave)
+        let full = error(VMFailureKind.virtualizationDomain, 11, under: error(NSPOSIXErrorDomain, 28))
+        let known = VMHelperEvent.unsavedState(full, available: 0)
+        XCTAssertEqual(known.failureKind, .noRoom)
+        XCTAssertNil(known.lowSpaceAtSave)
+        let old = try XCTUnwrap(VMHelperEvent.parse(#"{"kind":"notKept"}"#))
+        XCTAssertNil(old.lowSpaceAtSave)
+    }
+
     private func error(_ domain: String, _ code: Int, under: NSError? = nil) -> NSError {
         var info: [String: Any] = [:]
         if let under { info[NSUnderlyingErrorKey] = under }
@@ -84,7 +106,7 @@ final class VMFailureTests: XCTestCase {
     func testEveryKindHasAWordOfItsOwn() {
         XCTAssertEqual(Set(VMFailureKind.allCases.map(\.rawValue)),
                        ["noRoom", "limit", "disk", "files", "inUse", "notSupportedHere", "noBase", "catalog",
-                        "nothingOffered", "image", "needsUpdate", "installation", "noVirtualization"])
+                        "nothingOffered", "image", "needsUpdate", "installation", "noVirtualization", "stateChanged"])
     }
 
     /// A Mac that cannot run a virtual machine at all — Lumen itself in a virtual machine, where

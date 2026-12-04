@@ -8,7 +8,9 @@ final class ProxyListArrangementTests: XCTestCase {
                        kindKnown: Bool = true) -> ProxyListEntry {
         var check: ProxyCheckResult?
         if let alive {
-            check = alive ? ProxyCheckResult(countryCode: country, latencyMilliseconds: latency) : ProxyCheckResult.dead(.noAnswer)
+            var diagnosis = ProxyDiagnosis(verdict: .works)
+            diagnosis.connectTimes = latency.map { [$0] }
+            check = alive ? ProxyCheckResult(countryCode: country, diagnosis: diagnosis) : ProxyCheckResult.dead(.noAnswer)
         }
         return ProxyListEntry(label: label, proxy: ProxySettings(kind: .socks5, host: host ?? "\(label.lowercased()).example", port: 1080),
                               kindKnown: kindKnown, lastCheck: check)
@@ -18,6 +20,32 @@ final class ProxyListArrangementTests: XCTestCase {
 
     private func countryName(_ code: String) -> String {
         ["DE": "Germany", "US": "United States", "NL": "Netherlands", "FR": "France"][code] ?? code
+    }
+
+    func testTCPIsDistinctFromTunnelAndLegacyTimes() throws {
+        var diagnosis = ProxyDiagnosis(verdict: .works, latencies: [1800, 1780, 1900], latencyAttempts: 3)
+        diagnosis.connectTimes = [205, 199, 200]
+        let check = ProxyCheckResult(latencyMilliseconds: 1800, diagnosis: diagnosis)
+        let restored = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONEncoder().encode(check))
+        XCTAssertEqual(restored.proxyConnectMilliseconds, 200)
+        XCTAssertEqual(restored.diagnosis?.medianLatency, 1800)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(check)) as? [String: Any])
+        var oldDiagnosis = try XCTUnwrap(legacy["diagnosis"] as? [String: Any])
+        oldDiagnosis.removeValue(forKey: "connectTimes")
+        legacy["diagnosis"] = oldDiagnosis
+        legacy["latencyMilliseconds"] = 10
+        let old = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.proxyConnectMilliseconds)
+        XCTAssertEqual(old.latencyMilliseconds, 10)
+        var prior = entry("Older"), measured = entry("Measured")
+        prior.lastCheck = old
+        measured.lastCheck = restored
+        let other = entry("Other", alive: true, latency: 250)
+        XCTAssertEqual(names(ProxyListOrder.latency.sorted([prior, other, measured], countryName: countryName)),
+                       ["Measured", "Other", "Older"])
+        var failed = restored
+        failed.failure = .noAnswer
+        XCTAssertNil(failed.proxyConnectMilliseconds)
     }
 
     // MARK: The filter

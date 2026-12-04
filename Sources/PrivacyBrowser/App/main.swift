@@ -55,6 +55,11 @@ MainActor.assumeIsolated {
     // Every version of a saved password made in this process says which Mac it was made on: the
     // password manager names it beside a version kept after a conflict (PasswordEntry.device).
     PasswordVault.deviceName = SCDynamicStoreCopyComputerName(nil, nil) as String?
+    #if DEBUG
+    if arguments.contains("--check-settings-flow") { SettingsFlowCheck.start() }
+    if arguments.contains("--check-tab-restore") { TabRestoreCheck.start() }
+    if arguments.contains("--check-profile-seal") { ProfileSealCheck.start() }
+    #endif
     if arguments.contains("--self-test") {
         SelfTest.start()
     } else if arguments.contains("--selftest-write-vault") {

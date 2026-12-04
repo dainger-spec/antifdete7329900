@@ -61,7 +61,8 @@ enum HelpContent {
                 .heading("start.first"),
                 .steps(["start.step.new", "start.step.launch", "start.step.proxies", "start.step.lock"]),
                 .heading("start.where"),
-                .points(["start.where.palette", "start.where.check", "start.where.codes", "start.where.scenarios", "start.where.api",
+                .points(["start.where.palette", "start.where.templates", "start.where.tags", "start.where.queue",
+                         "start.where.check", "start.where.codes", "start.where.scenarios", "start.where.api",
                          "start.where.more", "start.where.settings"]),
             ]
         case .palette:

@@ -152,23 +152,49 @@ public struct VMLibrary: Equatable, Sendable {
     /// What the files under `directory` take on disk — for a sparse disk, what was written, not
     /// its length — where the system says (`totalFileAllocatedSize`); their lengths elsewhere.
     ///
-    /// `ownOnly`: only what removing the folder would give back. A profile's disk is a clone of the
-    /// base's and shares most of its blocks with it; counted whole, every machine would seem to
-    /// take the base's twenty gigabytes again.
+    /// `ownOnly` estimates private blocks, falling back to allocated bytes
+    /// for files where the filesystem cannot distinguish shared blocks.
     public static func allocatedSize(of directory: URL, ownOnly: Bool = false) -> Int64 {
-        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else { return 0 }
-        var total: Int64 = 0
+        let usage = measure(directory, includePrivate: ownOnly)
+        return ownOnly ? usage.estimate : usage.total
+    }
+
+    /// Keep the base's full allocation in the breakdown, but only show a
+    /// separate private figure if the entire directory could be measured.
+    public static func baseAllocation(of directory: URL) -> (total: Int64, privateBytes: Int64?) {
+        let usage = measure(directory, includePrivate: true)
+        return (usage.total, usage.complete ? usage.estimate : nil)
+    }
+
+    private static func measure(_ directory: URL, includePrivate: Bool) -> (total: Int64, estimate: Int64, complete: Bool) {
+        #if canImport(Darwin)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        #else
+        let keys: [URLResourceKey] = [.isRegularFileKey]
+        #endif
+        var complete = includePrivate
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys,
+            errorHandler: { _, _ in complete = false; return true }) else { return (0, 0, false) }
+        var total: Int64 = 0, estimate: Int64 = 0
         for case let url as URL in enumerator {
             #if canImport(Darwin)
-            if let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .isRegularFileKey]), values.isRegularFile == true {
-                let allocated = Int64(values.totalFileAllocatedSize ?? 0)
-                total += ownOnly ? min(allocated, privateSize(of: url) ?? allocated) : allocated
+            guard let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .isRegularFileKey]),
+                  let regular = values.isRegularFile else { complete = false; continue }
+            guard regular else { continue }
+            guard let size = values.totalFileAllocatedSize else { complete = false; continue }
+            let allocated = Int64(size)
+            total += allocated
+            if includePrivate {
+                if let own = privateSize(of: url) { estimate += min(allocated, own) }
+                else { complete = false; estimate += allocated }
             }
             #else
             total += fileSize(url)
+            estimate = total
+            complete = false
             #endif
         }
-        return total
+        return (total, estimate, complete)
     }
 
     #if canImport(Darwin)
@@ -281,7 +307,8 @@ public enum VMSetupState: Equatable, Sendable {
 /// sight a while, `VMScreenSleep`), and woken when the word is gone — only where the person's
 /// screen lock is off; what came of it is said in the status (`LUMEN_SCREEN_SLEEP`).
 public enum VMGuestTools {
-    public static let version = 20
+    public static let version = 21
+    public static let usageFrom = 21
     public static let fileTransferFrom = 18
     /// The first guest tools that accept a text transfer from the host.
     public static let clipboardImportFrom = 15

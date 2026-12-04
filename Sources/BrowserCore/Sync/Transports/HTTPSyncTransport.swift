@@ -41,6 +41,22 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     /// The Lumen server's generation of the vault's data (its CONTRACT §16.2).
     public static let generationHeader = "X-Lumen-Server-Generation"
 
+    /// Shared only between runs of the unlocked account vault. The server must
+    /// authorize every request and confirm both the generation and the list.
+    public final class ListCache: @unchecked Sendable {
+        fileprivate struct Snapshot {
+            let scope: String
+            let generation: String
+            let revision: String
+            let objects: [RemoteObjectInfo]
+        }
+        fileprivate let lock = NSLock()
+        fileprivate var snapshot: Snapshot?
+        public init() {}
+    }
+
+    private static let listHeader = "X-Lumen-List-Revision"
+    private let listCache: ListCache?
     private let configuration: Configuration
     private let session: URLSession
     private let lock = NSLock()
@@ -64,7 +80,8 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
         return URLSession(configuration: configuration)
     }()
 
-    public init(configuration: Configuration, session: URLSession? = nil) throws {
+    public init(configuration: Configuration, session: URLSession? = nil, listCache: ListCache? = nil) throws {
+        self.listCache = listCache
         try Self.validate(configuration.baseURL, allowInsecureLocalhost: configuration.allowInsecureLocalhost)
         try Self.validateToken(configuration.bearerToken)
         self.configuration = configuration
@@ -101,7 +118,26 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
     }
 
     public func listObjects() async throws -> [RemoteObjectInfo] {
-        let (data, response) = try await send(request(path: "objects", method: "GET"), limit: 8 * 1024 * 1024)
+        let original = try request(path: "objects", method: "GET")
+        let scope = generationScope
+        let previous = listCache.flatMap { cache in
+            cache.lock.withLock { cache.snapshot?.scope == scope ? cache.snapshot : nil }
+        }
+        var query = original
+        if listCache != nil {
+            query.setValue(previous?.revision ?? "check", forHTTPHeaderField: Self.listHeader)
+        }
+        let limit = 8 * 1024 * 1024
+        var (data, response) = try await send(query, limit: limit)
+        if response.statusCode == 204, listCache != nil {
+            if let previous, data.isEmpty, Self.generationValue(in: response) == previous.generation,
+               response.value(forHTTPHeaderField: Self.listHeader) == previous.revision {
+                lock.withLock { generation = previous.generation }
+                return previous.objects
+            }
+            // A proxy may strip a header. Ask once for the ordinary full list.
+            (data, response) = try await send(original, limit: limit)
+        }
         try Self.expect(response, data, [200])
         let objects: [RemoteObjectInfo]
         do {
@@ -121,6 +157,15 @@ public final class HTTPSyncTransport: ServerGenerationTransport, @unchecked Send
         // a server that keeps no generations is written to without the header, as before.
         let listed = Self.generationValue(in: response)
         lock.withLock { generation = listed }
+        if let cache = listCache {
+            let next: ListCache.Snapshot?
+            if let listed, objects.count <= 20_000,
+               let revision = response.value(forHTTPHeaderField: Self.listHeader),
+               revision.utf8.count == 64, revision.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                next = .init(scope: scope, generation: listed, revision: revision, objects: objects)
+            } else { next = nil }
+            cache.lock.withLock { cache.snapshot = next }
+        }
         return objects
     }
 

@@ -644,7 +644,7 @@ enum AddressBarTyping {
     }
 
     /// A key-down and a key-up of the key that types `character` on this Mac's keyboard layout.
-    private static func keyEvents(_ character: Character, in window: NSWindow) -> [NSEvent] {
+    static func keyEvents(_ character: Character, in window: NSWindow) -> [NSEvent] {
         let key = PageInput.key(typing: character)
         let characters = key?.characters ?? String(character)
         let ignoring = key?.charactersIgnoringModifiers ?? String(character)

@@ -100,10 +100,14 @@ public struct UpdateOutcome: Codable, Equatable, Sendable {
         /// The archive or the app in it did not pass a check (length, hash, signature, identifier,
         /// versions, code signature).
         case badRelease
+        /// Extraction or replacement ran out of space. The verified ZIP stays for retry.
+        case insufficientSpace
         /// The bundles could not be swapped; the installed app is untouched.
         case swapFailed
         /// The new version was put in place but did not check there or did not start.
         case didNotStart
+        /// The swap back failed. Do not claim a rollback or launch the unconfirmed app.
+        case recoveryNeeded
         case unknown
     }
 
