@@ -30,6 +30,7 @@ extension VMLibrary {
     public var volumeRoom: (free: Int64?, clones: Bool?) {
         var url = root
         while !FileManager.default.fileExists(atPath: url.path), url.path != "/" { url.deleteLastPathComponent() }
+        #if os(macOS)
         guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                             .volumeAvailableCapacityKey, .volumeSupportsFileCloningKey]) else {
             return (nil, nil)
@@ -37,6 +38,11 @@ extension VMLibrary {
         return (VMStartRoom.free(importantUsage: values.volumeAvailableCapacityForImportantUsage,
                                  available: values.volumeAvailableCapacity.map { Int64($0) }),
                 values.volumeSupportsFileCloning)
+        #else
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+        return (VMStartRoom.free(importantUsage: nil, available: free), nil)
+        #endif
     }
 
     /// Use the same calculation for the inspector and the fresh check at Start.
