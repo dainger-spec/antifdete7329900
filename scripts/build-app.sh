@@ -386,7 +386,7 @@ if [[ "$VM" == "1" || "$VM" == "check" ]]; then
   "$BIN_DIR/LumenVM" --check
   plutil -lint Resources/LumenVM.entitlements >/dev/null
   plutil -lint Resources/VMGuest/io.lumenbrowser.guest.plist >/dev/null
-  for script in "Resources/VMGuest/Install Lumen Tools.command" "Resources/VMGuest/update.sh" Resources/VMGuest/install.sh Resources/VMGuest/lumen-guest.sh; do
+  for script in "Resources/VMGuest/Install Lumen Tools.command" "Resources/VMGuest/Update Lumen Tools.command" "Resources/VMGuest/update.sh" Resources/VMGuest/install.sh Resources/VMGuest/lumen-guest.sh; do
     /bin/sh -n "$script" || { echo "error: $script does not parse" >&2; exit 1; }
   done
   # The right, and nothing beside it: a helper that could reach a keychain, or be debugged, or
@@ -401,6 +401,7 @@ if [[ "$VM" == "1" || "$VM" == "check" ]]; then
     mkdir -p "$APP/Contents/Resources/VMGuest"
     cp Resources/VMGuest/* "$APP/Contents/Resources/VMGuest/"
     chmod 755 "$APP/Contents/Resources/VMGuest/Install Lumen Tools.command" \
+      "$APP/Contents/Resources/VMGuest/Update Lumen Tools.command" \
       "$APP/Contents/Resources/VMGuest/update.sh" "$APP/Contents/Resources/VMGuest/install.sh" \
       "$APP/Contents/Resources/VMGuest/lumen-guest.sh"
   fi

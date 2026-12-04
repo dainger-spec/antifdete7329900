@@ -259,8 +259,16 @@ struct ProfileListView: View {
     @ObservedObject private var networkGuard = NetworkGuard.shared
 
     var body: some View {
-        screen
-            .environment(\.tagColors, model.tagColors)
+        VStack(spacing: 0) {
+            screen
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+            if let center = model.virtualMachines {
+                VMToolsUpdateNotice(center: center, license: model.license)
+            }
+        }
+        .background(Theme.backdrop)
+        .environment(\.tagColors, model.tagColors)
             .onChange(of: model.renamedTag) { _, edit in
                 if let edit, filter.tagName?.caseInsensitiveCompare(edit.source) == .orderedSame {
                     filter = .tag(edit.target)

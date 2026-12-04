@@ -60,11 +60,37 @@ enum UISnapshots {
             exit(3)
         }
         Task { @MainActor in
-            let problems = await run(into: folder)
+            let problems = arguments.contains("--vm-tools-update-preview")
+                ? await vmToolsUpdatePreview(into: folder)
+                : await run(into: folder)
             print("SNAPSHOTS \(problems == 0 ? "DONE" : "FAILED (\(problems))") in \(folder.path)")
             exit(problems == 0 ? 0 : 1)
         }
         app.run()
+    }
+
+    private static func vmToolsUpdatePreview(into folder: URL) async -> Int {
+        do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        catch {
+            print("Could not make snapshot folder: \(error)")
+            return 1
+        }
+        var problems = 0
+        for expanded in [false, true] {
+            let state = expanded ? "expanded" : "collapsed"
+            let shot = Shot(name: "vm-tools-update-\(state)", size: CGSize(width: 1080, height: 660), edges: true) {
+                VStack(spacing: 0) {
+                    ProfilesPreview(rows: Array(sampleRows().prefix(6)), virtualMachines: AnyView(EmptyView()))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                    VMToolsUpdateCard(installedVersion: VMGuestTools.version - 1, expanded: expanded,
+                                      baseOpen: false, canOpen: true, details: {}, update: {}, dismiss: {})
+                }
+                .background(Theme.backdrop)
+            }
+            problems += await shot.capture(into: folder)
+        }
+        return problems
     }
 
     /// The Settings window, a picture per section; Updates three times: a release downloaded and

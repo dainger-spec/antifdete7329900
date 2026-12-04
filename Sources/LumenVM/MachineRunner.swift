@@ -476,13 +476,23 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 try VMShareFile.write(data, to: folder.appendingPathComponent(name), stagingIn: files.directory, executable: executable)
             }
             if request.guestSettingsText == nil {
-                // The base exposes the installer to Finder during guest setup.
+                // First-time setup still has its installer. Updating a ready base uses the
+                // separate read-only tools volume, and waits for the person to run the updater.
                 let names = try manager.contentsOfDirectory(atPath: path)
                 guard !names.isEmpty else { throw VMFailure(.files, "The guest tools folder is empty.") }
-                for name in names where !name.hasPrefix(".") && name != "update.sh" {
+                for name in names where !name.hasPrefix(".") && name != "update.sh" && name != "Update Lumen Tools.command" {
                     try copyTool(name, to: files.share, executable: name.hasSuffix(".command") || name.hasSuffix(".sh"))
                 }
+                let updater = files.tools.appendingPathComponent("Lumen Tools", isDirectory: true)
+                try manager.createDirectory(at: updater, withIntermediateDirectories: true)
+                for folder in [files.tools, updater] {
+                    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+                }
+                for name in [VMGuestSettings.scriptFileName, "update.sh", "Update Lumen Tools.command"] {
+                    try copyTool(name, to: updater, executable: true)
+                }
                 try? VMShareFile.removeEntry(files.status)
+                try? VMShareFile.removeEntry(files.toolsUpdateReceipt)
             } else if manager.fileExists(atPath: source.appendingPathComponent(VMGuestSettings.scriptFileName).path) {
                 do {
                     try manager.createDirectory(at: files.tools, withIntermediateDirectories: true)

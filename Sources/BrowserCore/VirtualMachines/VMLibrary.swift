@@ -66,6 +66,7 @@ public struct VMLibrary: Equatable, Sendable {
         public var filesFromGuest: URL { share.appendingPathComponent("To Mac", isDirectory: true) }
         public var settings: URL { share.appendingPathComponent(VMGuestSettings.fileName) }
         public var status: URL { share.appendingPathComponent(VMGuestSettings.statusFileName) }
+        public var toolsUpdateReceipt: URL { share.appendingPathComponent("lumen-tools-update.txt") }
         /// The helper's word to the guest that its display may sleep (`VMScreenSleep`), there only
         /// while the machine's window is out of sight.
         public var screenSleep: URL { share.appendingPathComponent(VMGuestSettings.screenSleepFileName) }
@@ -236,6 +237,16 @@ public struct VMBaseInfo: Codable, Equatable, Sendable {
     public var installedAt: Date
     /// The guest tools' version the setup installed (`VMGuestTools.version`).
     public var toolsVersion: Int?
+
+    public var hasToolsUpdate: Bool {
+        guard stage == .ready, let toolsVersion, toolsVersion > 0 else { return false }
+        return toolsVersion < VMGuestTools.version
+    }
+
+    public mutating func recordToolsVersion(_ version: Int?) {
+        guard let version, version > (toolsVersion ?? 0) else { return }
+        toolsVersion = version
+    }
 
     public init(stage: Stage, version: String, build: String, installedAt: Date = Date(), toolsVersion: Int? = nil) {
         self.stage = stage

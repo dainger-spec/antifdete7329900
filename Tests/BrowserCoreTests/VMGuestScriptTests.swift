@@ -701,6 +701,10 @@ final class VMGuestScriptTests: XCTestCase {
         let name = "update.sh"
         let mounted = tools.resolvingSymlinksInPath()
         let supplied = mounted.appendingPathComponent("lumen-guest.sh")
+        let baseUpdater = mounted.appendingPathComponent("Lumen Tools", isDirectory: true)
+        let baseScript = baseUpdater.appendingPathComponent("lumen-guest.sh")
+        let receipt = share.appendingPathComponent("lumen-tools-update.txt")
+        try FileManager.default.createDirectory(at: baseUpdater, withIntermediateDirectories: false)
         let installed = own.appendingPathComponent("lumen-guest.sh")
         let request = root.appendingPathComponent("admin-request")
         let script = try String(contentsOf: Self.folder.appendingPathComponent(name), encoding: .utf8)
@@ -714,7 +718,7 @@ final class VMGuestScriptTests: XCTestCase {
         try Data(good.utf8).write(to: supplied)
         try stub("stat", """
             if [ "$2" = %d ]; then
-              if [ "$3" = '\(mounted.path)' ]; then echo 2; else echo 1; fi
+              if [ "$3" = '\(mounted.path)' ] || [ "$3" = '\(share.path)' ]; then echo 2; else echo 1; fi
             else
               echo "${DIRECTORY_MODE:-0:drwxr-xr-x}"
             fi
@@ -723,9 +727,14 @@ final class VMGuestScriptTests: XCTestCase {
         try stub("install", """
             : > '\(request.path)'
             [ "$#" = 9 ] && [ "$1 $2 $3 $4 $5 $6 $7" = '-S -o root -g wheel -m 755' ] || exit 2
-            [ "$8" = '\(supplied.path)' ] && [ "$9" = '\(installed.path)' ] || exit 3
+            [ "$8" = '\(supplied.path)' ] || [ "$8" = '\(baseScript.path)' ] || exit 3
+            [ "$9" = '\(installed.path)' ] || exit 3
             # The guest's BSD flags have been checked above. Copy the fixture on either CI host.
             exec /usr/bin/install -m 755 "$8" "$9"
+            """)
+        try stub("mv", """
+            if [ "$1" = -fh ]; then shift; exec /usr/bin/env mv -f "$@"; fi
+            exec /usr/bin/env mv "$@"
             """)
         func run(from directory: URL, authorized: Bool = false, mode: String = "0:drwxr-xr-x") throws -> Int32 {
             let file = directory.appendingPathComponent(name)
@@ -760,6 +769,19 @@ final class VMGuestScriptTests: XCTestCase {
         XCTAssertNotEqual(try run(from: mounted, authorized: true), 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
         XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), good)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+
+        let newer = "#!/bin/sh\nTOOLS_VERSION=17\nexit 0\n"
+        try Data(newer.utf8).write(to: baseScript)
+        XCTAssertNotEqual(try run(from: baseUpdater), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        XCTAssertEqual(try run(from: baseUpdater, authorized: true), 0)
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), newer)
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), "17\n")
+        try FileManager.default.removeItem(at: receipt)
+        XCTAssertEqual(try run(from: baseUpdater, authorized: true), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), "17\n")
     }
 
     /// A later Lumen's boot script, in the tools' folder the Mac shares read-only, takes this one's

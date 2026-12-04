@@ -17,9 +17,16 @@ installed=/usr/local/lumen/lumen-guest.sh
 here="$(cd -P "$(dirname "$0")" && pwd -P)"
 mounted="$(/usr/bin/stat -f %d "$tools")" || fail "The tools volume is unavailable."
 parent="$(/usr/bin/stat -f %d "${tools%/*}")" || fail "The tools mount could not be verified."
-[ "$here" = "$(cd -P "$tools" && pwd -P)" ] && [ "$mounted" != "$parent" ] ||
-  fail "Run the updater from this machine's mounted Lumen tools volume."
-offered="$tools/lumen-guest.sh"
+volume="$(cd -P "$tools" && pwd -P)"
+[ "$mounted" != "$parent" ] || fail "The Lumen Tools volume is not mounted."
+base_update=0
+source="$tools"
+case "$here" in
+  "$volume") ;;
+  "$volume/Lumen Tools") base_update=1; source="$tools/Lumen Tools" ;;
+  *) fail "Run the updater from this machine's mounted Lumen Tools volume." ;;
+esac
+offered="$source/lumen-guest.sh"
 [ -f "$offered" ] && [ ! -L "$offered" ] && [ -f "$installed" ] && [ ! -L "$installed" ] ||
   fail "The installed or supplied Lumen tools could not be found."
 for directory in /usr/local /usr/local/lumen; do
@@ -33,13 +40,36 @@ version() { /usr/bin/sed -n 's/^TOOLS_VERSION=\([0-9]\{1,9\}\)$/\1/p' "$1"; }
 old="$(version "$installed")" || fail "Could not read the installed tools."
 new="$(version "$offered")" || fail "macOS did not grant access to the Lumen tools volume."
 case "$old:$new" in *[!0-9:]*|:*|*:) fail "Could not verify the tools versions." ;; esac
-if [ "$new" -le "$old" ]; then
+if [ "$new" -gt "$old" ]; then
+  /bin/sh -n "$offered" || fail "The supplied tools could not be verified."
+  [ "$(/usr/bin/id -u)" = 0 ] || fail "Open Update Lumen Tools, or run sudo /bin/sh /var/run/lumen-tools/update.sh in the guest Terminal."
+  printf 'Update Lumen Tools from %s to %s in this virtual machine.\n' "$old" "$new"
+  /usr/bin/install -S -o root -g wheel -m 755 "$offered" "$installed" ||
+    fail "The update did not complete. You can close this window and try again."
+elif [ "$base_update" = 0 ]; then
   printf 'Lumen Tools %s is already installed.\n' "$old"
   exit 0
 fi
-/bin/sh -n "$offered" || fail "The supplied tools could not be verified."
-[ "$(/usr/bin/id -u)" = 0 ] || fail "Run sudo /bin/sh /var/run/lumen-tools/update.sh in the guest Terminal."
-printf 'Update Lumen Tools from %s to %s in this virtual machine.\n' "$old" "$new"
-/usr/bin/install -S -o root -g wheel -m 755 "$offered" "$installed" ||
-  fail "The update did not complete. You can close this window and try again."
-printf 'Lumen Tools %s installed. Shut down this virtual machine and start it again.\n' "$new"
+
+if [ "$base_update" = 0 ]; then
+  printf 'Lumen Tools %s installed. Shut down this virtual machine and start it again.\n' "$new"
+  exit 0
+fi
+
+# Report the version on disk without replacing the running daemon's status.
+actual="$(version "$installed")" || fail "Could not verify the installed tools."
+for share in "/Volumes/My Shared Files" "/Volumes/My Shared Files 1" /var/run/lumen-share; do
+  [ -d "$share" ] && [ ! -L "$share" ] || continue
+  here_id="$(/usr/bin/stat -f %d "$share")" || continue
+  parent_id="$(/usr/bin/stat -f %d "${share%/*}")" || continue
+  [ "$here_id" != "$parent_id" ] || continue
+  receipt="$(/usr/bin/mktemp "$share/.lumen-tools-update.XXXXXX")" || continue
+  if printf '%s\n' "$actual" > "$receipt" && /bin/chmod 644 "$receipt" &&
+     [ ! -d "$share/lumen-tools-update.txt" ] &&
+     /bin/mv -fh "$receipt" "$share/lumen-tools-update.txt"; then
+    printf 'Lumen Tools %s installed. Close the base system window in Lumen.\n' "$actual"
+    exit 0
+  fi
+  /bin/rm -f "$receipt"
+done
+fail "The tools are installed. Close and reopen the base system so Lumen can see the new version."

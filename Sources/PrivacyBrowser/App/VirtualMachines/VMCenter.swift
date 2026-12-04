@@ -677,11 +677,15 @@ final class VMCenter: ObservableObject {
             if let failure { return self.setupFailed(failure) }
             // The tools' installer says in the shared folder that it has done its work — read off
             // the main thread, as a file the guest may have made anything of (`VMShareFile`).
-            let statusURL = self.library.base.status
+            let files = self.library.base
             Task { [weak self] in
-                let read = await Task.detached(priority: .userInitiated) { VMGuestStatus.read(from: statusURL) }.value
+                let (status, updatedTools) = await Task.detached(priority: .userInitiated) {
+                    let receipt = try? VMShareFile.read(files.toolsUpdateReceipt, maximumBytes: 16).get()
+                    let updatedTools = receipt.flatMap { Int($0.trimmingCharacters(in: .newlines)) }
+                    return (VMGuestStatus.read(from: files.status), updatedTools)
+                }.value
                 guard let self, self.setupRun == run else { return }
-                self.finishBaseSetup(info, status: self.accepted(read))
+                self.finishBaseSetup(info, status: self.accepted(status), updatedTools: updatedTools)
             }
         })
         var request = VMHelperRequest(mode: .run, machineDirectory: library.baseDirectory.path,
@@ -693,25 +697,27 @@ final class VMCenter: ObservableObject {
         start(helper, request)
     }
 
-    /// After the base's window has closed: the base is set up when its installer said so.
-    private func finishBaseSetup(_ info: VMBaseInfo, status: VMGuestStatus?) {
+    /// Record setup and tools updates after the base has shut down.
+    private func finishBaseSetup(_ info: VMBaseInfo, status: VMGuestStatus?, updatedTools: Int?) {
+        var ready = info
         if let status, status.setupDone {
-            // The base is set up: the restore image has done its work, and its gigabytes go
-            // back to the disk.
-            self.removeDownloads()
-            var ready = info
+            removeDownloads()
             ready.stage = .ready
-            ready.toolsVersion = status.toolsVersion
+            ready.recordToolsVersion(status.toolsVersion)
             if let version = status.systemVersion, !version.isEmpty { ready.version = version }
             if let build = status.systemBuild, !build.isEmpty { ready.build = build }
-            do {
-                try self.library.saveBaseInfo(ready)
-            } catch {
-                self.setupError = VMProblem(errorText(error))
-            }
         }
-        self.setup = self.library.setupState()
-        self.measureDisk()
+        // The manual installer records success separately from the running guest script.
+        // The script may still report the old version until its next boot.
+        if ready.stage == .ready, updatedTools == VMGuestTools.version {
+            ready.recordToolsVersion(updatedTools)
+        }
+        if ready != info {
+            do { try library.saveBaseInfo(ready) }
+            catch { setupError = VMProblem(errorText(error)) }
+        }
+        setup = library.setupState()
+        measureDisk()
     }
 
     /// Shuts the base down (its window's own close button does the same).

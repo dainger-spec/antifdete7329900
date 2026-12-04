@@ -3913,6 +3913,18 @@
 "vm.editor.fullScreen.detail" = "Окно машины при запуске занимает весь экран этого Mac.";
 "vm.tools.old" = "В базовой системе старые инструменты Lumen";
 "vm.tools.old.detail" = "Часть настроек машин не применится. Откройте базовую систему и запустите в ней Install Lumen Tools — это займёт минуту.";
+"vm.tools.update.title" = "Обновите Lumen Tools в базовой системе";
+"vm.tools.update.version" = "Установлена версия %d · Доступна версия %d";
+"vm.tools.update.details" = "Подробнее";
+"vm.tools.update.collapse" = "Свернуть";
+"vm.tools.update.open" = "Обновить";
+"vm.tools.update.baseOpen" = "Базовая система открыта";
+"vm.tools.update.dismiss" = "Скрыть это обновление Lumen Tools";
+"vm.tools.update.step.base" = "Нажмите «Обновить», чтобы открыть базовую систему.";
+"vm.tools.update.step.finder" = "В Finder нажмите ⇧⌘G и перейдите в /var/run/lumen-tools/Lumen Tools. Откройте Update Lumen Tools.";
+"vm.tools.update.step.finish" = "Введите пароль администратора базовой системы. Когда обновление завершится, закройте окно базовой системы в Lumen.";
+"vm.tools.update.step.legacy" = "В Finder откройте My Shared Files и запустите Install Lumen Tools.";
+"vm.tools.update.step.legacyClose" = "Введите пароль администратора базовой системы и дождитесь её выключения.";
 "help.vm.know.same" = "Машины не делят ни данные, ни сеть, ни идентификаторы. Но каждая — копия одной базовой системы: не открывайте в ней сайты, иначе их cookie окажутся в каждой машине, созданной после. Для страницы две машины — два Mac одной модели; различает их то, что вы задаёте: экран, часовой пояс и язык, оформление и откуда идёт соединение.";
 
 /* Bringing back a vault that is already somewhere (RestoreFlow, RestoreModel, VaultRestore; docs/SYNC_FORMAT.md, "A Mac without a vault") */

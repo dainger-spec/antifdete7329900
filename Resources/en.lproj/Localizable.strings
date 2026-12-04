@@ -3913,6 +3913,18 @@
 "vm.editor.fullScreen.detail" = "The machine's window takes this Mac's whole screen when it starts.";
 "vm.tools.old" = "The base system has old Lumen tools";
 "vm.tools.old.detail" = "Some machine settings will not apply. Open the base system and run Install Lumen Tools in it — it takes a minute.";
+"vm.tools.update.title" = "Update Lumen Tools in the base system";
+"vm.tools.update.version" = "Installed %d · Available %d";
+"vm.tools.update.details" = "Details";
+"vm.tools.update.collapse" = "Collapse";
+"vm.tools.update.open" = "Update";
+"vm.tools.update.baseOpen" = "Base system open";
+"vm.tools.update.dismiss" = "Dismiss this Lumen Tools update";
+"vm.tools.update.step.base" = "Open the base system with Update.";
+"vm.tools.update.step.finder" = "In Finder, press ⇧⌘G and go to /var/run/lumen-tools/Lumen Tools. Open Update Lumen Tools.";
+"vm.tools.update.step.finish" = "Enter the base system’s administrator password. When the update finishes, close the base system window in Lumen.";
+"vm.tools.update.step.legacy" = "In Finder, open My Shared Files and run Install Lumen Tools.";
+"vm.tools.update.step.legacyClose" = "Enter the base system’s administrator password. Wait for the base system to shut down.";
 "help.vm.know.same" = "Machines share no data, network or identifiers. But each is a copy of one base system: do not open sites in the base, or their cookies will be in every machine made after. To a page, two machines are two Macs of one model — what differs is what you set: the screen, the time zone and language, the appearance, and where the connection comes from.";
 
 /* Bringing back a vault that is already somewhere (RestoreFlow, RestoreModel, VaultRestore; docs/SYNC_FORMAT.md, "A Mac without a vault") */

@@ -23,6 +23,20 @@ final class VMProfileTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testBaseToolsUpdateRequiresAKnownOlderVersionAndDisappearsWhenRecorded() {
+        let offered = VMGuestTools.version
+        var base = VMBaseInfo(stage: .installed, version: "26.0", build: "fixture", toolsVersion: offered - 1)
+        XCTAssertFalse(base.hasToolsUpdate)
+        base.stage = .ready
+        XCTAssertTrue(base.hasToolsUpdate)
+        base.recordToolsVersion(nil)
+        XCTAssertTrue(base.hasToolsUpdate)
+        base.recordToolsVersion(offered)
+        XCTAssertFalse(base.hasToolsUpdate)
+        base.recordToolsVersion(offered - 1)
+        XCTAssertEqual(base.toolsVersion, offered)
+    }
+
     func testANetworkCardsAddressIsItsOwnLocallyAdministeredAndUnicast() {
         var generator = SeededGenerator(state: 3)
         let addresses = (0..<200).map { _ in VMProfile.randomMACAddress(using: &generator) }
