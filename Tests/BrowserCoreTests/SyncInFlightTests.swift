@@ -371,10 +371,11 @@ final class SyncFolderProcessTests: XCTestCase {
                            Bundle(for: Self.self).bundlePath]
         child.environment = env.merging(["LUMEN_FOLDER_RACE_FIXTURE": folder.path]) { _, new in new }
         child.standardOutput = FileHandle.nullDevice
+        let exited = XCTestExpectation(description: "The child tester exited")
+        child.terminationHandler = { _ in exited.fulfill() }
         try child.run()
         defer {
-            if child.isRunning { child.terminate() }
-            child.waitUntilExit()
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
             try? FileManager.default.removeItem(at: folder)
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
@@ -391,7 +392,8 @@ final class SyncFolderProcessTests: XCTestCase {
             XCTAssertEqual(name, key)
             XCTAssertEqual(revision, 1)
         }
-        child.waitUntilExit()
+        await fulfillment(of: [exited], timeout: 10)
+        guard !child.isRunning else { return }
         XCTAssertEqual(child.terminationStatus, 0)
         let bytes = try await client.fetch(objectID: key)
         XCTAssertEqual(bytes, Data([1]))
