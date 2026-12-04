@@ -181,6 +181,8 @@ final class VMCenter: ObservableObject {
     private let onError: (String) -> Void
     private let shutdownWait = VMShutdownWait()
     private var closingLibrary = false
+    /// Keep preflight work by launch identity so an old cancellation cannot affect a retry.
+    private var startupChecks: [UUID: Task<Void, Never>] = [:]
     private var helpers: [UUID: VMHelperProcess] = [:] {
         didSet { if !hasRunning { shutdownWait.finished() } }
     }
@@ -990,7 +992,8 @@ final class VMCenter: ObservableObject {
             // from starting: it keeps the time zone and language it had, and the row says so.
             let attempt = Running(phase: .checkingProxy, udp: .direct)
             running[id] = attempt
-            Task { [weak self] in
+            startupChecks[attempt.launchID] = Task { [weak self] in
+                defer { self?.startupChecks.removeValue(forKey: attempt.launchID) }
                 guard self?.checkedProfile(id, attempt: attempt, proxy: nil) != nil else { return }
                 let userAgent = ProfileConfiguration().userAgent(hostSafariVersion: HostSafari.version)
                 let exit = ProxyChecker.result(of: await ProxyGeoLookup.lookUp(proxy: nil, userAgent: userAgent,
@@ -1029,7 +1032,8 @@ final class VMCenter: ObservableObject {
         }
         let attempt = Running(phase: .checkingProxy)
         running[id] = attempt
-        Task { [weak self] in
+        startupChecks[attempt.launchID] = Task { [weak self] in
+            defer { self?.startupChecks.removeValue(forKey: attempt.launchID) }
             guard self?.checkedProfile(id, attempt: attempt, proxy: proxy) != nil else { return }
             var transport = proxy
             // A share link's machine goes through a relay of its own for as long as it runs
@@ -1323,6 +1327,7 @@ final class VMCenter: ObservableObject {
         running[id]?.phase = .stopping
         if state.phase == .checkingProxy {
             running[id] = nil
+            startupChecks.removeValue(forKey: state.launchID)?.cancel()
             XrayRelays.shared.stop(owner: state.launchID)
             return
         }
