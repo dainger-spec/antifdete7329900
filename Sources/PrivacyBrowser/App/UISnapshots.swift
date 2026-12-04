@@ -76,17 +76,17 @@ enum UISnapshots {
             return 1
         }
         var problems = 0
-        for expanded in [false, true] {
-            let state = expanded ? "expanded" : "collapsed"
+        let states: [(name: String, expanded: Bool?)] = [("hidden", nil), ("collapsed", false), ("expanded", true)]
+        for (state, expanded) in states {
             let shot = Shot(name: "vm-tools-update-\(state)", size: CGSize(width: 1080, height: 660), edges: true) {
-                VStack(spacing: 0) {
+                VMToolsUpdateLayout {
                     ProfilesPreview(rows: Array(sampleRows().prefix(6)), virtualMachines: AnyView(EmptyView()))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped()
-                    VMToolsUpdateCard(installedVersion: VMGuestTools.version - 1, expanded: expanded,
-                                      baseOpen: false, canOpen: true, details: {}, update: {}, dismiss: {})
+                } notice: {
+                    if let expanded {
+                        VMToolsUpdateCard(installedVersion: VMGuestTools.version - 1, expanded: expanded,
+                                          baseOpen: false, canOpen: true, details: {}, update: {}, dismiss: {})
+                    }
                 }
-                .background(Theme.backdrop)
             }
             problems += await shot.capture(into: folder)
         }

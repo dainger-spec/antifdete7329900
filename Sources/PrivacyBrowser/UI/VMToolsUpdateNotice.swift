@@ -1,6 +1,22 @@
 import BrowserCore
 import SwiftUI
 
+struct VMToolsUpdateLayout<Screen: View, Notice: View>: View {
+    @ViewBuilder var screen: Screen
+    @ViewBuilder var notice: Notice
+
+    var body: some View {
+        VStack(spacing: 0) {
+            screen
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+            notice
+        }
+        .background(Theme.backdrop)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+}
+
 struct VMToolsUpdateNotice: View {
     @ObservedObject var center: VMCenter
     @ObservedObject var license: LicenseModel
