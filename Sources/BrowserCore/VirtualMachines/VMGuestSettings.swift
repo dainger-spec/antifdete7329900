@@ -179,6 +179,21 @@ public struct VMGuestSettings: Equatable, Sendable {
         return TimeZone(identifier: text) != nil
     }
 
+    /// macOS may supply a fixed-offset identifier instead of a zoneinfo name.
+    /// The guest needs a zoneinfo entry. Never guess a city (or its DST rules).
+    public static func automaticTimeZone(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("GMT+") || raw.hasPrefix("GMT-") || raw.hasPrefix("UTC+") || raw.hasPrefix("UTC-") {
+            guard raw.range(of: #"^(GMT|UTC)[+-]([0-9]{1,2}|[0-9]{4}|[0-9]{2}:[0-9]{2})$"#, options: .regularExpression) != nil,
+                  let seconds = TimeZone(identifier: raw)?.secondsFromGMT(),
+                  seconds % 3600 == 0 else { return nil }
+            let hours = seconds / 3600
+            let name = hours == 0 ? "Etc/UTC" : "Etc/GMT" + (hours > 0 ? "-" : "+") + String(abs(hours))
+            return isTimeZone(name) ? name : nil
+        }
+        return isTimeZone(raw) ? raw : nil
+    }
+
     /// "de-DE" → "de_DE"; "en" → "en"; a script tag is left out ("zh-Hant-TW" → "zh_TW"). With a
     /// region of the person's own it stands in the language's place: "en-US" in "DE" → "en_DE".
     public static func locale(for language: String, region: String? = nil) -> String {

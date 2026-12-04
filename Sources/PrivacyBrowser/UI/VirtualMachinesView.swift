@@ -1144,7 +1144,7 @@ struct VMEditorView: View {
         }
         _proxyChoice = State(initialValue: choice)
         _followsProxy = State(initialValue: profile.localeFollowsProxy)
-        _timeZone = State(initialValue: profile.timeZoneIdentifier ?? TimeZone.current.identifier)
+        _timeZone = State(initialValue: VMGuestSettings.automaticTimeZone(profile.timeZoneIdentifier) ?? VMGuestSettings.automaticTimeZone(TimeZone.current.identifier) ?? "")
         _language = State(initialValue: profile.language ?? "")
         _displayID = State(initialValue: profile.displayID)
         _memoryGB = State(initialValue: profile.memoryGB)
@@ -1456,7 +1456,7 @@ struct VMEditorView: View {
             EditorField(L("editor.tz")) {
                 EditorChoice(label: L("editor.tz"), selection: $timeZone,
                              symbol: { _ in "clock" },
-                             options: ProfileEditorForm.timeZones.map { ($0, $0) })
+                             options: [("", L("vm.editor.asBase"))] + Set(ProfileEditorForm.timeZones + (timeZone.isEmpty ? [] : [timeZone])).sorted().map { ($0, $0) })
             }
             EditorField(L("editor.language")) {
                 EditorChoice(label: L("editor.language"), selection: $language,
@@ -1776,17 +1776,17 @@ struct VMEditorView: View {
         profile.localeFollowsProxy = !byHand
         profile.localeFollowsConnection = profile.proxy == nil && !byHand && directLocale == "connection"
         if byHand {
-            profile.timeZoneIdentifier = timeZone
+            profile.timeZoneIdentifier = timeZone.isEmpty ? nil : timeZone
             profile.language = language.isEmpty ? nil : language
         } else if profile.proxy != nil {
             // What the list's last check found, until the check at the machine's start.
             profile = profile.followingProxy(check: lastCheck)
         } else if profile.localeFollowsConnection {
             // Found when the machine starts; until then what it had, or this Mac's time zone.
-            if profile.timeZoneIdentifier == nil { profile.timeZoneIdentifier = TimeZone.current.identifier }
+            profile.timeZoneIdentifier = VMGuestSettings.automaticTimeZone(profile.timeZoneIdentifier) ?? VMGuestSettings.automaticTimeZone(TimeZone.current.identifier)
         } else {
             // This Mac's connection: sites see this Mac's address, and this Mac's time zone.
-            profile.timeZoneIdentifier = TimeZone.current.identifier
+            profile.timeZoneIdentifier = VMGuestSettings.automaticTimeZone(TimeZone.current.identifier)
             profile.language = nil
         }
         // A region of the person's own goes with a language of their own.

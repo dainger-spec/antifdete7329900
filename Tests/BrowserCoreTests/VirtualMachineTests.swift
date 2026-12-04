@@ -307,6 +307,18 @@ final class VMRequirementsTests: XCTestCase {
 }
 
 final class VMGuestSettingsTests: XCTestCase {
+    func testDirectMachineAcceptsSystemTimeZoneOrKeepsGuestClock() throws {
+        for (raw, expected) in [("Europe/Moscow", "Europe/Moscow"), ("GMT+03:00", "Etc/GMT-3"),
+                                ("GMT-0500", "Etc/GMT+5"), ("GMT+05:30", nil), ("unknown zone", nil),
+                                ("../../etc/localtime", nil)] {
+            let resolved = VMGuestSettings.automaticTimeZone(raw)
+            XCTAssertEqual(resolved, expected)
+            var list = VMProfiles()
+            try list.save(VMProfile(name: "Direct", timeZoneIdentifier: resolved))
+            XCTAssertEqual(VMGuestSettings(profile: list.profiles[0]).timeZone, expected)
+        }
+    }
+
     func testTheGuestIsGivenOnlyWhatItMayBeGiven() {
         let settings = VMGuestSettings(timeZone: "Europe/Berlin", language: "de-DE", hostName: "MacBook Air; rm -rf /", startURL: nil)
         XCTAssertEqual(settings.hostName, "MacBookAirrm-rf")
