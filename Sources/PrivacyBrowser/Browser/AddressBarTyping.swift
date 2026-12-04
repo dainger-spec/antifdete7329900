@@ -111,6 +111,10 @@ enum AddressBarTyping {
         }
         let notices = SafariChrome.noticesPresented
         for search in [true, false] {
+            if !search {
+                // The next Return must recover even after the previous search has expired.
+                try? await Task.sleep(for: .seconds(AddressBarCommit.freshness + 0.1))
+            }
             let url = search ? base.appendingPathComponent("search").appending(queryItems: [.init(name: "q", value: "cold")])
                              : base.appendingPathComponent("lumen-cold-address")
             let text = search ? "cold" : url.absoluteString

@@ -438,9 +438,12 @@ enum AddressBarCommit {
                   let window = intent.window, window.attachedSheet == nil else { return }
             guard !intent.editedAfterSubmit else { return }
             if let editor = addressBarEditor(in: window) {
-                // Safari restores the old address to the field when an earlier navigation fails.
-                // A new edit belongs to the user and cancels the retry even during such a rollback.
-                if editor.hasMarkedText() || (editor.string != intent.typed && intent.previousNavigationURLs.isEmpty) { return }
+                // Safari can put the tab's last committed address back into the field
+                // after Return, even when the previous intent has expired. A newer
+                // user edit was already checked above.
+                let restoredAddress = WebAddress.isSameDocument(AddressBarIntent.website(typed: editor.string), intent.pageURL)
+                if editor.hasMarkedText() ||
+                    (editor.string != intent.typed && !restoredAddress && intent.previousNavigationURLs.isEmpty) { return }
             }
         }
         intent.settled = true
