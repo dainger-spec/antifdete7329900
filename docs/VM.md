@@ -390,6 +390,8 @@ machine with "Screen off while hidden" (tools 14) — `lumen-screen-sleep`, whic
 while the machine's window has been out of sight for a while: the display is put to sleep while
 it is there and woken once it is gone, and `LUMEN_SCREEN_SLEEP` says what came of it ("How smooth
 a machine is" below). On a normal cold start an older helper picks up the new version automatically.
+If the base system reports older Lumen Tools, a reminder in the Profiles window links to the instructions and opens the base. For tools 7 and later, Finder can open the read-only folder at `/var/run/lumen-tools/Lumen Tools` and run **Update Lumen Tools**. The updater records the installed version separately from the running daemon. Lumen reads it after the base shuts down and clears the reminder for the current tools.
+
 If guest macOS denies the background helper access to the tools volume, the machine can still
 start with its previous version. Lumen shows that version is pending once the guest reports it
 for the current settings. With tools 7 or later, open Terminal inside the guest and run
