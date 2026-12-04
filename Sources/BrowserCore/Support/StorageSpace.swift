@@ -14,13 +14,14 @@ public enum StorageSpace {
            let code = Int32(detail[suffix.upperBound...]), code == ENOSPC || code == EDQUOT {
             return true
         }
-        var current: NSError? = error as NSError
+        var current: Error? = error
         // A third-party NSError can have a cyclic chain of underlying errors.
         for _ in 0..<8 {
-            guard let item = current else { break }
+            guard let error = current else { break }
+            let item = error as NSError
             if item.domain == NSPOSIXErrorDomain && (item.code == Int(ENOSPC) || item.code == Int(EDQUOT)) { return true }
             if item.domain == NSCocoaErrorDomain && item.code == NSFileWriteOutOfSpaceError { return true }
-            current = item.userInfo[NSUnderlyingErrorKey] as? NSError
+            current = item.userInfo[NSUnderlyingErrorKey] as? Error
         }
         return false
     }
