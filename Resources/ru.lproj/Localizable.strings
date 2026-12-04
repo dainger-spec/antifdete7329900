@@ -3313,10 +3313,11 @@
 "vm.budget.measuring" = "Проверяем место на диске…";
 "vm.tools.title" = "Lumen Tools";
 "vm.tools.installed" = "Установлено";
-"vm.tools.last" = "По данным ВМ";
+"vm.tools.last" = "Последний ответ";
 "vm.tools.running" = "Запущено";
 "vm.tools.available" = "Доступно";
 "vm.tools.checking" = "Проверяем версию внутри машины…";
+"vm.tools.delayed" = "Ждём свежие данные о версии Lumen Tools. Войдите в macOS внутри машины. Если данные не появятся, сохраните документы и перезапустите машину.";
 "vm.tools.unknown" = "Версия появится после запуска машины.";
 "vm.tools.updateButton" = "Обновить Lumen Tools";
 "vm.tools.guideHint" = "Инструкция по установке через Finder откроется в окне машины.";

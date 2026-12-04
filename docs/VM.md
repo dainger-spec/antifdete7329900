@@ -382,6 +382,9 @@ later looks. `LUMEN_APPLIED_REVISION` is written after Safari was opened, as bef
 window keeps its screen behind a cover until then ("The start's cover" below). An older guest reports the steps its running helper supports.
 The inspector shows the last reported version while the machine is off or starting.
 During a run Lumen checks the status and installation receipt every two seconds.
+After 90 seconds without a valid version, the inspector offers a confirmed restart
+and keeps checking. A fresh report restores the normal controls automatically.
+Only a resumed machine can reuse a report from before this launch.
 
 Afterwards it waits for Lumen's word (every two seconds): the request to shut down, and — for a
 machine with "Screen off while hidden" (tools 14) — `lumen-screen-sleep`, which the helper leaves

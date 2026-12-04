@@ -227,6 +227,20 @@ public struct VMGuestSettings: Equatable, Sendable {
 /// settings it has applied. Read tolerantly: unknown keys are ignored, a value is only ever shown
 /// or compared.
 public struct VMGuestStatus: Equatable, Sendable {
+    /// A resumed guest keeps its previous boot. A cold boot must publish a new report.
+    public enum ReportState: Equatable, Sendable {
+        case waiting, delayed, current
+
+        public static func resolve(_ report: VMGuestStatus?, written: Date?, startedAnew: Date?,
+                                   waitingFor: Duration) -> Self {
+            if let version = report?.toolsVersion, version > 0,
+               let written, startedAnew.map({ written >= $0 }) ?? true {
+                return .current
+            }
+            return waitingFor >= .seconds(90) ? .delayed : .waiting
+        }
+    }
+
     public var filesReady: Bool
     public var toolsVersion: Int?
     /// A newer script can be on disk while the previous daemon still runs.

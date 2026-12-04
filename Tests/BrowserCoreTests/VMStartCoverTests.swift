@@ -20,6 +20,27 @@ final class VMStartCoverTests: XCTestCase {
 
     // MARK: - What the guest says
 
+    func testMissingOrInvalidToolsReportTimesOutAndRecovers() {
+        typealias Report = VMGuestStatus.ReportState
+        let valid = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=22\n")
+        XCTAssertEqual(Report.resolve(nil, written: nil, startedAnew: start, waitingFor: .seconds(89)), .waiting)
+        XCTAssertEqual(Report.resolve(nil, written: nil, startedAnew: start, waitingFor: .seconds(90)), .delayed)
+        for value in ["", "0", "-1", "invalid"] {
+            let bad = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=\(value)\nLUMEN_TOOLS_INSTALLED=22\n")
+            XCTAssertEqual(Report.resolve(bad, written: start, startedAnew: start, waitingFor: .seconds(100)), .delayed)
+        }
+        XCTAssertEqual(Report.resolve(valid, written: start, startedAnew: start, waitingFor: .seconds(100)), .current)
+    }
+
+    func testOnlyAResumedMachineCanReuseTheLastBootReport() {
+        let previous = start.addingTimeInterval(-1)
+        let valid = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=20\n")
+        XCTAssertEqual(VMGuestStatus.ReportState.resolve(valid, written: previous, startedAnew: start,
+                                                         waitingFor: .seconds(120)), .delayed)
+        XCTAssertEqual(VMGuestStatus.ReportState.resolve(valid, written: previous, startedAnew: nil,
+                                                         waitingFor: .zero), .current)
+    }
+
     func testTheStepAndTheReadySettingsAreRead() {
         let said = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=13\nLUMEN_STAGE=wallpaper\nLUMEN_READY_REVISION=9f3a2b1c\nLUMEN_SETUP_DONE=1\n")
         XCTAssertEqual(said.toolsVersion, 13)

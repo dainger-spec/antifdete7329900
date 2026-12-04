@@ -161,13 +161,18 @@ struct VMToolsStatusView: View {
                 inspectorFact(L(current ? "vm.tools.installed" : "vm.tools.last"), String(installed))
             }
             if running && !current {
-                Text(L("vm.tools.checking"))
+                if state?.reportState == .delayed {
+                    Text(L("vm.tools.delayed"))
+                    restartButton
+                } else {
+                    Text(L("vm.tools.checking"))
+                }
             }
             if current, guest?.toolsRestartPending == true, let active = guest?.toolsVersion {
                 inspectorFact(L("vm.tools.running"), String(active))
                 Text(L("vm.tools.restartPending"))
                 restartButton
-            } else if let installed, installed < VMGuestTools.version {
+            } else if let installed, installed < VMGuestTools.version, !running || current || state?.reportState == .delayed {
                 inspectorFact(L("vm.tools.available"), String(VMGuestTools.version))
                 let needsBoot = current && state?.woke == true && installed < VMGuestTools.checksOnWakeFrom
                 let supportsInstaller = installed >= VMGuestTools.readOnlyToolsFrom

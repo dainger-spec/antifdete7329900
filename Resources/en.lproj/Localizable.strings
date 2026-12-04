@@ -3317,6 +3317,7 @@
 "vm.tools.running" = "Running";
 "vm.tools.available" = "Available";
 "vm.tools.checking" = "Checking the version inside the machine…";
+"vm.tools.delayed" = "Waiting for the machine to report its Lumen Tools version. Sign in to macOS inside the machine. If the version still does not appear, save your work and restart the machine.";
 "vm.tools.unknown" = "The version will appear after the machine starts.";
 "vm.tools.updateButton" = "Update Lumen Tools";
 "vm.tools.guideHint" = "Click Update Lumen Tools for Finder instructions in the machine window.";

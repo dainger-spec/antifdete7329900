@@ -221,6 +221,21 @@ extension SettingsFlowCheck {
         }
         try await boot(first, resume: false)
         try await measure(first, "first")
+        // Only the disposable profile created above is affected. An incomplete
+        // report must not erase the last known version or stay marked current.
+        // Ask the guest to publish the replacement itself, without a restart.
+        if let version = center.guests[first.id]?.toolsVersion, version >= VMGuestTools.checksOnWakeFrom {
+            let files = center.library.machine(for: first.id)
+            try VMShareFile.write(Data(), to: files.status, stagingIn: files.directory)
+            try await wait("incomplete report") { center.running[first.id]?.reportState == .waiting }
+            try require(center.guests[first.id]?.toolsVersion == version, "Lost the last known tools version")
+            try VMShareFile.write(Data(), to: files.share.appendingPathComponent("lumen-check-tools"),
+                                  stagingIn: files.directory)
+            try await wait("guest report recovery") {
+                center.running[first.id]?.hasCurrentReport == true && center.guests[first.id]?.toolsVersion == version
+            }
+            print("Guest report recovered without restarting")
+        }
         try await boot(second, resume: false)
         try await measure(second, "second")
         try await measure(first, "back")

@@ -106,7 +106,8 @@ final class VMCenter: ObservableObject {
         var viaSystemProxy = false
         /// It was woken from a saved state at this start: it is as it was closed.
         var woke = false
-        var hasCurrentReport = false
+        var reportState: VMGuestStatus.ReportState = .waiting
+        var hasCurrentReport: Bool { reportState == .current }
         var requestedToolsUpdate = false
         var restartForTools = false
         /// Its macOS is being shut down (`shutDown`), not put to sleep.
@@ -1479,23 +1480,39 @@ final class VMCenter: ObservableObject {
         Task { [weak self] in
             // Read serially for the lifetime of this launch. The installer can finish
             // at any time, even when the machine has been awake for hours.
+            var waitingSince = ContinuousClock.now
+            var lastRefusal: VMShareFile.Refusal?
             repeat {
                 let (read, written) = await Task.detached(priority: .utility) {
                     let written = (try? FileManager.default.attributesOfItem(atPath: files.status.path))?[.modificationDate] as? Date
                     return (VMGuestStatus.readMachine(files), written)
                 }.value
                 guard let self, self.running[id]?.launchID == launchID, let profile = self.list.profile(id) else { return }
-                if let status = self.accepted(read) {
+                let status: VMGuestStatus?
+                switch read {
+                case .success(let report):
+                    lastRefusal = nil
+                    status = report
+                case .failure(let refusal):
+                    if refusal != lastRefusal { _ = self.accepted(read) }
+                    lastRefusal = refusal
+                    status = nil
+                }
+                let reportState = VMGuestStatus.ReportState.resolve(
+                    status, written: written, startedAnew: self.startedAnew[id],
+                    waitingFor: waitingSince.duration(to: .now))
+                if reportState == .current { waitingSince = .now }
+                if let state = self.running[id], state.reportState != reportState {
+                    self.running[id]?.reportState = reportState
+                }
+                // Preserve the last known version if the report disappears or is incomplete.
+                if let status, (status.toolsVersion ?? 0) > 0 {
                     let current = self.currentStatus(status, of: profile, written: written)
                     if self.guests[id] != current {
                         self.guests[id] = current
                         if (current.installedToolsVersion ?? 0) >= VMGuestTools.version {
                             self.helpers[id]?.send(.toolsGuide(false))
                         }
-                    }
-                    if let state = self.running[id], !state.hasCurrentReport,
-                       state.woke || (written ?? .distantPast) >= state.startedAt {
-                        self.running[id]?.hasCurrentReport = true
                     }
                     if self.running[id]?.requestedToolsUpdate == true, self.running[id]?.hasCurrentReport == true {
                         self.running[id]?.requestedToolsUpdate = false
