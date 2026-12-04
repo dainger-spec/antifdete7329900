@@ -3922,7 +3922,7 @@
 "vm.tools.update.dismiss" = "Dismiss this Lumen Tools update";
 "vm.tools.update.step.base" = "Open the base system with Update.";
 "vm.tools.update.step.finder" = "In Finder, press ⇧⌘G and go to /var/run/lumen-tools/Lumen Tools. Open Update Lumen Tools.";
-"vm.tools.update.step.finish" = "Enter the base system’s administrator password. When the update finishes, close the base system window in Lumen.";
+"vm.tools.update.step.finish" = "If macOS asks, allow Terminal to access the network volume. Enter the base system’s administrator password and close the base system window in Lumen when the update finishes.";
 "vm.tools.update.step.legacy" = "In Finder, open My Shared Files and run Install Lumen Tools.";
 "vm.tools.update.step.legacyClose" = "Enter the base system’s administrator password. Wait for the base system to shut down.";
 "help.vm.know.same" = "Machines share no data, network or identifiers. But each is a copy of one base system: do not open sites in the base, or their cookies will be in every machine made after. To a page, two machines are two Macs of one model — what differs is what you set: the screen, the time zone and language, the appearance, and where the connection comes from.";
