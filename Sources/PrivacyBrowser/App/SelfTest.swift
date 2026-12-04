@@ -51,10 +51,11 @@ final class SelfTest {
         // A hung check must not hold CI; what had been checked by then is still counted. The whole
         // run took 538–596 s on macOS 27.0.1's runner (full runs 3 to 5) and was cut at 600 s in
         // run 6, its last ~25 checks never made: 900 s; 1080 s since the languages-per-profile
-        // group (six launches of a profile's own process, about three minutes); 1200 s since cookie
-        // recovery (eight launches here, three of a profile's own process, and two of it killed).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1200) {
-            print("SELFTEST TIMEOUT after 1200 s")
+        // group (six launches of a profile's own process, about three minutes). The release's
+        // real Safari, vault and VM scenarios have since grown beyond the 1200-second limit.
+        let timeout = 1800
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeout)) {
+            print("SELFTEST TIMEOUT after \(timeout) s")
             MainActor.assumeIsolated { _ = test.finish(timedOut: true) }
             exit(3)
         }
@@ -498,10 +499,7 @@ final class SelfTest {
         await group("VM cancelled launch") { try await cancelledVMStart() }
         await group("VM restart protection") {
             let name = "VM restart: failed checks keep the saved state and a replacement needs fresh confirmation"
-            guard VMCenter.availability == .available else {
-                skip(name, "needs the VM helper on a physical Apple Silicon Mac", .machine)
-                return
-            }
+            guard vmTestAvailable(name) else { return }
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-restart-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
@@ -533,10 +531,7 @@ final class SelfTest {
         }
         await group("VM ownership") {
             let name = "VM ownership: a refused launch and removal preserve the other process's files and profile"
-            guard VMCenter.availability == .available else {
-                skip(name, "needs a VM-enabled build on a physical Apple Silicon Mac", .machine)
-                return
-            }
+            guard vmTestAvailable(name) else { return }
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-owner-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             let vault = try MasterVault.create(in: root, password: "self-test", iterations: 10_000)
@@ -588,14 +583,23 @@ final class SelfTest {
         await group("forced seal") { try await forcedSealAtQuit(repository) }
     }
 
-    /// One group of checks: an error it throws, which none of its checks expected, fails the group
-    /// by name with the error, and the self-test goes on. With `PB_SELFTEST_ONLY` set (group names,
-    /// comma-separated), only those groups run: a measurement of one (scripts/aia_variants.py).
+    private func vmTestAvailable(_ name: String) -> Bool {
+        switch VMCenter.availability {
+        case .available:
+            return true
+        case .notInThisBuild, .sandboxed:
+            skip(name, "the VM helper is not shipped in this build", .build)
+        case .notAppleSilicon, .insideVirtualMachine:
+            skip(name, "needs a physical Apple Silicon Mac")
+        }
+        return false
+    }
+
     private func cancelledVMStart() async throws {
         let name = "VM startup: Stop cancels the lookup and an immediate retry keeps its own connection"
-        guard VMCenter.availability == .available,
-              let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
-            skip(name, "needs the VM helper and local test proxy", .machine)
+        guard vmTestAvailable(name) else { return }
+        guard let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
+            skip(name, "the local self-test proxy is not running")
             return
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-vm-cancel-" + UUID().uuidString)
@@ -653,6 +657,9 @@ final class SelfTest {
         }
     }
 
+    /// One group of checks: an error it throws, which none of its checks expected, fails the group
+    /// by name with the error, and the self-test goes on. With `PB_SELFTEST_ONLY` set (group names,
+    /// comma-separated), only those groups run: a measurement of one (scripts/aia_variants.py).
     private func group(_ name: String, _ body: () async throws -> Void) async {
         if var filter = remainingGroupFilter {
             // Some group names themselves contain commas. Match the full name at its boundaries.
@@ -6637,11 +6644,11 @@ final class SelfTest {
             return look ?? WindowLook(action: "\(action)", detail: "no answer")
         }
         /// What the window holds, asked until it holds `wanted` or `seconds` have passed.
-        func window(holding wanted: [String], within seconds: Int) async -> WindowLook {
-            var seen = await ask(.describe)
+        func window(holding wanted: [String], within seconds: Int, action: WindowProbeAction = .describe) async -> WindowLook {
+            var seen = await ask(action)
             for _ in 0..<seconds where seen.urls != wanted {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                seen = await ask(.describe)
+                seen = await ask(action)
             }
             return seen
         }
@@ -6761,9 +6768,10 @@ final class SelfTest {
         let background = await waitUntil(timeout: 4) { child?.isHidden == true && child?.isActive == false }
         _ = child?.unhide()
         if exited == nil { try await manager.launch(profile.id) }
-        let afterSwitch = await ask(.describe)
-        check(focusName, active && background && exited == nil && afterSwitch.urls == both,
-              "focused \(active), switched \(background), exit \(String(describing: exited)), \(said(afterSwitch))")
+        let afterSwitch = await window(holding: both, within: 3, action: .describeBrowser)
+        check(focusName, active && background && exited == nil && afterSwitch.found
+              && afterSwitch.urls == both && afterSwitch.selected == before.selected,
+              "focused \(active), switched \(background), exit \(String(describing: exited)), \(said(afterSwitch)), \(afterSwitch.detail)")
 
         let pending = await ask(.delayedConnectionRefresh(afterHeaders: true, leaveOpen: true, run: run))
         try? await manager.stop(profile.id)

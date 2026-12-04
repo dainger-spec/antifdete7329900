@@ -975,21 +975,40 @@ enum SafariTabs {
     }
 
     private static func submit(_ entry: PendingPage, tracking loading: NSHashTable<WKWebView>) {
-        guard let item = entry.item, let window = item.tabView?.window, isOpen(window) else { return }
-        // Safari can still be loading its own Favorites page. Only a real navigation
-        // or an address the person entered takes precedence over the saved address.
-        guard AddressBarCommit.current?.initialTabID != ObjectIdentifier(item),
-              statedAddress(of: item).map(OpenTabs.isRestorable) != true else { return }
+        guard let item = entry.item, let window = item.tabView?.window, isOpen(window),
+              canLoadRestoredAddress(entry, in: item) else { return }
         if let page = openingPage(in: window, tab: item) {
             guard page.url.map(OpenTabs.isRestorable) != true else { return }
-            if page.load(URLRequest(url: entry.address)) != nil {
-                loading.add(page)
-                return
+            if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
+            else { _ = SafariChrome.load(entry.address, in: item) }
+        } else {
+            _ = SafariChrome.load(entry.address, in: item)
+        }
+
+        // Safari can accept a request just before replacing the selected tab's
+        // provisional start page. Give the original item a chance to take its
+        // address once its profile web view is attached, without moving focus.
+        Task { @MainActor [weak item, weak window] in
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled, !isLeaving, let item, let window, item.tabView?.window === window,
+                      isOpen(window), canLoadRestoredAddress(entry, in: item) else { return }
+                guard let page = openingPage(in: window, tab: item) else { continue }
+                if page.url.map(OpenTabs.isRestorable) == true ||
+                    (page.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) == true { return }
+                if page.isLoading { continue }
+                if !entry.selected && loading.allObjects.lazy.filter({ $0.isLoading }).prefix(3).count >= 3 { continue }
+                if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
             }
         }
-        if !SafariChrome.load(entry.address, in: item) {
-            log.error("Safari could not start a restored page. Keeping its address for the next launch.")
-        }
+    }
+
+    private static func canLoadRestoredAddress(_ entry: PendingPage, in item: NSTabViewItem) -> Bool {
+        guard restoringAddresses.object(forKey: item) as URL? == entry.address,
+              AddressBarCommit.current?.initialTabID != ObjectIdentifier(item) else { return false }
+        // The item can already report the saved address while its page is still blank.
+        let stated = statedAddress(of: item)
+        return stated == entry.address || stated.map(OpenTabs.isRestorable) != true
     }
 
     /// Opens what the profile left open, after its first window came up on the first of its

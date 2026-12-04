@@ -12,6 +12,7 @@ import WebKit
 /// and ended with Return. Sent by the self-test only, never by the app.
 enum WindowProbeAction: Codable, Equatable {
     case describe
+    case describeBrowser
     #if DEBUG
     /// Observe restoration without activating the window. Optionally select or close a test tab.
     case clickFixtureClose(shortRead: Bool)
@@ -365,7 +366,12 @@ enum WindowProbe {
     static func perform(_ action: WindowProbeAction, session: BrowserSession?) async -> WindowLook {
         var look = WindowLook()
         let controller = session?.windowControllers.first { $0.window?.isVisible == true }
-        let window = controller?.window ?? NSApp.windows.first { $0.isVisible && $0.canBecomeKey && !($0 is NSPanel) }
+        let window: NSWindow?
+        if case .describeBrowser = action, SafariChromeHost.isHosting {
+            window = session?.projectWindow.flatMap { $0.isVisible ? $0 : nil }
+        } else {
+            window = controller?.window ?? NSApp.windows.first { $0.isVisible && $0.canBecomeKey && !($0 is NSPanel) }
+        }
         switch action {
         #if DEBUG
         case .tabLayout, .restoreInput, .checkFocus: break
@@ -485,7 +491,7 @@ enum WindowProbe {
         case .safariPreferences:
             look.action = "Safari Settings"
             if let window { (look.found, look.detail) = await checkPreferences(from: window, session: session) }
-        case .describe:
+        case .describe, .describeBrowser:
             look.action = "describe"
             look.found = window != nil
             look.hasAttachedSheet = NSApp.windows.contains { $0.attachedSheet != nil }
@@ -786,7 +792,9 @@ enum WindowProbe {
                   let content = SafariProfileMarker.connectionPanelContent(of: window), let panel = content.window else { return false }
             try? await Task.sleep(for: .milliseconds(180))
             content.layoutSubtreeIfNeeded()
-            // The 28-point button is at the trailing edge of the panel's header, inside its 16-point padding.
+            if let control = element("LumenRefreshConnection", in: panel), press(control) { return true }
+            // The SwiftUI accessibility node is not exposed on every macOS. The
+            // 28-point button is at the trailing edge of the panel's header.
             let y = content.isFlipped ? content.bounds.minY + 38 : content.bounds.maxY - 38
             let point = content.convert(NSPoint(x: content.bounds.maxX - 30, y: y), to: nil)
             for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
