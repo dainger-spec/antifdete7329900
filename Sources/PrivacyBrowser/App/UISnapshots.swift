@@ -91,9 +91,14 @@ enum UISnapshots {
             problems += await shot.capture(into: folder)
         }
         let current = VMGuestTools.version
-        for (name, active, installed) in [("older", 20, 20), ("restart", 20, current), ("current", current, current), ("delayed", 20, 20)] {
+        let machineStates: [(String, Int, Int, VMGuestStatus.ReportState?)] = [
+            ("older", 20, 20, .current), ("restart", 20, current, .current),
+            ("current", current, current, .current), ("delayed", 20, 20, .delayed),
+            ("checking", 20, 20, .waiting), ("stopped", 20, 20, nil)
+        ]
+        for (name, active, installed, report) in machineStates {
             let guest = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=\(active)\nLUMEN_TOOLS_INSTALLED=\(installed)\n")
-            let state = VMCenter.Running(phase: .running, reportState: name == "delayed" ? .delayed : .current)
+            let state = report.map { VMCenter.Running(phase: .running, reportState: $0) }
             problems += await Shot(name: "vm-tools-machine-\(name)", size: CGSize(width: ProfilesScreen.inspectorWidth, height: 330), titled: false) {
                 VMToolsStatusView(guest: guest, state: state,
                                   allowed: true, canStart: true, update: {}, restart: {})

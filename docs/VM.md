@@ -380,10 +380,12 @@ and the four seconds the desktop is given — it names them (`LUMEN_READY_REVISI
 `LUMEN_REVISION`), **before** it opens Safari, which then starts in them; not after the picture's
 later looks. `LUMEN_APPLIED_REVISION` is written after Safari was opened, as before. The machine's
 window keeps its screen behind a cover until then ("The start's cover" below). An older guest reports the steps its running helper supports.
-The inspector shows the last reported version while the machine is off or starting.
+The inspector shows the last reported version while the machine is off.
+During startup it waits for the guest before suggesting an update.
 During a run Lumen checks the status and installation receipt every two seconds.
 After 90 seconds without a valid version, the inspector offers a confirmed restart
-and keeps checking. A fresh report restores the normal controls automatically.
+and keeps checking. Hover over the waiting message to see the last known version.
+A fresh report restores the normal controls automatically.
 Only a resumed machine can reuse a report from before this launch.
 
 Afterwards it waits for Lumen's word (every two seconds): the request to shut down, and — for a
@@ -400,7 +402,7 @@ session it installs on disk and the inspector offers a confirmed full restart, p
 the open session until the user chooses to restart.
 
 Tools 7–21 can miss the update when guest macOS denies background reads on the tools volume.
-Choose **Update Lumen Tools** in that machine’s inspector. The instructions stay beside the
+Choose **Show instructions** in the running machine’s inspector. The instructions stay beside the
 guest. In guest Finder press ⇧⌘G, enter `/var/run/lumen-tools`, and double-click **Update Lumen Tools**.
 Allow Terminal access to the volume if requested and use the guest administrator password.
 The installer records the installed version separately from the running one. Save work and

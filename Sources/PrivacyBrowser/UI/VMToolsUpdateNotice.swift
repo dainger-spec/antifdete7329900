@@ -153,57 +153,89 @@ struct VMToolsStatusView: View {
     @State private var confirmingRestart = false
 
     var body: some View {
-        let running = state?.phase == .running
-        let current = running && state?.hasCurrentReport == true
-        let installed = guest?.installedToolsVersion ?? guest?.toolsVersion
         inspectorSection(L("vm.tools.title")) {
-            if let installed {
-                inspectorFact(L(current ? "vm.tools.installed" : "vm.tools.last"), String(installed))
+            VStack(alignment: .leading, spacing: 10) {
+                status
             }
-            if running && !current {
-                if state?.reportState == .delayed {
-                    Text(L("vm.tools.delayed"))
-                    restartButton
-                } else {
-                    Text(L("vm.tools.checking"))
-                }
-            }
-            if current, guest?.toolsRestartPending == true, let active = guest?.toolsVersion {
-                inspectorFact(L("vm.tools.running"), String(active))
-                Text(L("vm.tools.restartPending"))
-                restartButton
-            } else if let installed, installed < VMGuestTools.version, !running || current || state?.reportState == .delayed {
-                inspectorFact(L("vm.tools.available"), String(VMGuestTools.version))
-                let needsBoot = current && state?.woke == true && installed < VMGuestTools.checksOnWakeFrom
-                let supportsInstaller = installed >= VMGuestTools.readOnlyToolsFrom
-                if needsBoot {
-                    Text(L("vm.tools.woke"))
-                }
-                if current && guest?.retryingToolsUpdate == true {
-                    Text(L("vm.tools.retrying"))
-                } else if current && supportsInstaller && installed < VMGuestTools.checksOnWakeFrom {
-                    Text(L("vm.tools.guideHint"))
-                }
-                if needsBoot || (current && !supportsInstaller && installed >= VMGuestTools.updatesItselfFrom) {
-                    restartButton
-                }
-                if supportsInstaller || (!running && installed >= VMGuestTools.updatesItselfFrom) {
-                    Button(L("vm.tools.updateButton"), action: update)
-                        .buttonStyle(.lumenSecondary)
-                        .disabled(!allowed || (!running && (state != nil || !canStart)))
-                }
-            } else if installed == nil && !running {
-                Text(L("vm.tools.unknown"))
-            }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.lumenSecondary)
-        .fixedSize(horizontal: false, vertical: true)
         .confirmationDialog(L("vm.tools.restartQuestion"), isPresented: $confirmingRestart, titleVisibility: .visible) {
             Button(L("vm.tools.restart"), action: restart)
             Button(L("common.cancel"), role: .cancel) {}
         } message: {
             Text(L("vm.tools.restartDetail"))
         }
+    }
+
+    /// A cached version can explain the last launch, but cannot tell the user
+    /// to install anything while we are waiting for this machine to answer.
+    @ViewBuilder private var status: some View {
+        let running = state?.phase == .running
+        let installed = guest?.installedToolsVersion ?? guest?.toolsVersion
+        if running && state?.hasCurrentReport != true {
+            if state?.reportState == .delayed {
+                heading("clock", Theme.warning, L("vm.tools.delayed"))
+                    .help(installed.map { String(format: L("vm.tools.last"), $0) } ?? L("vm.tools.checking"))
+                detail(L("vm.tools.signIn"))
+                restartButton
+            } else {
+                heading("clock", Theme.textSecondary, L("vm.tools.checking"))
+            }
+        } else if let installed {
+            if running, guest?.toolsRestartPending == true, let active = guest?.toolsVersion {
+                heading("arrow.clockwise.circle", Theme.warning, String(format: L("vm.tools.installed"), installed))
+                detail(String(format: L("vm.tools.activate"), active))
+                restartButton
+            } else if installed < VMGuestTools.version {
+                heading("arrow.down.circle", Theme.accent, String(format: L("vm.tools.available"), VMGuestTools.version))
+                if !running {
+                    detail(String(format: L("vm.tools.last"), installed))
+                    if installed >= VMGuestTools.updatesItselfFrom {
+                        updateButton(L("vm.tools.openMachine"))
+                    }
+                } else if installed >= VMGuestTools.readOnlyToolsFrom {
+                    if guest?.retryingToolsUpdate == true {
+                        detail(String(format: L("vm.tools.retrying"), installed))
+                    } else {
+                        detail(String(format: L("vm.tools.guideHint"), installed))
+                    }
+                    updateButton(L(installed < VMGuestTools.checksOnWakeFrom ? "vm.tools.showGuide" : "vm.tools.updateButton"))
+                } else if installed >= VMGuestTools.updatesItselfFrom {
+                    detail(String(format: L("vm.tools.checkOnRestart"), installed))
+                    restartButton
+                } else {
+                    detail(String(format: L("vm.tools.legacy"), installed))
+                }
+            } else if running {
+                heading("checkmark.circle.fill", Theme.running, String(format: L("vm.tools.installed"), installed))
+            } else {
+                detail(String(format: L("vm.tools.last"), installed))
+            }
+        } else {
+            detail(L("vm.tools.unknown"))
+        }
+    }
+
+    private func heading(_ symbol: String, _ color: Color, _ title: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
+            Text(title).foregroundStyle(Theme.textPrimary)
+        }
+        .font(.lumenSection)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func detail(_ text: String) -> some View {
+        Text(text)
+            .font(.lumenBody)
+            .foregroundStyle(Theme.textSecondary)
+            .lineSpacing(2)
+    }
+
+    private func updateButton(_ title: String) -> some View {
+        Button(title, action: update)
+            .buttonStyle(.lumenSecondary)
+            .disabled(!allowed || (state?.phase != .running && (state != nil || !canStart)))
     }
 
     private var restartButton: some View {
