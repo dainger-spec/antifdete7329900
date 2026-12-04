@@ -199,10 +199,20 @@ final class ProxyProbeTests: XCTestCase {
             // The list and the open profile read the saved result, sometimes much later.
             let checkResult = ProxyCheckResult(latencyMilliseconds: result.medianLatency, diagnosis: result)
             let persisted = try JSONDecoder().decode(ProxyCheckResult.self, from: JSONEncoder().encode(checkResult))
-            let shown = try XCTUnwrap(persisted.proxyConnectMilliseconds)
+            let tcpMedian = try XCTUnwrap(persisted.proxyConnectMilliseconds)
+            let shown = try XCTUnwrap(persisted.proxyTimingMilliseconds)
             let tunnel = try XCTUnwrap(persisted.latencyMilliseconds)
-            XCTAssertEqual(shown, tcp.sorted()[1])
-            XCTAssertGreaterThanOrEqual(tunnel - shown, Int(delay * 1000) - 30)
+            XCTAssertEqual(tcpMedian, tcp.sorted()[1])
+            if kind == .socks5 {
+                XCTAssertEqual(persisted.diagnosis?.socksGreetingTimes?.count, 3)
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(persisted.proxyTimingMilliseconds), Int(delay * 1000) - 30)
+                var legacy = persisted
+                legacy.diagnosis?.socksGreetingTimes = nil
+                XCTAssertNil(legacy.proxyTimingMilliseconds)
+            } else {
+                XCTAssertEqual(shown, tcpMedian)
+            }
+            XCTAssertGreaterThanOrEqual(tunnel - tcpMedian, Int(delay * 1000) - 30)
             if slow { print("Local \(kind) TCP \(tcp), tunnel \(result.latencies), displayed \(shown) ms") }
         }
     }

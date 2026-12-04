@@ -867,10 +867,10 @@ and to nothing else, in two parts:
    connections; with the login it has, it asks for a tunnel to the first geolocation service (at a
    profile's launch: to its start page's site). The target is a name the proxy resolves (SOCKS5
    ATYP 3, `CONNECT host:port`): this Mac never resolves it and never connects to it. The tunnel
-   is closed as soon as the proxy says it is open. The list normally uses the median TCP
-   connection time across three successful samples. TLS proxies have one connection sample.
-   Tunnel setup and IP service response include extra work. Neither is a substitute for a
-   missing TCP measurement. Each way of failing is its own verdict, so that the report can say what to
+   is closed as soon as the proxy says it is open. For SOCKS5 the list shows the median greeting round trip across successful
+   samples. Older checks without that measurement show no value until checked again. HTTP
+   keeps the TCP connection time. A local relay supplies neither measurement. The report
+   separately shows TCP and full tunnel setup times. Each way of failing is its own verdict, so that the report can say what to
    do: the name does not exist, or the resolver failed; the port refuses the connection, cannot be
    reached, or never answers it; the port takes the connection and then says nothing — the most
    common case, what a proxy whose IP whitelist does not have this Mac's address does, or one

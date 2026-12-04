@@ -35,6 +35,12 @@ public struct ProxyCheckResult: Codable, Equatable, Sendable {
     /// Only compare like measurements. Earlier results contain a tunnel or service
     /// duration, which cannot be converted to a TCP connection time.
     public var proxyConnectMilliseconds: Int? { isAlive ? diagnosis?.medianConnectTime : nil }
+    /// For SOCKS5, wait for the proxy to answer. Cached TCP-only SOCKS5
+    /// checks need a recheck. Other transports retain their TCP measurement.
+    public var proxyTimingMilliseconds: Int? {
+        guard isAlive else { return nil }
+        return diagnosis?.kinds.first == .socks5 ? diagnosis?.medianGreetingTime : proxyConnectMilliseconds
+    }
     /// The proxy itself, step by step; nil in results of builds from before the probe.
     public var diagnosis: ProxyDiagnosis?
     /// Where the exit IP is, as the service said: the city, and the network ("AS13335") and who

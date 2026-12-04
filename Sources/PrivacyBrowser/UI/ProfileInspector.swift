@@ -240,7 +240,7 @@ struct ProfileInspectorView: View {
             if let endpoint = details.proxyEndpoint {
                 inspectorFact(L("inspector.proxy"), [details.proxyKind, endpoint].compactMap { $0 }.joined(separator: " · "), mono: true)
             }
-            if let latency = check?.proxyConnectMilliseconds, let checked = check?.checkedAt {
+            if let latency = check?.proxyTimingMilliseconds, let checked = check?.checkedAt {
                 inspectorFact(L("inspector.latency"), String(format: L("inspector.latency.value"), latency),
                      help: String(format: L("inspector.latency.checked"), checked.shownRelative))
             }

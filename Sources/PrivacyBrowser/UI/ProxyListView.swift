@@ -720,12 +720,12 @@ private struct ProxyRow: View {
     }
 }
 
-/// TCP connection time, on the same scale as the number in the inspector.
+/// Proxy latency, on the same scale as the number in the inspector.
 struct ProxyLatency: View {
     let check: ProxyCheckResult?
 
     var body: some View {
-        if let check, check.isAlive, let latency = check.proxyConnectMilliseconds {
+        if let check, check.isAlive, let latency = check.proxyTimingMilliseconds {
             let slow = ProxyCheckText.isSlow(check)
             HStack(spacing: 8) {
                 ZStack(alignment: .leading) {
@@ -741,7 +741,7 @@ struct ProxyLatency: View {
                     .monospacedDigit()
                     .lineLimit(1)
             }
-            .help(L("proxies.tcp.help"))
+            .help(L("proxies.timing.help"))
         } else {
             Text(verbatim: "—")
                 .font(.lumenBody)
@@ -843,12 +843,12 @@ enum ProxyCheckText {
     /// "120 ms"; empty without one, and for a proxy that does not work.
     static func latency(_ check: ProxyCheckResult?) -> String {
         guard let check, check.isAlive else { return "" }
-        return check.proxyConnectMilliseconds.map { String(format: L("proxies.latency"), $0) } ?? ""
+        return check.proxyTimingMilliseconds.map { String(format: L("proxies.latency"), $0) } ?? ""
     }
 
-    /// Apply the warning to the displayed TCP measurement.
+    /// Apply the warning to the displayed proxy measurement.
     static func isSlow(_ check: ProxyCheckResult?) -> Bool {
-        check?.isAlive == true && (check?.proxyConnectMilliseconds ?? 0) >= 1500
+        check?.isAlive == true && (check?.proxyTimingMilliseconds ?? 0) >= 1500
     }
 
     /// One line for a menu item (which shows text only): the flag, the name, the address and how
@@ -860,7 +860,7 @@ enum ProxyCheckText {
         guard let check = entry.lastCheck else { return title }
         if !state.isWorking { return title + " · " + state.shortText } // l10n: not text
         if let code = check.countryCode, let flag = CountryFlag.emoji(for: code) { title = flag + " " + title }
-        if let latency = check.proxyConnectMilliseconds { title += " · " + String(format: L("proxies.latency"), latency) } // l10n: not text
+        if let latency = check.proxyTimingMilliseconds { title += " · " + String(format: L("proxies.latency"), latency) } // l10n: not text
         return title
     }
 
@@ -873,7 +873,7 @@ enum ProxyCheckText {
         return entries.enumerated().sorted { a, b in
             let (ra, rb) = (rank(a.element), rank(b.element))
             if ra != rb { return ra < rb }
-            let (la, lb) = (a.element.lastCheck?.proxyConnectMilliseconds ?? .max, b.element.lastCheck?.proxyConnectMilliseconds ?? .max)
+            let (la, lb) = (a.element.lastCheck?.proxyTimingMilliseconds ?? .max, b.element.lastCheck?.proxyTimingMilliseconds ?? .max)
             if la != lb { return la < lb }
             return a.offset < b.offset
         }.map(\.element)

@@ -75,9 +75,9 @@ struct ProxyInspectorView: View {
                     fact(L("inspector.exit"), exitText)
                     fact(L("inspector.exitIP"), entry.lastCheck?.isAlive == true ? (entry.lastCheck?.exitIP ?? "—") : "—", // l10n: not text
                          mono: true)
-                    if let latency = entry.lastCheck?.proxyConnectMilliseconds {
+                    if let latency = entry.lastCheck?.proxyTimingMilliseconds {
                         fact(L("inspector.latency"), String(format: L("proxies.latency"), latency))
-                            .help(L("proxies.tcp.help"))
+                            .help(L("proxies.timing.help"))
                     } else if entry.lastCheck?.isAlive == true && entry.proxy.localRelay == nil {
                         fact(L("inspector.latency"), L("proxies.tcp.recheck"))
                     }

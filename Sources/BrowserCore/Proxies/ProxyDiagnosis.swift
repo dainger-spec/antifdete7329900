@@ -84,6 +84,9 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
     /// Time to establish TCP to the proxy, before any protocol or site exchange.
     /// Absent on older checks and when TCP ends at the app's local relay.
     public var connectTimes: [Int]?
+    /// SOCKS5 greeting round trips, before authentication or contacting the target.
+    public var socksGreetingTimes: [Int]?
+    public var medianGreetingTime: Int? { Self.median(socksGreetingTimes ?? []) }
     /// How many tunnels were tried for `latencies`.
     public var latencyAttempts: Int
 
@@ -153,7 +156,7 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case verdict, kinds, authentication, answer, connectedAddress, latencies, latencyAttempts, connectTimes
+        case verdict, kinds, authentication, answer, connectedAddress, latencies, latencyAttempts, connectTimes, socksGreetingTimes
     }
 
     /// Tolerant: a verdict a later build wrote, and this one does not know, reads as "no answer"
@@ -166,6 +169,7 @@ public struct ProxyDiagnosis: Codable, Equatable, Sendable {
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
         connectedAddress = try c.decodeIfPresent(String.self, forKey: .connectedAddress)
         latencies = try c.decodeIfPresent([Int].self, forKey: .latencies) ?? []
+        socksGreetingTimes = try? c.decodeIfPresent([Int].self, forKey: .socksGreetingTimes)?.filter { $0 > 0 }
         connectTimes = try? c.decodeIfPresent([Int].self, forKey: .connectTimes)?.filter { $0 > 0 }
         latencyAttempts = try c.decodeIfPresent(Int.self, forKey: .latencyAttempts) ?? 0
     }

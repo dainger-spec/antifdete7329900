@@ -1188,12 +1188,13 @@
 "proxies.column.exit" = "Country";
 "proxies.column.ip" = "Exit IP";
 "proxies.column.latency" = "To proxy";
+"proxies.timing.help" = "SOCKS5 measures the round trip from sending the greeting to receiving the proxy’s reply. HTTP measures TCP connection time. The median sample is shown.";
 "proxies.tcp.help" = "Time to connect to the proxy over TCP during the last check. Multiple samples are shown as a median.";
 "proxies.tcp.missing" = "Check the proxy again for a new measurement. Remote TCP timing is unavailable through a local relay.";
 "proxies.tcp.recheck" = "Check the proxy again";
 "proxies.tcp.value" = "TCP in %ld ms";
 "connection.response.help" = "Response time of the IP lookup service over the entire route.";
-"connection.tcp.checked" = "Last check in Proxies (%@). Refreshing the IP here does not run a proxy check.";
+"connection.tcp.checked" = "Latency from the last proxy check (%@).";
 "proxies.column.checked" = "Checked";
 "proxies.status.checking" = "Checking…";
 "proxies.status.alive" = "Working";
@@ -2270,7 +2271,7 @@
 "inspector.latency" = "To proxy";
 "inspector.udp" = "UDP";
 "inspector.latency.value" = "%ld ms";
-"inspector.latency.checked" = "TCP connection time from the last proxy check (%@).";
+"inspector.latency.checked" = "Latency from the last proxy check (%@).";
 "inspector.timeZone" = "Time zone";
 "inspector.timeZone.fromProxy" = "%@ · from the proxy";
 "inspector.fromProxy" = "From the proxy, at launch";

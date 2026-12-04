@@ -8,7 +8,7 @@ struct ProxyTiming: Codable, Equatable, Sendable {
     let checkedAt: Date
 
     init?(_ check: ProxyCheckResult?) {
-        guard let check, let ms = check.proxyConnectMilliseconds else { return nil }
+        guard let check, let ms = check.proxyTimingMilliseconds else { return nil }
         milliseconds = ms
         checkedAt = check.checkedAt
     }

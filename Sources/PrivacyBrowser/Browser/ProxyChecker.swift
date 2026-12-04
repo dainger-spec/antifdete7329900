@@ -91,7 +91,10 @@ enum ProxyChecker {
         check.protocolSelection = protocolSelection
         var diagnosis = await check.run(proxy)
         // A connection to our own local forwarder says nothing about remote latency.
-        if proxy.localRelay != nil { diagnosis.connectTimes = nil }
+        if proxy.localRelay != nil {
+            diagnosis.connectTimes = nil
+            diagnosis.socksGreetingTimes = nil
+        }
         // What answered a link's check is its relay, as SOCKS5: the type found is the link's own, so
         // that nothing takes the relay's for it (the list's entry, the field's reading).
         if proxy.kind == .xray, !diagnosis.kinds.isEmpty { diagnosis.kinds = [.xray] }

@@ -1188,12 +1188,13 @@
 "proxies.column.exit" = "Страна";
 "proxies.column.ip" = "Внешний IP";
 "proxies.column.latency" = "До прокси";
+"proxies.timing.help" = "Для SOCKS5 измеряется время от отправки приветствия до ответа прокси. Для HTTP — время установки TCP-соединения. Показана медиана замеров.";
 "proxies.tcp.help" = "Время подключения к прокси по TCP при последней проверке. Если замеров несколько, показана медиана.";
 "proxies.tcp.missing" = "Повторите проверку прокси для нового замера. Для подключений через локальный ретранслятор время до удалённого прокси недоступно.";
 "proxies.tcp.recheck" = "Проверьте прокси ещё раз";
 "proxies.tcp.value" = "TCP за %ld мс";
 "connection.response.help" = "Время ответа сервиса определения IP с учётом всего маршрута.";
-"connection.tcp.checked" = "Последняя проверка в разделе «Прокси» (%@). Обновление IP в этом окне не запускает проверку прокси.";
+"connection.tcp.checked" = "Задержка при последней проверке прокси (%@).";
 "proxies.column.checked" = "Проверен";
 "proxies.status.checking" = "Проверка…";
 "proxies.status.alive" = "Работает";
@@ -2270,7 +2271,7 @@
 "inspector.latency" = "До прокси";
 "inspector.udp" = "UDP";
 "inspector.latency.value" = "%ld мс";
-"inspector.latency.checked" = "Подключение по TCP при последней проверке прокси (%@).";
+"inspector.latency.checked" = "Задержка при последней проверке прокси (%@).";
 "inspector.timeZone" = "Часовой пояс";
 "inspector.timeZone.fromProxy" = "%@ · по прокси";
 "inspector.fromProxy" = "По прокси, при запуске";

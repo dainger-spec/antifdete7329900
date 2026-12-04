@@ -1256,6 +1256,7 @@ enum UISnapshots {
                                                                 latencyAttempts: latencies.count),
                                       city: city, asn: asn, organization: organization)
         result.diagnosis?.connectTimes = latencies
+        if kind == .socks5 { result.diagnosis?.socksGreetingTimes = latencies }
         result.latencyMilliseconds = result.diagnosis?.medianLatency
         result.udp = udp
         return result

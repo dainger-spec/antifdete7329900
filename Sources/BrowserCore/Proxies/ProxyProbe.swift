@@ -221,6 +221,7 @@ public struct ProxyProbe: Sendable {
             }
             diagnosis.latencies = samples.map(\.milliseconds)
             diagnosis.connectTimes = samples.map(\.connected)
+            diagnosis.socksGreetingTimes = kind == .socks5 ? samples.compactMap(\.greetingMilliseconds) : nil
             diagnosis.latencyAttempts = latencySamples
         }
         return diagnosis
@@ -269,6 +270,7 @@ public struct ProxyProbe: Sendable {
         /// From the start of the connection to the tunnel's answer.
         var milliseconds: Int
         var connected: Int
+        var greetingMilliseconds: Int? = nil
         /// An HTTP status code, when the proxy is an HTTP one.
         var status: Int?
     }
@@ -370,6 +372,7 @@ public struct ProxyProbe: Sendable {
         let credentials = Self.credentials(proxy)
         // Greeting: no authentication, and user name/password when there is one to give.
         let methods: [UInt8] = credentials == nil ? [0x00] : [0x00, 0x02]
+        let greetingStart = ProbeClock.now
         guard connection.send(Data([0x05, UInt8(methods.count)] + methods), before: deadline()) else {
             return token?.cancelled == true ? .cancelled : .closed
         }
@@ -378,9 +381,10 @@ public struct ProxyProbe: Sendable {
             return token?.cancelled == true ? .cancelled : early
         }
         guard received[received.startIndex] == 0x05 else { return .other(Self.printable(received, more: connection)) }
+        let greetingTime = Self.milliseconds(since: greetingStart)
         func confirmed(_ authentication: ProxyDiagnosis.Authentication, _ tunnel: Tunnel, _ answer: String? = nil) -> Attempt {
             .confirmed(Confirmed(kind: .socks5, authentication: authentication, tunnel: tunnel, answer: answer,
-                                 milliseconds: Self.milliseconds(since: started), connected: connected, status: nil))
+                                 milliseconds: Self.milliseconds(since: started), connected: connected, greetingMilliseconds: greetingTime, status: nil))
         }
         var authentication = ProxyDiagnosis.Authentication.notRequired
         switch received[received.startIndex + 1] {
