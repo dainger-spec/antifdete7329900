@@ -42,7 +42,7 @@ final class VMShutdownWaitTests: XCTestCase {
 }
 
 extension VMShutdownWaitTests {
-    @MainActor func testOnlyFreshWritesExtendTheirOwnGuestAndNeverPastLimit() {
+    @MainActor func testOnlyFreshWritesExtendTheirOwnGuestAndNeverPastLimit() async {
         let start = ContinuousClock.now
         let writer = VMStateWriteWatch(), stalled = VMStateWriteWatch()
         let first = VMStateWriteWatch.Mark(bytes: 4096, modified: .distantFuture)
@@ -63,7 +63,7 @@ extension VMShutdownWaitTests {
         XCTAssertFalse(writer.stillWriting(since: start, now: start + .seconds(240)))
     }
 
-    @MainActor func testNewStateCountsButDeletedEmptyOrLinkedStateDoesNot() throws {
+    @MainActor func testNewStateCountsButDeletedEmptyOrLinkedStateDoesNot() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
