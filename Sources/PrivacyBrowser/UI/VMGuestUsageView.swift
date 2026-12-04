@@ -7,6 +7,7 @@ import SwiftUI
 struct VMGuestUsageView: View {
     let files: VMLibrary.MachineFiles
     let toolsVersion: Int?
+    var starting = false
     @State private var visible = false
     @State private var waiting = true
     @State private var result: VMGuestUsage?
@@ -16,10 +17,16 @@ struct VMGuestUsageView: View {
 
     var body: some View {
         inspectorSection(L("vm.usage.title")) {
-            if supported {
+            if starting {
+                Text(L("vm.usage.wait")).font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
+            } else if supported {
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
-                    if let result, visible, received.duration(to: .now) < .seconds(16) {
+                    if let result, visible, received.duration(to: .now) < .seconds(35) {
                         VMGuestUsageFacts(result: result)
+                        if received.duration(to: .now) >= .seconds(15) {
+                            Text(L("vm.usage.refreshing"))
+                                .font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
+                        }
                     } else {
                         Text(waiting ? L("vm.usage.wait") : L("vm.usage.unavailable"))
                             .font(.lumenSecondary).foregroundStyle(Theme.textSecondary)
@@ -33,18 +40,19 @@ struct VMGuestUsageView: View {
             }
         }
         .background(Visibility(visible: $visible))
-        .task(id: visible && supported) {
+        .task(id: visible && supported && !starting) {
             result = nil
             waiting = true
-            guard visible, supported else { return }
+            guard visible, supported, !starting else { return }
             while !Task.isCancelled {
-                let started = ContinuousClock.now
                 let sample = try? await VMGuestUsage.sample(files)
                 guard !Task.isCancelled else { return }
-                received = started
-                result = sample
+                if let sample {
+                    received = .now
+                    result = sample
+                }
                 waiting = false
-                do { try await Task.sleep(for: .seconds(sample == nil ? 10 : 5)) }
+                do { try await Task.sleep(for: .seconds(sample == nil ? 2 : 5)) }
                 catch { return }
             }
         }

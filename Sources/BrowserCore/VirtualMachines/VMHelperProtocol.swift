@@ -430,6 +430,7 @@ public enum VMHelperCommand: Equatable, Sendable {
     case block(String)
     /// Put the guest's front window full screen (the key a person would press for it).
     case fullScreen
+    case toolsGuide(Bool)
     case capturePlacement(UUID)
     case restorePlacement(ProjectWindow)
 
@@ -442,6 +443,7 @@ public enum VMHelperCommand: Equatable, Sendable {
         case .hosts(let on): return on ? "hosts on" : "hosts off"
         case .block(let name): return "block " + name
         case .fullScreen: return "fullscreen"
+        case .toolsGuide(let show): return show ? "tools show" : "tools hide"
         case .capturePlacement(let id): return "capture " + id.uuidString
         case .restorePlacement(let placement):
             guard let data = try? JSONEncoder().encode(placement) else { return "" }
@@ -458,6 +460,7 @@ public enum VMHelperCommand: Equatable, Sendable {
         case ("shutdown", 1): self = .shutdown
         case ("kill", 1): self = .kill
         case ("fullscreen", 1): self = .fullScreen
+        case ("tools", 2) where words[1] == "show" || words[1] == "hide": self = .toolsGuide(words[1] == "show")
         case ("capture", 2):
             guard let id = UUID(uuidString: words[1]) else { return nil }
             self = .capturePlacement(id)

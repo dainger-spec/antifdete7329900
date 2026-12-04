@@ -229,6 +229,14 @@ public struct VMGuestSettings: Equatable, Sendable {
 public struct VMGuestStatus: Equatable, Sendable {
     public var filesReady: Bool
     public var toolsVersion: Int?
+    /// A newer script can be on disk while the previous daemon still runs.
+    public var installedToolsVersion: Int?
+    public var retryingToolsUpdate: Bool
+
+    public var toolsRestartPending: Bool {
+        guard let installedToolsVersion, let toolsVersion else { return false }
+        return installedToolsVersion > toolsVersion
+    }
     public var systemVersion: String?
     public var systemBuild: String?
     public var safariVersion: String?
@@ -294,7 +302,7 @@ public struct VMGuestStatus: Equatable, Sendable {
 
     /// An older, self-updating helper is still in use after it applied these settings.
     public func toolsUpdatePending(for settings: VMGuestSettings) -> Bool {
-        guard let toolsVersion, (VMGuestTools.updatesItselfFrom..<VMGuestTools.version).contains(toolsVersion) else {
+        guard !toolsRestartPending, let toolsVersion, (VMGuestTools.updatesItselfFrom..<VMGuestTools.version).contains(toolsVersion) else {
             return false
         }
         return appliedRevision == settings.revision || readyRevision == settings.revision
@@ -342,6 +350,8 @@ public struct VMGuestStatus: Equatable, Sendable {
         }
         filesReady = values["LUMEN_FILES_READY"] == "1"
         toolsVersion = values["LUMEN_TOOLS_VERSION"].flatMap(Int.init)
+        installedToolsVersion = values["LUMEN_TOOLS_INSTALLED"].flatMap(Int.init) ?? toolsVersion
+        retryingToolsUpdate = values["LUMEN_TOOLS_RETRY"] == "1"
         systemVersion = values["LUMEN_MACOS_VERSION"]
         systemBuild = values["LUMEN_MACOS_BUILD"]
         safariVersion = values["LUMEN_SAFARI_VERSION"]

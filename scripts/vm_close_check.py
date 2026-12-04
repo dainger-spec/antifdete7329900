@@ -6,6 +6,7 @@ The helper clones the base into a temporary directory on the same volume.
 """
 import argparse
 import fcntl
+import hashlib
 import os
 import select
 import time
@@ -44,6 +45,9 @@ def check_concurrent_run(helper, request):
     settings = files / "share/lumen-settings.env"
     try:
         bundled = helper.parent.parent / "Resources/VMGuest"
+        tools = files / "tools"
+        tools.mkdir(exist_ok=True)
+        (tools / ("approved-" + "0" * 64)).touch()
         first = dict(request, guestSettingsText=first_settings, guestToolsDirectory=str(bundled), placesWallpaper=True)
         owner.stdin.write((json.dumps(first) + "\n").encode())
         owner.stdin.flush()
@@ -78,10 +82,14 @@ def check_concurrent_run(helper, request):
         if (wallpaper_size.read_text() != "1280x800"
                 or not (files / "share/lumen-wallpaper.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")):
             raise RuntimeError("Guest wallpaper was not prepared for its display")
-        for relative in ("tools/lumen-guest.sh", "tools/update.sh", "share/lumen-guest.sh"):
+        for relative in ("tools/lumen-guest.sh", "tools/update.sh", "tools/Update Lumen Tools.command", "share/lumen-guest.sh"):
             tool = files / relative
             if tool.read_bytes() != (bundled / tool.name).read_bytes() or not os.access(tool, os.X_OK):
                 raise RuntimeError(f"Missing or outdated guest tool: {relative}")
+        digest = hashlib.sha256((bundled / "lumen-guest.sh").read_bytes()).hexdigest()
+        approval = tools / ("approved-" + digest)
+        if list(tools.glob("approved-*")) != [approval] or not approval.is_file() or approval.is_symlink():
+            raise RuntimeError("The tools volume must authorize only the current bundled script")
         marker.write_bytes(b"owner's clipboard offer")
         contender = subprocess.run([str(helper)], input=json.dumps(dict(request, guestSettingsText=second_settings)) + "\n",
                                    text=True, capture_output=True, timeout=15)

@@ -317,6 +317,8 @@ struct VirtualMachinesScreen: View {
               start: { center.start(profile.id) }, stop: { center.stop(profile.id) },
               forceStop: { center.forceStop(profile.id) },
               shutDown: { center.shutDown(profile.id) },
+              updateTools: { center.updateTools(profile.id) },
+              restartForTools: { center.restartForTools(profile.id) },
               startAnew: {
                   if let confirmed = center.stateForConfirmation(profile.id) {
                       startingAnew = (profile.id, profile.name, confirmed)
@@ -563,6 +565,8 @@ private struct VMRow: View {
     let stop: () -> Void
     let forceStop: () -> Void
     var shutDown: () -> Void = {}
+    var updateTools: () -> Void = {}
+    var restartForTools: () -> Void = {}
     var startAnew: () -> Void = {}
     var network: () -> Void = {}
     var guestFullScreen: () -> Void = {}
@@ -636,7 +640,9 @@ private struct VMRow: View {
                 }
                 if let guest, state?.phase == .running {
                     let settings = VMGuestSettings(profile: profile)
-                    if guest.toolsUpdatePending(for: settings) {
+                    if state?.hasCurrentReport == true && guest.toolsRestartPending {
+                        VMNote(L("vm.tools.restartPending"), tone: .warning)
+                    } else if state?.hasCurrentReport == true, guest.toolsUpdatePending(for: settings) {
                         let manual = (guest.toolsVersion ?? 0) >= VMGuestTools.readOnlyToolsFrom
                         VMNote(L("vm.row.tools.updatePending"), tone: .warning,
                                detail: L(manual ? "vm.row.tools.updateManual" : "vm.row.tools.updatePending.detail"),
@@ -896,8 +902,13 @@ private struct VMInspector: View {
                 if !profile.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     InspectorNoteSection(notes: profile.notes)
                 }
-                if let state = row.state, state.phase == .running {
-                    VMGuestUsageView(files: library.machine(for: profile.id), toolsVersion: row.guest?.toolsVersion)
+                VMToolsStatusView(guest: row.guest, state: row.state,
+                                  allowed: row.startRefusal == nil, canStart: row.canStart,
+                                  update: row.updateTools, restart: row.restartForTools)
+                if let state = row.state, state.phase == .running, state.hasCurrentReport,
+                   row.guest?.toolsRestartPending != true || (row.guest?.toolsVersion ?? 0) >= VMGuestTools.usageFrom {
+                    VMGuestUsageView(files: library.machine(for: profile.id), toolsVersion: row.guest?.toolsVersion,
+                                     starting: row.guest?.stage != nil && row.guest?.stage != .ready)
                         .id(state.launchID)
                 }
                 if let forecast = row.forecast {

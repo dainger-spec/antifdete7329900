@@ -28,6 +28,20 @@ final class VMShareFileTests: XCTestCase {
         return nil
     }
 
+    func testManualReceiptDoesNotClaimTheNewDaemonIsRunning() throws {
+        let files = VMLibrary.MachineFiles(directory: folder)
+        try FileManager.default.createDirectory(at: files.share, withIntermediateDirectories: true)
+        let version = VMGuestTools.version
+        try Data("LUMEN_TOOLS_VERSION=20\n".utf8).write(to: files.status)
+        try Data("\(version)\n".utf8).write(to: files.toolsUpdateReceipt)
+        let pending = try VMGuestStatus.readMachine(files).get()
+        XCTAssertEqual(pending.toolsVersion, 20)
+        XCTAssertEqual(pending.installedToolsVersion, version)
+        XCTAssertTrue(pending.toolsRestartPending)
+        try Data("LUMEN_TOOLS_VERSION=\(version)\n".utf8).write(to: files.status)
+        XCTAssertFalse(try VMGuestStatus.readMachine(files).get().toolsRestartPending)
+    }
+
     func testASmallTextFileIsRead() throws {
         let status = folder.appendingPathComponent(VMGuestSettings.statusFileName)
         try Data("LUMEN_TOOLS_VERSION=7\nLUMEN_SETUP_DONE=1\n".utf8).write(to: status)

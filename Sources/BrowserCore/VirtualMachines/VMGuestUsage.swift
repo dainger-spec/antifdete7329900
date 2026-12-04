@@ -36,7 +36,7 @@ public struct VMGuestUsage: Equatable, Sendable {
             let question = files.share.appendingPathComponent("lumen-usage-request")
             let answer = files.share.appendingPathComponent("lumen-usage")
             let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .seconds(7))
+            let deadline = clock.now.advanced(by: .seconds(20))
             try VMShareFile.write(Data(request.utf8), to: question, stagingIn: files.directory)
             while clock.now < deadline {
                 try await Task.sleep(for: .milliseconds(500))

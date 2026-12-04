@@ -90,6 +90,15 @@ enum UISnapshots {
             }
             problems += await shot.capture(into: folder)
         }
+        let current = VMGuestTools.version
+        for (name, active, installed) in [("older", 20, 20), ("restart", 20, current), ("current", current, current)] {
+            let guest = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=\(active)\nLUMEN_TOOLS_INSTALLED=\(installed)\n")
+            problems += await Shot(name: "vm-tools-machine-\(name)", size: CGSize(width: ProfilesScreen.inspectorWidth, height: 330), titled: false) {
+                VMToolsStatusView(guest: guest, state: VMCenter.Running(phase: .running, hasCurrentReport: true),
+                                  allowed: true, canStart: true, update: {}, restart: {})
+                    .background(Theme.sidebar)
+            }.capture(into: folder)
+        }
         return problems
     }
 
@@ -1463,7 +1472,7 @@ enum UISnapshots {
         let status = VMGuestStatus(text: "LUMEN_TOOLS_VERSION=15\nLUMEN_READY_REVISION=\(revision)\nLUMEN_MACOS_VERSION=27.2.1\n")
         var failures = 0
         for expanded in [false, true] {
-            let machine = VMListPreview.Sample(profile: profile, state: VMCenter.Running(phase: .running),
+            let machine = VMListPreview.Sample(profile: profile, state: VMCenter.Running(phase: .running, hasCurrentReport: true),
                                                guest: status, disk: 6 * VMRequirements.gibibyte, expanded: expanded)
             failures += await Shot(name: expanded ? "vm-tools-expanded" : "vm-tools-collapsed",
                                    size: CGSize(width: 980, height: expanded ? 305 : 240), titled: false) {

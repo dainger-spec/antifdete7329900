@@ -1035,14 +1035,13 @@ final class VMGuestToolsTests: XCTestCase {
         XCTAssertTrue(try script("install.sh").contains("DEST=/usr/local/lumen\n"))
     }
 
-    /// The boot script runs as root in the guest and takes a newer copy of itself only from the
-    /// folder the Mac shares read-only for it — the same tag on both sides — and never from the
-    /// shared folder, which anything in the guest can write.
-    func testANewerScriptComesOnlyFromTheReadOnlyToolsFolder() throws {
+    /// Both transport paths require the dedicated host-controlled volume.
+    func testOnlyTheReadOnlyToolsFolderCanAuthorizeANewerScript() throws {
         let boot = try script("lumen-guest.sh")
         XCTAssertTrue(boot.contains("TOOLS_TAG=\(VMGuestSettings.toolsShareTag)\n"))
-        XCTAssertTrue(boot.contains("newer=\"$tools/\(VMGuestSettings.scriptFileName)\""))
-        XCTAssertFalse(boot.contains("newer=\"$share/"), "a script is taken from the shared folder")
+        XCTAssertTrue(boot.contains("offered=\"$TOOLS_MOUNT/\(VMGuestSettings.scriptFileName)\""))
+        XCTAssertTrue(boot.contains("\"$mount/approved-\" . sha256_hex($data)"))
+        XCTAssertTrue(boot.contains("\"$share/lumen-guest.sh\" \"$TOOLS_MOUNT\""))
         XCTAssertLessThanOrEqual(VMGuestSettings.toolsShareTag.utf8.count, 36, "virtio-fs tags are 36 bytes at most")
         // What root keeps for itself is in a folder of root's, not one anyone may write.
         XCTAssertTrue(boot.contains("WALLPAPERS=\"/Library/Application Support/Lumen\"\n"))
@@ -1139,8 +1138,8 @@ final class VMWakeAndNetworkProtocolTests: XCTestCase {
     }
 
     func testTheHelpersCommandsAreOneLineEachAndNothingElseIsOne() {
-        let commands: [VMHelperCommand] = [.stop, .shutdown, .kill, .hosts(true), .hosts(false), .block("ads.example.com"), .fullScreen]
-        XCTAssertEqual(commands.map(\.line), ["stop", "shutdown", "kill", "hosts on", "hosts off", "block ads.example.com", "fullscreen"])
+        let commands: [VMHelperCommand] = [.stop, .shutdown, .kill, .hosts(true), .hosts(false), .block("ads.example.com"), .fullScreen, .toolsGuide(true), .toolsGuide(false)]
+        XCTAssertEqual(commands.map(\.line), ["stop", "shutdown", "kill", "hosts on", "hosts off", "block ads.example.com", "fullscreen", "tools show", "tools hide"])
         for command in commands { XCTAssertEqual(VMHelperCommand(line: command.line), command) }
         XCTAssertEqual(VMHelperCommand(line: "  stop  "), .stop)
         for line in ["", "sleep", "stop now", "hosts", "hosts maybe", "block", "block Ads.Example.com", "block *.example.com",

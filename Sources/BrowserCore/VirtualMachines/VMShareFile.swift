@@ -107,6 +107,18 @@ public enum VMShareFile {
 }
 
 extension VMGuestStatus {
+    public static func readMachine(_ files: VMLibrary.MachineFiles) -> Result<VMGuestStatus, VMShareFile.Refusal> {
+        read(from: files.status).map { report in
+            var status = report
+            if let receipt = try? VMShareFile.read(files.toolsUpdateReceipt, maximumBytes: 32).get(),
+               let version = Int(receipt.trimmingCharacters(in: .newlines)),
+               version == VMGuestTools.version, version > (status.installedToolsVersion ?? 0) {
+                status.installedToolsVersion = version
+            }
+            return status
+        }
+    }
+
     /// What the guest's status file (`VMLibrary.MachineFiles.status`) says, read as a file of the
     /// guest's (`VMShareFile`); or why it was not read. Not for the main thread.
     public static func read(from url: URL) -> Result<VMGuestStatus, VMShareFile.Refusal> {

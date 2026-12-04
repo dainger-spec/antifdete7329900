@@ -769,7 +769,8 @@ final class VMGuestScriptTests: XCTestCase {
         XCTAssertNotEqual(try run(from: mounted, authorized: true), 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
         XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), good)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), "16\n")
+        try FileManager.default.removeItem(at: receipt)
 
         let newer = "#!/bin/sh\nTOOLS_VERSION=17\nexit 0\n"
         try Data(newer.utf8).write(to: baseScript)
@@ -782,6 +783,62 @@ final class VMGuestScriptTests: XCTestCase {
         XCTAssertEqual(try run(from: baseUpdater, authorized: true), 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
         XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), "17\n")
+    }
+
+    func testWakeStagesOnlyTheExactHostApprovedBytesWhenBackgroundReadsFail() throws {
+        let settings = VMGuestSettings(profile: VMProfile(name: "A")).text
+        let installed = own.appendingPathComponent("lumen-guest.sh")
+        let candidate = share.appendingPathComponent("lumen-guest.sh")
+        let payload = Data("#!/bin/sh\nTOOLS_VERSION=999\nexit 0\n".utf8)
+        let marker = "approved-24313aa66205dff274ee030b6d6a2cd230fe523a96ae76554a90212d660a5977"
+        try payload.write(to: tools.appendingPathComponent("lumen-guest.sh"))
+        try payload.write(to: candidate)
+        try stub("cp", "exit 1")
+        try stub("stat", """
+            if [ "$2" = %d ]; then
+              if [ "$3" = '\(tools.path)' ]; then echo 2; else echo 1; fi
+            else echo tester; fi
+            """)
+        func wake() throws {
+            try Data("resume".utf8).write(to: share.appendingPathComponent(VMGuestSettings.wokeFileName))
+            try boot(settings: settings, environment: ["LUMEN_GUEST_UPDATED": "1"])
+        }
+        try Data().write(to: share.appendingPathComponent(marker))
+        try wake()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.path))
+        try Data().write(to: tools.appendingPathComponent(marker))
+        try Data("#!/bin/sh\nTOOLS_VERSION=999\nexit 1\n".utf8).write(to: candidate)
+        try wake()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.path))
+        XCTAssertTrue(status().retryingToolsUpdate)
+        try FileManager.default.removeItem(at: candidate)
+        try FileManager.default.createSymbolicLink(at: candidate, withDestinationURL: tools.appendingPathComponent("lumen-guest.sh"))
+        try wake()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.path))
+        try FileManager.default.removeItem(at: candidate)
+        try payload.write(to: candidate)
+        try wake()
+        XCTAssertEqual(try Data(contentsOf: installed), payload)
+        XCTAssertEqual(status().toolsVersion, VMGuestTools.version)
+        XCTAssertEqual(status().installedToolsVersion, 999)
+        XCTAssertTrue(status().toolsRestartPending)
+        XCTAssertFalse(status().retryingToolsUpdate)
+    }
+
+    func testRequestedCheckProtectsANewerInstalledVersionAndKeepsTheSession() throws {
+        let settings = VMGuestSettings(profile: VMProfile(name: "A")).text
+        let installed = own.appendingPathComponent("lumen-guest.sh")
+        let offered = tools.appendingPathComponent("lumen-guest.sh")
+        let request = share.appendingPathComponent("lumen-check-tools")
+        let newer = Data("#!/bin/sh\nTOOLS_VERSION=999\nexit 0\n".utf8)
+        try newer.write(to: installed)
+        try Data("#!/bin/sh\nTOOLS_VERSION=998\nexit 1\n".utf8).write(to: offered)
+        try Data().write(to: request)
+        let run = try boot(settings: settings, environment: ["LUMEN_GUEST_UPDATED": "1"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertEqual(try Data(contentsOf: installed), newer)
+        XCTAssertEqual(status().installedToolsVersion, 999)
+        XCTAssertEqual(run.count("tester open -a Safari"), 1)
     }
 
     /// A later Lumen's boot script, in the tools' folder the Mac shares read-only, takes this one's

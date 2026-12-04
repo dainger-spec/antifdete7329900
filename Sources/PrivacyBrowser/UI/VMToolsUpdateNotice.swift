@@ -142,3 +142,68 @@ struct VMToolsUpdateCard: View {
         }
     }
 }
+
+struct VMToolsStatusView: View {
+    let guest: VMGuestStatus?
+    let state: VMCenter.Running?
+    let allowed: Bool
+    let canStart: Bool
+    let update: () -> Void
+    let restart: () -> Void
+    @State private var confirmingRestart = false
+
+    var body: some View {
+        let running = state?.phase == .running
+        let current = running && state?.hasCurrentReport == true
+        let installed = guest?.installedToolsVersion ?? guest?.toolsVersion
+        inspectorSection(L("vm.tools.title")) {
+            if let installed {
+                inspectorFact(L(current ? "vm.tools.installed" : "vm.tools.last"), String(installed))
+            }
+            if running && !current {
+                Text(L("vm.tools.checking"))
+            }
+            if current, guest?.toolsRestartPending == true, let active = guest?.toolsVersion {
+                inspectorFact(L("vm.tools.running"), String(active))
+                Text(L("vm.tools.restartPending"))
+                restartButton
+            } else if let installed, installed < VMGuestTools.version {
+                inspectorFact(L("vm.tools.available"), String(VMGuestTools.version))
+                let needsBoot = current && state?.woke == true && installed < VMGuestTools.checksOnWakeFrom
+                let supportsInstaller = installed >= VMGuestTools.readOnlyToolsFrom
+                if needsBoot {
+                    Text(L("vm.tools.woke"))
+                }
+                if current && guest?.retryingToolsUpdate == true {
+                    Text(L("vm.tools.retrying"))
+                } else if current && supportsInstaller && installed < VMGuestTools.checksOnWakeFrom {
+                    Text(L("vm.tools.guideHint"))
+                }
+                if needsBoot || (current && !supportsInstaller && installed >= VMGuestTools.updatesItselfFrom) {
+                    restartButton
+                }
+                if supportsInstaller || (!running && installed >= VMGuestTools.updatesItselfFrom) {
+                    Button(L("vm.tools.updateButton"), action: update)
+                        .buttonStyle(.lumenSecondary)
+                        .disabled(!allowed || (!running && (state != nil || !canStart)))
+                }
+            } else if installed == nil && !running {
+                Text(L("vm.tools.unknown"))
+            }
+        }
+        .font(.lumenSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .confirmationDialog(L("vm.tools.restartQuestion"), isPresented: $confirmingRestart, titleVisibility: .visible) {
+            Button(L("vm.tools.restart"), action: restart)
+            Button(L("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(L("vm.tools.restartDetail"))
+        }
+    }
+
+    private var restartButton: some View {
+        Button(L("vm.tools.restart")) { confirmingRestart = true }
+            .buttonStyle(.lumenSecondary)
+            .disabled(!allowed)
+    }
+}

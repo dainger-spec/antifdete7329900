@@ -379,11 +379,9 @@ settings are in — the language and region written for the signed-in person, th
 and the four seconds the desktop is given — it names them (`LUMEN_READY_REVISION`, this start's
 `LUMEN_REVISION`), **before** it opens Safari, which then starts in them; not after the picture's
 later looks. `LUMEN_APPLIED_REVISION` is written after Safari was opened, as before. The machine's
-window keeps its screen behind a cover until then ("The start's cover" below). A base with tools 7
-to 12 needs nothing done to it: the app puts this script into the tools' folder at every start,
-and the older script there takes it and runs it before it reads the settings — so the first start
-with this Lumen already says its steps. (Tools 2 to 6 take it from the shared folder, once; tools 1
-must be installed again.)
+window keeps its screen behind a cover until then ("The start's cover" below). An older guest reports the steps its running helper supports.
+The inspector shows the last reported version while the machine is off or starting.
+During a run Lumen checks the status and installation receipt every two seconds.
 
 Afterwards it waits for Lumen's word (every two seconds): the request to shut down, and — for a
 machine with "Screen off while hidden" (tools 14) — `lumen-screen-sleep`, which the helper leaves
@@ -392,12 +390,19 @@ it is there and woken once it is gone, and `LUMEN_SCREEN_SLEEP` says what came o
 a machine is" below). On a normal cold start an older helper picks up the new version automatically.
 If the base system reports older Lumen Tools, a reminder in the Profiles window links to the instructions and opens the base. For tools 7 and later, Finder can open the read-only folder at `/var/run/lumen-tools/Lumen Tools` and run **Update Lumen Tools**. If the guest asks whether Terminal can access the network volume, allow it and enter the guest administrator password. The updater records the installed version separately from the running daemon. Lumen reads it after the base shuts down and clears the reminder for the current tools.
 
-If guest macOS denies the background helper access to the tools volume, the machine can still
-start with its previous version. Lumen shows that version is pending once the guest reports it
-for the current settings. With tools 7 or later, open Terminal inside the guest and run
-`sudo /bin/sh /var/run/lumen-tools/update.sh`. Authenticate as a guest administrator.
-The command replaces only the existing startup script. Shut down the
-guest and start it again for the new script to take effect.
+Each existing machine has its own disk. Tools 22 checks for a newer helper on a full boot,
+after waking from saved state, and on request from the inspector. A failed check is retried
+after sign-in. On a full boot the new helper takes over before applying settings. In a live
+session it installs on disk and the inspector offers a confirmed full restart, preserving
+the open session until the user chooses to restart.
+
+Tools 7–21 can miss the update when guest macOS denies background reads on the tools volume.
+Choose **Update Lumen Tools** in that machine’s inspector. The instructions stay beside the
+guest. In guest Finder press ⇧⌘G, enter `/var/run/lumen-tools`, and double-click **Update Lumen Tools**.
+Allow Terminal access to the volume if requested and use the guest administrator password.
+The installer records the installed version separately from the running one. Save work and
+choose **Restart machine** in the inspector. Tools 2–6 check at a full boot. Tools 1 requires
+the original installation procedure.
 
 Before all that — at the start, before the automatic sign-in — it marks macOS's panes for a new
 Mac as seen for the person who signs in by themselves (`com.apple.SetupAssistant`: `DidSee…`,
@@ -422,14 +427,14 @@ The shared folder is writable from inside the machine — by any process of the 
 not only by root — and the daemon runs as root, so it treats what is in the folder as the
 person's (tools 7):
 
-- A newer copy of the script is taken **only** from a second folder the helper gives the machine
-  read-only (`VMLibrary.MachineFiles.tools`, virtio-fs tag `io.lumenbrowser.tools`), which the
-  daemon mounts itself at `/var/run/lumen-tools`. The app puts the startup script and its manual
-  updater there at every start. A script found in the shared folder is not run, whatever its
-  version: the guest cannot write the read-only folder, so an update still comes only from the
-  Mac. (The app also leaves the script in the shared folder, where a machine with tools 6 or
-  older looks: that machine takes it from there once, and from then on only from the tools'
-  folder. A machine with tools 6 is as exposed to a planted script as it was until that start.)
+- The host authorizes updates through its read-only tools volume
+  (`VMLibrary.MachineFiles.tools`, virtio-fs tag `io.lumenbrowser.tools`).
+  Tools 22 first tries to read the script there. When macOS denies background reads, the
+  daemon checks a bounded copy against a SHA-256 marker on that mounted volume. The host
+  replaces obsolete markers before launch. The guest hashes the exact bytes it stages in a
+  private file, rejects links and special files, and checks the script syntax and version
+  before atomic replacement. A marker in the writable share has no authority. Tools 2–6
+  historically accepted the shared copy directly until they upgraded.
 - What the daemon keeps for itself — the desktop pictures, what the system said — is in
   `/Library/Application Support/Lumen`, a folder of root's (755), not in `/Users/Shared`, which
   anyone can write. Files are made with `mktemp` and moved into place.
@@ -475,10 +480,8 @@ Those of the guest's own system are applied in it by the boot script and need **
 wallpaper: tools 3; the region's clock and week, the scroll bars, the Dock and the pages after
 the first: tools 5; the keyboard: tools 10; the display's sleep while the window is hidden:
 tools 14, `VMGuestTools.version`); a base set up with tools 1 says so in the list and in the
-editor, and running Install Lumen Tools in the base again updates it. From tools 2 on, the boot
-script takes a newer copy of itself from the shared folder at a machine's start (the app puts its
-own there), so later versions — tools 3 among them — need no visit to the base
-(`VMGuestTools.mustBeInstalledAgain`).
+editor. Updating the base affects future copies. Existing machines follow the update
+procedure above.
 
 The wallpaper is a PNG the app leaves in the shared folder (`lumen-wallpaper.png`) at a machine's
 start, once for a screen size. The boot script copies it into the guest under a name made of its
@@ -644,8 +647,8 @@ the machine's screen, and lets nobody in until the guest says this start's setti
 - **Who says when** (`VMStartCover.state`, unit-tested): the helper reads the guest's status file
   itself, once a second, off its main thread and as a file of the guest's (`VMShareFile`). The
   helper owns the machine's files and knows the moment its macOS started — a status written
-  before it is of a macOS that has since shut down; the app's own readings come at 25, 60, 120
-  and 240 seconds and would only add a hop. It compares with this start's settings
+  before it belongs to the previous boot. The app reads the report separately every two
+  seconds for the inspector. The helper compares with this start's settings
   (`VMHelperRequest.settingsRevision`): tools 13 name them as ready before Safari is opened
   (`LUMEN_READY_REVISION`); an older script, which says no steps, names them as applied once it
   has opened Safari (`LUMEN_APPLIED_REVISION`). A machine shown as a browser waits for Safari.
@@ -1043,11 +1046,11 @@ What is checked where:
 
 ### Guest activity (guest tools 21)
 
-The inspector requests a sample while the selected machine is running and its inspector window is visible. Each request has a fresh random identifier. The reader accepts only a bounded, matching reply. After a successful reply it waits five seconds. Missing tools or a late reply leave activity unavailable and the reader retries. One measurement already in progress can finish after the inspector closes. The last exchange in the shared directory cannot satisfy a new request.
+The inspector requests a sample while the selected machine is running and its inspector window is visible. Each request has a fresh random identifier. The reader accepts only a bounded, matching reply. It waits up to 20 seconds for a matching reply and retries after two seconds on failure or five seconds on success. A reading older than 15 seconds is labelled while refreshing and expires after 35 seconds. One measurement already in progress can finish after the inspector closes. The last exchange in the shared directory cannot satisfy a new request.
 
 The guest samples the second CPU interval from `iostat` over one second. It multiplies active, wired and physically compressed page counts from `vm_stat` by the reported page size. These categories describe the guest and should not be added together to estimate host usage. No process list is exchanged. The shared directory is writable by the guest, so these values are informational only.
 
-Shut down and start an older machine to refresh tools. Waking a saved machine alone can leave the old worker running. Machines without automatic tool updates need guest setup again. For a manual check compare the inspector with Activity Monitor inside the guest, switch between machines, hide the window, sleep and resume. Delayed replies must never appear under another machine.
+The inspector distinguishes the installed version from the running one. For a manual check compare the inspector with Activity Monitor inside the guest, switch between machines, hide the window, sleep and resume. Delayed replies must never appear under another machine.
 
 ### Sending files and pausing clipboard exchange
 

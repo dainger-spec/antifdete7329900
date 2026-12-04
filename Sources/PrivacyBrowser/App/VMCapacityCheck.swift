@@ -169,7 +169,8 @@ extension SettingsFlowCheck {
             func currentVersion() async throws -> Int {
                 try await wait("tools in " + guest.name) {
                     guard let status = center.guests[guest.id] else { return false }
-                    return status.stage == .ready && status.toolsVersion != nil &&
+                    return center.running[guest.id]?.hasCurrentReport == true &&
+                        status.stage == .ready && status.toolsVersion != nil &&
                         status.readyRevision == VMGuestSettings(profile: guest).revision
                 }
                 return center.guests[guest.id]?.toolsVersion ?? 0
@@ -227,6 +228,14 @@ extension SettingsFlowCheck {
         try await stop(second)
         try await boot(first, resume: true)
         try await measure(first, "wake")
+        let previousLaunch = center.running[first.id]?.launchID
+        center.restartForTools(first.id)
+        try await wait("full restart from Tools") {
+            guard let state = center.running[first.id] else { return false }
+            return state.launchID != previousLaunch && state.hasCurrentReport && !state.woke &&
+                center.guests[first.id]?.stage == .ready
+        }
+        try await measure(first, "restart")
         try await stop(first)
     }
 }

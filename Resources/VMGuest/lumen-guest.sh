@@ -20,19 +20,11 @@
 # the display is put to sleep while it is there, as a Mac's display sleeps, and woken when it is
 # gone — only where the person's screen lock is off, so that waking asks for no password.
 #
-# Nothing here reaches the network. From the shared folder it reads those two names and Lumen's
-# desktop picture for this machine's screen (lumen-wallpaper.png). A newer copy of itself
-# (lumen-guest.sh) it takes from a second folder of the Mac's, which the Mac shares read-only and
-# this script mounts where only root reaches it (TOOLS_TAG): Lumen on the Mac is what made this
-# machine, and a later Lumen's script needs no visit to the base system.
-#
-# The shared folder is writable from inside the machine, by any process of the person's: what is
-# in it is read as theirs. A script found there is not run (tools 7 on); a picture is read as the
-# person; what this script writes there is written to a new file and moved into place, so that a
-# link left in its place is replaced, not followed. What it keeps for itself is in a folder of
-# root's (/Library/Application Support/Lumen), not in /Users/Shared.
+# The host's read-only tools mount authorizes upgrades. The ordinary share
+# is guest-writable. Treat its files as untrusted, including the transport
+# copy of the script (see verified_copy). Publish status by atomic rename.
 
-TOOLS_VERSION=21
+TOOLS_VERSION=22
 SHARE="/Volumes/My Shared Files"
 OWN_MOUNT=/var/run/lumen-share
 TAG=com.apple.virtio-fs.automount
@@ -132,35 +124,78 @@ while [ -z "$share" ] && [ "$tries" -lt 120 ]; do
 done
 [ -n "$share" ] || log "the shared folder did not appear: this machine keeps the settings it has"
 
-# A newer copy of this script, from the Lumen that started the machine: taken once per start —
-# and only from the Mac's read-only folder for it, mounted here by root where nobody else can
-# put anything. The shared folder above is not where it is taken from: anything in the machine
-# can write there, and what is taken runs as root. (Lumen leaves a copy there too, for a machine
-# whose script is older than tools 7: that one takes it from there once, and this one from then
-# on.)
-tools=""
+# macOS may refuse background reads on the tools volume. In that case the
+# host publishes the exact SHA-256 as a filename on that read-only mount.
+# Read a bounded regular file once, check those same bytes, and only then
+# write them into the root-owned staging file. Never trust a guest marker.
+verified_copy() {
+  [ -n "$share" ] && [ -f "$share/lumen-settings.env" ] && mounted "$TOOLS_MOUNT" || return 1
+  /usr/bin/perl -MDigest::SHA=sha256_hex -MFcntl=:DEFAULT -e '
+    my ($source, $mount) = @ARGV;
+    sysopen(my $in, $source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+    exit 1 unless -f $in && -s $in <= 1048576;
+    my $data = "";
+    while (1) {
+      my $n = sysread($in, my $block, 65536);
+      exit 1 unless defined $n;
+      last unless $n;
+      $data .= $block;
+      exit 1 if length($data) > 1048576;
+    }
+    my $marker = "$mount/approved-" . sha256_hex($data);
+    exit 1 unless -f $marker && !-l $marker;
+    print $data or exit 1;
+    close STDOUT or exit 1;
+  ' "$share/lumen-guest.sh" "$TOOLS_MOUNT" > "$1" 2>/dev/null
+}
+
+script_version() {
+  /usr/bin/sed -n 's/^TOOLS_VERSION=\([0-9]\{1,9\}\)$/\1/p' "$1" 2>/dev/null
+}
+
+# On a full boot hand over before applying settings. During a session stage
+# the upgrade for the next boot so existing apps and documents stay open.
+check_tools() {
+  own=/usr/local/lumen/lumen-guest.sh
+  [ ! -L "$TOOLS_MOUNT" ] || return 1
+  /bin/mkdir -p "$TOOLS_MOUNT" 2>/dev/null || return 1
+  if ! mounted "$TOOLS_MOUNT"; then
+    /bin/chmod 700 "$TOOLS_MOUNT" 2>/dev/null || return 1
+    /sbin/mount_virtiofs "$TOOLS_TAG" "$TOOLS_MOUNT" 2>/dev/null || return 1
+  fi
+  offered="$TOOLS_MOUNT/lumen-guest.sh"
+  # The base has its own interactive installer in a subdirectory.
+  if [ ! -f "$offered" ]; then
+    [ -d "$TOOLS_MOUNT/Lumen Tools" ] && [ ! -f "$share/lumen-settings.env" ]
+    return $?
+  fi
+  [ ! -L "$offered" ] || return 1
+  next="$(/usr/bin/mktemp "$own.XXXXXX" 2>/dev/null)" || return 1
+  if ! /bin/cp "$offered" "$next" 2>/dev/null && ! verified_copy "$next"; then
+    /bin/rm -f "$next"
+    return 1
+  fi
+  theirs="$(script_version "$next")"
+  installed="$(script_version "$own")"
+  if ! only '0-9' "$theirs"; then /bin/rm -f "$next"; return 1; fi
+  if [ "$theirs" -le "$TOOLS_VERSION" ] || [ "$theirs" -le "${installed:-0}" ]; then
+    /bin/rm -f "$next"
+    return 0
+  fi
+  if ! /usr/sbin/chown root:wheel "$next" || ! /bin/chmod 755 "$next" ||
+     ! /bin/sh -n "$next" || ! /bin/mv -f "$next" "$own"; then
+    /bin/rm -f "$next"
+    return 1
+  fi
+  log "installed tools $theirs"
+  if [ "$1" = boot ]; then
+    LUMEN_GUEST_UPDATED=1 LUMEN_GUEST_SHARE="$share" exec /bin/sh "$own"
+  fi
+}
+
+retry_tools=0
 if [ "${LUMEN_GUEST_UPDATED:-0}" != 1 ]; then
-  [ ! -L "$TOOLS_MOUNT" ] || /bin/rm -f "$TOOLS_MOUNT"
-  if /bin/mkdir -p "$TOOLS_MOUNT" 2>/dev/null && [ -d "$TOOLS_MOUNT" ] && [ ! -L "$TOOLS_MOUNT" ]; then
-    /bin/chmod 700 "$TOOLS_MOUNT" 2>/dev/null
-    if mounted "$TOOLS_MOUNT" || /sbin/mount_virtiofs "$TOOLS_TAG" "$TOOLS_MOUNT" 2>/dev/null; then
-      tools="$TOOLS_MOUNT"
-    fi
-  fi
-fi
-newer="$tools/lumen-guest.sh"
-if [ -n "$tools" ] && [ -f "$newer" ] && [ ! -L "$newer" ]; then
-  theirs="$(/usr/bin/sed -n 's/^TOOLS_VERSION=\([0-9][0-9]*\)$/\1/p' "$newer" 2>/dev/null | /usr/bin/head -n 1)"
-  if [ -n "$theirs" ] && [ "$theirs" -gt "$TOOLS_VERSION" ]; then
-    own=/usr/local/lumen/lumen-guest.sh
-    next="$(/usr/bin/mktemp "$own.XXXXXX" 2>/dev/null)"
-    if [ -n "$next" ] && /bin/cp "$newer" "$next" 2>/dev/null && /usr/sbin/chown root:wheel "$next" && /bin/chmod 755 "$next" \
-        && /bin/sh -n "$next" 2>/dev/null && /bin/mv -f "$next" "$own"; then
-      log "updated to tools $theirs"
-      LUMEN_GUEST_UPDATED=1 LUMEN_GUEST_SHARE="$share" exec /bin/sh "$own"
-    fi
-    [ -z "$next" ] || /bin/rm -f "$next" 2>/dev/null
-  fi
+  check_tools boot || retry_tools=5
 fi
 
 revision="" timezone="" language="" locale="" hostname="" start_url="" computer="" appearance="" accent="" open_safari=1
@@ -314,6 +349,8 @@ write_status() {
   {
     [ "$transfer_mounted" = 0 ] || printf 'LUMEN_FILES_READY=1\n'
     printf 'LUMEN_TOOLS_VERSION=%s\n' "$TOOLS_VERSION"
+    printf 'LUMEN_TOOLS_INSTALLED=%s\n' "$(script_version /usr/local/lumen/lumen-guest.sh)"
+    [ "$retry_tools" = 0 ] || printf 'LUMEN_TOOLS_RETRY=1\n'
     printf 'LUMEN_MACOS_VERSION=%s\n' "$macos_version"
     printf 'LUMEN_MACOS_BUILD=%s\n' "$macos_build"
     printf 'LUMEN_SAFARI_VERSION=%s\n' "$safari_version"
@@ -898,10 +935,29 @@ while :; do
     /bin/rm -f "$share/lumen-woke" 2>/dev/null
     if only 'A-Za-z0-9' "$word" && [ "$word" != "$woke_word" ]; then
       woke_word="$word"
+      retry_tools=1
       log "woken from a saved state: asking for the time"
       # Answered at once by the machine's own network; waited for, so that the clock is right
       # before anything else here goes on.
       /usr/bin/sntp -sS time.apple.com >/dev/null 2>&1
+    fi
+  fi
+  requested_tools=0
+  if [ "$user_done" = 1 ] && [ -n "$share" ] && [ -f "$share/lumen-check-tools" ]; then
+    /bin/rm -f "$share/lumen-check-tools"
+    retry_tools=1
+    requested_tools=1
+  fi
+  if [ "$user_done" = 1 ] && [ "$retry_tools" -gt 0 ]; then
+    retry_tools=$((retry_tools - 1))
+    if [ "$retry_tools" = 0 ]; then
+      if ! check_tools session; then
+        retry_tools=30
+        if [ "$requested_tools" = 1 ] && mounted "$TOOLS_MOUNT"; then
+          as_user /usr/bin/open -R "$TOOLS_MOUNT/Update Lumen Tools.command" >/dev/null 2>&1
+        fi
+      fi
+      write_status "$revision"
     fi
   fi
   # The picture again at about 10, 20, 40 and 80 seconds after sign-in; then it is left for good.

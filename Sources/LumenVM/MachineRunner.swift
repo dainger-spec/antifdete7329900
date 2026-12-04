@@ -2,6 +2,7 @@
 import AppKit
 import BrowserCore
 import CFNetwork
+import CryptoKit
 import Foundation
 import MachineCover
 import ProjectWindows
@@ -314,6 +315,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     /// the window's own title bar's, which it is drawn under — and the constraint that takes it
     /// away in full screen; the timer that times the proxy's answer for it.
     private var titleBar: MachineTitleBarModel?
+    private var toolsGuide: NSPanel?
     private var titleBarHeight: CGFloat = 0
     private var titleBarConstraint: NSLayoutConstraint?
     private var titleBarView: NSView?
@@ -401,6 +403,9 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                 putUpCover(woken: true)
                 wake(machine)
             } else {
+                // A receipt bridges installation and the next full boot. The new
+                // daemon reports what actually started. A resumed daemon still needs it.
+                if request.guestSettingsText != nil { try? VMShareFile.removeEntry(files.toolsUpdateReceipt) }
                 start(machine, notWoken: refusal)
             }
             HelperIO.readCommands { [weak self] line in
@@ -418,6 +423,7 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.reportHosts() }
                     }
                 case .fullScreen: self.pressGuestFullScreen()
+                case .toolsGuide(let show): self.showToolsGuide(show)
                 case .capturePlacement(let request):
                     var event = VMHelperEvent(kind: .placement)
                     event.placementRequest = request
@@ -496,7 +502,20 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
             } else if manager.fileExists(atPath: source.appendingPathComponent(VMGuestSettings.scriptFileName).path) {
                 do {
                     try manager.createDirectory(at: files.tools, withIntermediateDirectories: true)
-                    for name in [VMGuestSettings.scriptFileName, "update.sh"] { try copyTool(name, to: files.tools, executable: true) }
+                    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: files.tools.path)
+                    for name in [VMGuestSettings.scriptFileName, "update.sh", "Update Lumen Tools.command"] {
+                        try copyTool(name, to: files.tools, executable: true)
+                    }
+                    // Some guests can inspect metadata on the read-only mount but macOS
+                    // denies background reads. Bind the other copy to this exact build.
+                    let script = try Data(contentsOf: source.appendingPathComponent(VMGuestSettings.scriptFileName))
+                    let digest = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
+                    let approval = "approved-" + digest
+                    for name in try manager.contentsOfDirectory(atPath: files.tools.path)
+                        where name.hasPrefix("approved-") && name != approval {
+                        try VMShareFile.removeEntry(files.tools.appendingPathComponent(name))
+                    }
+                    try VMShareFile.write(Data(), to: files.tools.appendingPathComponent(approval), stagingIn: files.directory)
                 } catch { HelperIO.log("Could not prepare the read-only guest tools") }
                 try? copyTool(VMGuestSettings.scriptFileName, to: files.share, executable: true)
             }
@@ -508,6 +527,32 @@ final class MachineRunner: NSObject, VZVirtualMachineDelegate, NSWindowDelegate 
     }
 
     // MARK: The window
+
+    private func showToolsGuide(_ show: Bool) {
+        guard show, let window, let instructions = request.texts["toolsGuide"] else {
+            toolsGuide?.close()
+            toolsGuide = nil
+            return
+        }
+        if let toolsGuide {
+            toolsGuide.orderFront(nil)
+            return
+        }
+        let content = NSHostingView(rootView: Text(verbatim: instructions)
+            .textSelection(.enabled).lineSpacing(4).frame(width: 300, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true).padding(18))
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: content.fittingSize),
+                            styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.title = text("toolsTitle", "Update Lumen Tools")
+        panel.contentView = content
+        panel.isFloatingPanel = true
+        panel.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        let frame = window.screen?.visibleFrame ?? window.frame
+        panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - panel.frame.width - 16, y: frame.maxY - 16))
+        toolsGuide = panel
+        panel.orderFront(nil)
+    }
 
     private func showWindow(for machine: VZVirtualMachine) {
         let view = VZVirtualMachineView()

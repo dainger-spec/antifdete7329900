@@ -28,7 +28,8 @@ final class VMGuestUsageTests: XCTestCase {
         }
         let id = try String(contentsOf: request, encoding: .utf8)
         XCTAssertEqual(id.count, 32)
-        try await Task.sleep(for: .milliseconds(600))
+        // A busy guest can miss the previous seven-second deadline during sign-in.
+        try await Task.sleep(for: .seconds(8))
         try Data("\(id) 38 1 2 3".utf8).write(to: reply, options: .atomic)
         let result = try await task.value
         XCTAssertEqual(result?.cpuPercent, 38)

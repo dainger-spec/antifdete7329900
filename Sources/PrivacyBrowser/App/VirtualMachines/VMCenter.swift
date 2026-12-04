@@ -106,6 +106,9 @@ final class VMCenter: ObservableObject {
         var viaSystemProxy = false
         /// It was woken from a saved state at this start: it is as it was closed.
         var woke = false
+        var hasCurrentReport = false
+        var requestedToolsUpdate = false
+        var restartForTools = false
         /// Its macOS is being shut down (`shutDown`), not put to sleep.
         var shuttingDown = false
         /// Where its UDP (HTTP/3, WebRTC) goes in this run, as the check before the start found it.
@@ -1186,23 +1189,13 @@ final class VMCenter: ObservableObject {
             if event.woke == true {
                 startedAnew[id] = nil
             } else {
-                let now = Date()
-                startedAnew[id] = now
-                guests[id] = guests[id]?.asOf(start: now, written: nil)
+                let start = running[id]?.startedAt ?? Date()
+                startedAnew[id] = start
+                guests[id] = guests[id]?.asOf(start: start, written: nil)
             }
             // Woken or started anew, the saved state is used up.
             asleep.remove(id)
-            if pendingInitialStates.contains(id) { readGuestStatus(of: id) }
-            let launchID = running[id]?.launchID
-            // What the guest says of itself — its system, its tools, whether Lumen's picture is on
-            // its desktop — is read while it runs too, not only when it has stopped.
-            for delay in [25.0, 60, 120, 240] {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    guard let self, let launchID, self.running[id]?.launchID == launchID else { return }
-                    self.readGuestStatus(of: id)
-                }
-            }
+            readGuestStatus(of: id)
         case .traffic:
             // Said every two seconds while the machine's network carries anything: the rows that
             // show it are told once, and only of a change — not once for each of six fields.
@@ -1241,6 +1234,7 @@ final class VMCenter: ObservableObject {
     }
 
     private func ended(_ id: UUID, failure: VMProblem?) {
+        let restart = running[id]?.restartForTools == true && failure == nil && !closingLibrary
         if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
         helpers[id] = nil
         let files = library.machine(for: id)
@@ -1253,6 +1247,38 @@ final class VMCenter: ObservableObject {
         if library.machine(for: id).hasSavedState { asleep.insert(id) } else { asleep.remove(id) }
         readGuestStatus(of: id)
         measureDisk()
+        if restart { start(id) }
+    }
+
+    func restartForTools(_ id: UUID) {
+        guard running[id]?.phase == .running, !closingLibrary, isAllowed() else { return }
+        running[id]?.restartForTools = true
+        shutDown(id)
+    }
+
+    func updateTools(_ id: UUID) {
+        guard let state = running[id] else {
+            start(id)
+            running[id]?.requestedToolsUpdate = true
+            return
+        }
+        guard state.phase == .running, isAllowed() else { return }
+        let version = guests[id]?.toolsVersion ?? 0
+        guard version < VMGuestTools.version, guests[id]?.toolsRestartPending != true else { return }
+        if version >= VMGuestTools.checksOnWakeFrom {
+            let files = library.machine(for: id)
+            do {
+                try VMShareFile.write(Data(), to: files.share.appendingPathComponent("lumen-check-tools"),
+                                      stagingIn: files.directory)
+            } catch {
+                problems[id] = VMProblem(errorText(error))
+                return
+            }
+        }
+        if version >= VMGuestTools.readOnlyToolsFrom {
+            helpers[id]?.send(.toolsGuide(true))
+        }
+        showRunningMachine(id)
     }
 
     /// Shuts the machine's macOS down as its own menu would, whatever its instant wake says:
@@ -1337,6 +1363,7 @@ final class VMCenter: ObservableObject {
     /// Ends the machine now, as pulling a Mac's plug would: for one that does not shut down. One
     /// whose proxy is still being checked has no machine yet: its start is called off.
     func forceStop(_ id: UUID) {
+        if running[id]?.restartForTools == true { running[id]?.restartForTools = false }
         guard let helper = helpers[id] else { return stop(id) }
         helper.kill()
     }
@@ -1411,7 +1438,7 @@ final class VMCenter: ObservableObject {
                 var records: [UUID: (sleeping: Bool, guest: Result<VMGuestStatus, VMShareFile.Refusal>)] = [:]
                 for id in ids where onDisk?.contains(id) != false {
                     let files = library.machine(for: id)
-                    records[id] = (files.hasSavedState, VMGuestStatus.read(from: files.status))
+                    records[id] = (files.hasSavedState, VMGuestStatus.readMachine(files))
                 }
                 return records
             }.value
@@ -1448,18 +1475,36 @@ final class VMCenter: ObservableObject {
     private func readGuestStatus(of id: UUID) {
         pendingInitialStates.remove(id)
         let launchID = running[id]?.launchID
-        let url = library.machine(for: id).status
+        let files = library.machine(for: id)
         Task { [weak self] in
-            // And when it was written — read first, so that a file put in place meanwhile is taken
-            // as older, not newer: one from before the machine's macOS last started anew.
-            let (read, written) = await Task.detached(priority: .utility) { () -> (Result<VMGuestStatus, VMShareFile.Refusal>, Date?) in
-                let written = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-                return (VMGuestStatus.read(from: url), written)
-            }.value
-            guard let self, self.running[id]?.launchID == launchID, let profile = self.list.profile(id),
-                  let status = self.accepted(read) else { return }
-            let current = self.currentStatus(status, of: profile, written: written)
-            if self.guests[id] != current { self.guests[id] = current }
+            // Read serially for the lifetime of this launch. The installer can finish
+            // at any time, even when the machine has been awake for hours.
+            repeat {
+                let (read, written) = await Task.detached(priority: .utility) {
+                    let written = (try? FileManager.default.attributesOfItem(atPath: files.status.path))?[.modificationDate] as? Date
+                    return (VMGuestStatus.readMachine(files), written)
+                }.value
+                guard let self, self.running[id]?.launchID == launchID, let profile = self.list.profile(id) else { return }
+                if let status = self.accepted(read) {
+                    let current = self.currentStatus(status, of: profile, written: written)
+                    if self.guests[id] != current {
+                        self.guests[id] = current
+                        if (current.installedToolsVersion ?? 0) >= VMGuestTools.version {
+                            self.helpers[id]?.send(.toolsGuide(false))
+                        }
+                    }
+                    if let state = self.running[id], !state.hasCurrentReport,
+                       state.woke || (written ?? .distantPast) >= state.startedAt {
+                        self.running[id]?.hasCurrentReport = true
+                    }
+                    if self.running[id]?.requestedToolsUpdate == true, self.running[id]?.hasCurrentReport == true {
+                        self.running[id]?.requestedToolsUpdate = false
+                        self.updateTools(id)
+                    }
+                }
+                guard self.running[id]?.phase == .running else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            } while !Task.isCancelled
         }
     }
 
@@ -1622,6 +1667,7 @@ final class VMCenter: ObservableObject {
          "stopNow": L("vm.window.stopNow"), "cancel": L("common.cancel"), "stopping": L("vm.window.stopping"),
          "sleep": L("vm.window.sleep"), "sleeping": L("vm.window.sleeping"),
          "clipboard": L("vm.window.clipboard"),
+         "toolsTitle": L("vm.tools.updateButton"), "toolsGuide": L("vm.row.tools.updateManual"),
          "clipboardTools": L("vm.window.clipboardTools"),
          "clipboardImportOnly": L("vm.window.clipboardImportOnly"),
          "clipboardWait": L("vm.window.clipboardWait"),

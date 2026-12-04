@@ -46,18 +46,11 @@ if [ "$new" -gt "$old" ]; then
   printf 'Update Lumen Tools from %s to %s in this virtual machine.\n' "$old" "$new"
   /usr/bin/install -S -o root -g wheel -m 755 "$offered" "$installed" ||
     fail "The update did not complete. You can close this window and try again."
-elif [ "$base_update" = 0 ]; then
-  printf 'Lumen Tools %s is already installed.\n' "$old"
-  exit 0
-fi
-
-if [ "$base_update" = 0 ]; then
-  printf 'Lumen Tools %s installed. Shut down this virtual machine and start it again.\n' "$new"
-  exit 0
 fi
 
 # Report the version on disk without replacing the running daemon's status.
 actual="$(version "$installed")" || fail "Could not verify the installed tools."
+[ "$actual" -ge "$new" ] 2>/dev/null || fail "Could not verify the installed tools. Run Update Lumen Tools again."
 for share in "/Volumes/My Shared Files" "/Volumes/My Shared Files 1" /var/run/lumen-share; do
   [ -d "$share" ] && [ ! -L "$share" ] || continue
   here_id="$(/usr/bin/stat -f %d "$share")" || continue
@@ -67,9 +60,13 @@ for share in "/Volumes/My Shared Files" "/Volumes/My Shared Files 1" /var/run/lu
   if printf '%s\n' "$actual" > "$receipt" && /bin/chmod 644 "$receipt" &&
      [ ! -d "$share/lumen-tools-update.txt" ] &&
      /bin/mv -fh "$receipt" "$share/lumen-tools-update.txt"; then
-    printf 'Lumen Tools %s installed. Close the base system window in Lumen.\n' "$actual"
+      if [ "$base_update" = 1 ]; then
+        printf 'Lumen Tools %s installed. Close the base system window in Lumen.\n' "$actual"
+      else
+        printf 'Lumen Tools %s installed. Save your work and restart this machine from Lumen.\n' "$actual"
+      fi
     exit 0
   fi
   /bin/rm -f "$receipt"
 done
-fail "The tools are installed. Close and reopen the base system so Lumen can see the new version."
+fail "The tools are installed. Shut down and reopen this machine so Lumen can see the new version."
