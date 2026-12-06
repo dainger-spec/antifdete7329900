@@ -163,14 +163,17 @@ enum SafariTabs {
         guard let store = ProfileNetworkGuard.session?.dataStore,
               SafariChromeHost.isBrowserWindow(window), let owner = window.windowController else { return nil }
         let tab = selectedItem(in: window)
-        if let tab, let page = existingProfilePage(of: tab, in: store) { return page }
-        let controller = object(owner, "currentBrowserViewControllerForNavigationPurposes") as? NSViewController
-            ?? tab.flatMap { object($0, "currentBrowserViewController") as? NSViewController }
-        guard let controller, returnsObject(controller, "webView"),
-              PBCatchException({ controller.loadViewIfNeeded() }) == nil,
-              let page = object(controller, "webView") as? WKWebView,
-              page.configuration.websiteDataStore === store else { return nil }
-        return page
+        // During a process swap the window and the tab can briefly name different controllers.
+        let controllers = [tab.flatMap { object($0, "currentBrowserViewController") as? NSViewController },
+                           object(owner, "currentBrowserViewControllerForNavigationPurposes") as? NSViewController]
+        var tried: Set<ObjectIdentifier> = []
+        for case let controller? in controllers where tried.insert(ObjectIdentifier(controller)).inserted {
+            guard returnsObject(controller, "webView") else { continue }
+            _ = PBCatchException { controller.loadViewIfNeeded() }
+            if let page = object(controller, "webView") as? WKWebView,
+               page.configuration.websiteDataStore === store { return page }
+        }
+        return tab.flatMap { existingProfilePage(of: $0, in: store) }
     }
 
     /// A new window or restored tab can display an address before its WebKit page is ready.
@@ -178,31 +181,57 @@ enum SafariTabs {
     static func openingPage(in window: NSWindow, tab: NSObject?) -> WKWebView? {
         guard let store = ProfileNetworkGuard.session?.dataStore else { return nil }
         if let tab {
-            if let page = existingProfilePage(of: tab, in: store) { return page }
-            guard selectedItem(in: window) === tab else { return nil }
+            // Background restores must stay in their own tab. The selected tab may
+            // still report its old web view while the replacement is already visible.
+            guard selectedItem(in: window) === tab else { return existingProfilePage(of: tab, in: store) }
         }
         if let page = SafariChromeHost.frontPage(in: window), page.configuration.websiteDataStore === store { return page }
+        if let tab, let page = existingProfilePage(of: tab, in: store), page.window === window { return page }
         return preparePage(in: window)
     }
 
     static func startWebPage(_ address: URL, in window: NSWindow) {
         let tab = selectedItem(in: window)
-        if let page = openingPage(in: window, tab: tab), page.load(URLRequest(url: address)) != nil { return }
-        if let tab { _ = SafariChrome.load(address, in: tab) }
-        let initialIntent = AddressBarCommit.current
-        Task { @MainActor [weak window] in
-            for _ in 0..<12 {
-                try? await Task.sleep(for: .milliseconds(150))
-                guard let window, window.isVisible || window.isMiniaturized else { return }
-                if let latest = AddressBarCommit.current, latest !== initialIntent, latest.window === window { return }
-                if let tab, let selected = selectedItem(in: window), selected !== tab { return }
-                guard let page = openingPage(in: window, tab: tab) else { continue }
-                // The native request, its redirect or a later navigation already owns this page.
-                if page.isLoading || page.url.map(OpenTabs.isRestorable) == true { return }
-                if page.load(URLRequest(url: address)) != nil { return }
-            }
-            log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
+        let firstTab = tab.map(ObjectIdentifier.init)
+        let initialIntent = AddressBarCommit.current.map(ObjectIdentifier.init)
+        let requested = NSHashTable<WKWebView>.weakObjects()
+        if let page = openingPage(in: window, tab: tab),
+           (page.isLoading && page.url.map(OpenTabs.isRestorable) == true) || load(address, in: page) {
+            requested.add(page)
+        } else if let tab {
+            _ = SafariChrome.load(address, in: tab)
         }
+        Task { @MainActor [weak window] in
+            var target = firstTab
+            for _ in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, !isLeaving, let window, window.isVisible || window.isMiniaturized else { return }
+                if let latest = AddressBarCommit.current, ObjectIdentifier(latest) != initialIntent, latest.window === window { return }
+                let selected = selectedItem(in: window)
+                if let selected {
+                    let id = ObjectIdentifier(selected)
+                    if let target, id != target { return }
+                    target = id
+                } else if target != nil {
+                    continue
+                }
+                guard let page = openingPage(in: window, tab: selected) else { continue }
+                if page.backForwardList.currentItem.map({ OpenTabs.isRestorable($0.url) }) == true { return }
+                // The address can be visible before the replacement view starts any load.
+                // Follow the tab, but never replay a request in the same web view.
+                if !requested.contains(page), page.isLoading || load(address, in: page) { requested.add(page) }
+            }
+            if requested.allObjects.isEmpty {
+                log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
+            }
+        }
+    }
+
+    static func load(_ address: URL, in page: WKWebView) -> Bool {
+        guard page.configuration.websiteDataStore === ProfileNetworkGuard.session?.dataStore else { return false }
+        var navigation: WKNavigation?
+        let failure = PBCatchException { navigation = page.load(URLRequest(url: address)) }
+        return failure == nil && navigation != nil
     }
 
     /// The tab's page; nil for a tab without one, and for a tab left on an address that became a
@@ -406,7 +435,7 @@ enum SafariTabs {
     private(set) static var reopenedInPart = false
     /// The profile's last window has closed, or every window is closing for a stop: what the
     /// profile leaves open has been read, and windows on their way out are not read again.
-    private static var isLeaving = false
+    private(set) static var isLeaving = false
 
     private static var readCompleteStrip = false
     private static var watching = false

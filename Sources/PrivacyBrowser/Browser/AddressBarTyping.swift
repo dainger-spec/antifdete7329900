@@ -100,7 +100,8 @@ enum AddressBarTyping {
         let original = method_getImplementation(method)
         let native = unsafeBitCast(original, to: Load.self)
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
-            if url.host == base.host, item === tab || url.path?.hasPrefix("/lumen-restore-") == true { return }
+            if url.host == base.host,
+               item === tab || url.path?.hasPrefix("/lumen-restore-") == true || url.path == "/lumen-delayed-start" { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -175,7 +176,38 @@ enum AddressBarTyping {
               SafariChromeHost.frontPage(in: window)?.url != abandoned, SafariChrome.noticesPresented == notices else {
             return (false, "a pending address survived switching tabs or raised a notice")
         }
-        return (true, "startup, search, typed address and restored tabs rendered; switching tabs cancelled the pending address")
+        let slow = base.appendingPathComponent("lumen-delayed-start")
+        let loadSelector = #selector(WKWebView.load(_:))
+        guard let loadMethod = class_getInstanceMethod(WKWebView.self, loadSelector) else {
+            return (false, "no web view loader for the delayed startup fixture")
+        }
+        typealias LoadRequest = @convention(c) (WKWebView, Selector, NSURLRequest) -> Unmanaged<WKNavigation>?
+        let loadImplementation = method_getImplementation(loadMethod)
+        let loadRequest = unsafeBitCast(loadImplementation, to: LoadRequest.self)
+        let acceptAfter = ProcessInfo.processInfo.systemUptime + 2.6
+        var deferred = 0
+        let delay: @convention(block) (WKWebView, NSURLRequest) -> Unmanaged<WKNavigation>? = { view, request in
+            if request.url == slow, ProcessInfo.processInfo.systemUptime < acceptAfter {
+                deferred += 1
+                return nil
+            }
+            return loadRequest(view, loadSelector, request)
+        }
+        let delayedLoad = imp_implementationWithBlock(delay)
+        method_setImplementation(loadMethod, delayedLoad)
+        defer {
+            method_setImplementation(loadMethod, loadImplementation)
+            imp_removeBlock(delayedLoad)
+        }
+        guard let delayedController = SafariChrome.openWindow(address: slow), let delayedWindow = delayedController.window else {
+            return (false, "no window for the delayed startup fixture")
+        }
+        delayedController.showWindow(nil)
+        defer { delayedWindow.close() }
+        guard await rendered(slow, in: delayedWindow), deferred > 0 else {
+            return (false, "startup did not render after WebKit was initially unable to navigate")
+        }
+        return (true, "startup, delayed startup, search, typed address and restored tabs rendered; switching tabs cancelled the pending address")
     }
 
     /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.

@@ -86,7 +86,7 @@ enum AddressBarCommit {
         AddressBarSearchClick.install()
         _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
-                guard let intent = current, !intent.settled, let editor = note.object as? NSTextView,
+                guard let intent = current, !intent.settled || intent.rescued != nil, let editor = note.object as? NSTextView,
                       let window = intent.window, addressBarEditor(in: window) === editor,
                       let event = NSApp.currentEvent, event.timestamp > intent.beganUptime,
                       [.keyDown, .leftMouseDown, .leftMouseUp].contains(event.type) else { return }
@@ -146,7 +146,7 @@ enum AddressBarCommit {
             }
             MainActor.assumeIsolated {
                 if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
-                    guard let intent = current, !intent.settled, intent.window === window,
+                    guard let intent = current, !intent.settled || intent.rescued != nil, intent.window === window,
                           let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
                     let before = editor.string
                     original(window, selector, event)
@@ -433,9 +433,9 @@ enum AddressBarCommit {
            ObjectIdentifier(selected) != original { return true }
         let front = SafariChromeHost.frontPage(in: window)
         if let front, front !== intent.page {
-            // A start tab getting its first, still-empty web view has not navigated yet.
-            if intent.page == nil { return front.isLoading || (front.url != nil && front.url?.absoluteString != "about:blank") }
-            return true
+            // Safari can swap an empty web view into the same tab and display
+            // the requested address before its WebKit navigation starts.
+            return front.isLoading || front.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } == true
         }
         guard let url = front?.url else { return false }
         return url != intent.pageURL && !intent.previousNavigationURLs.contains(url)
@@ -513,8 +513,8 @@ enum AddressBarCommit {
 
     private static func loadInPage(_ url: URL, for intent: Intent, place: String) {
         Task { @MainActor in
-            for attempt in 0...8 {
-                guard current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
+            for attempt in 0...24 {
+                guard !SafariTabs.isLeaving, current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
                 let selected = SafariTabs.selectedItem(in: window)
                 if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID,
@@ -522,8 +522,8 @@ enum AddressBarCommit {
                     return
                 }
                 // The start tab may still be attaching its web view.
-                if attempt < 8 {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
+                if attempt < 24 {
+                    try? await Task.sleep(for: .milliseconds(200))
                 }
             }
             failedToLoad(place)
@@ -531,11 +531,8 @@ enum AddressBarCommit {
     }
 
     private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?) -> Bool {
-        var navigation: WKNavigation?
-        let failure = PBCatchException {
-            navigation = SafariTabs.openingPage(in: window, tab: tab)?.load(URLRequest(url: url))
-        }
-        return failure == nil && navigation != nil
+        guard let page = SafariTabs.openingPage(in: window, tab: tab) else { return false }
+        return SafariTabs.load(url, in: page)
     }
 
     /// Nothing could load what was asked: the window says so, never silence.
