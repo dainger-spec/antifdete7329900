@@ -53,11 +53,11 @@ enum AddressBarCommit {
         var settled = false
         var observations: [NSKeyValueObservation] = []
 
-        init(typed: String, window: NSWindow, page: WKWebView?) {
+        init(typed: String, window: NSWindow, page: WKWebView?, pageURL: URL?) {
             self.typed = typed
             self.window = window
             self.page = page
-            self.pageURL = page?.url
+            self.pageURL = pageURL
         }
     }
 
@@ -351,7 +351,8 @@ enum AddressBarCommit {
         if visible == nil, let tab, let store = ProfileNetworkGuard.session?.dataStore {
             page = SafariTabs.existingProfilePage(of: tab, in: store)
         }
-        let intent = Intent(typed: typed, window: window, page: page)
+        let intent = Intent(typed: typed, window: window, page: page,
+                            pageURL: page?.url ?? tab.flatMap { SafariTabs.address(of: $0) })
         intent.initialTabID = tab.map(ObjectIdentifier.init)
         if let previous = current, previous.window === window, previous.rescued != nil || previous.confirmedSearch != nil, let page = intent.page,
            page === previous.page, page.isLoading || (previous.rescued != nil && Date().timeIntervalSince(previous.at) < freshness) {
@@ -364,8 +365,8 @@ enum AddressBarCommit {
         current = intent
         if let page = intent.page {
             let started: @MainActor (URL?) -> Void = { [weak intent] url in
-                guard let intent, current === intent, !intent.navigationStarted else { return }
-                if let url, intent.previousNavigationURLs.contains(url) { return }
+                guard let intent, current === intent, !intent.navigationStarted,
+                      representsNewNavigation(url, for: intent) else { return }
                 intent.navigationStarted = true
                 // The commit's own frames, by name: the path from Return to a page loading.
                 AddressBarCommit.lastNavigationFrames = Array(Thread.callStackSymbols.dropFirst(2).prefix(36).map { line in
@@ -435,10 +436,21 @@ enum AddressBarCommit {
         if let front, front !== intent.page {
             // Safari can swap an empty web view into the same tab and display
             // the requested address before its WebKit navigation starts.
-            return front.isLoading || front.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } == true
+            if front.isLoading, representsNewNavigation(front.url, for: intent) { return true }
+            return representsNewNavigation(front.backForwardList.currentItem?.url, for: intent)
         }
         guard let url = front?.url else { return false }
-        return url != intent.pageURL && !intent.previousNavigationURLs.contains(url)
+        return url != intent.pageURL && representsNewNavigation(url, for: intent)
+    }
+
+    private static func representsNewNavigation(_ url: URL?, for intent: Intent) -> Bool {
+        guard let url, OpenTabs.isRestorable(url) else { return false }
+        let requested = intent.confirmedSearch ?? intent.submittedWebsite
+        if WebAddress.isSameDocument(url, requested) { return true }
+        // Showing or reloading the previous document while Safari replaces the
+        // page must not consume a Return for a different address or search.
+        return !WebAddress.isSameDocument(url, intent.pageURL)
+            && !intent.previousNavigationURLs.contains { WebAddress.isSameDocument($0, url) }
     }
 
     private static func settle(_ intent: Intent, last: Bool) {

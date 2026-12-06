@@ -129,6 +129,9 @@ enum AddressBarTyping {
             AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: nil) {
                 if search {
                     AddressBarCommit.confirmSearch(url, text: text, in: window)
+                    // A view that reopens the previous document during a process swap must
+                    // not be mistaken for having started the confirmed search.
+                    _ = page.reload()
                     NSException(name: .invalidArgumentException, reason: "Controlled unavailable navigation", userInfo: nil).raise()
                 } else {
                     // Safari may put the last committed address back into the editor after Return.
@@ -204,10 +207,23 @@ enum AddressBarTyping {
         }
         delayedController.showWindow(nil)
         defer { delayedWindow.close() }
+        func showsLoadingCover() -> Bool {
+            SafariChromeHost.frontPage(in: delayedWindow)?.subviews.contains { $0 is SafariTabs.FirstPageDisplay } == true
+        }
+        for _ in 0..<20 {
+            if showsLoadingCover() { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard showsLoadingCover() else { return (false, "the opening page showed without its loading cover") }
         guard await rendered(slow, in: delayedWindow), deferred > 0 else {
             return (false, "startup did not render after WebKit was initially unable to navigate")
         }
-        return (true, "startup, delayed startup, search, typed address and restored tabs rendered; switching tabs cancelled the pending address")
+        for _ in 0..<30 {
+            if !showsLoadingCover() { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard !showsLoadingCover() else { return (false, "the loading cover stayed over the rendered page") }
+        return (true, "startup, delayed startup, search, typed address and restored tabs rendered; the loading cover cleared")
     }
 
     /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.

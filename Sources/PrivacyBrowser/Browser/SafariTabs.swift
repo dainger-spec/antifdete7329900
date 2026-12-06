@@ -195,15 +195,20 @@ enum SafariTabs {
         let firstTab = tab.map(ObjectIdentifier.init)
         let initialIntent = AddressBarCommit.current.map(ObjectIdentifier.init)
         let requested = NSHashTable<WKWebView>.weakObjects()
-        if let page = openingPage(in: window, tab: tab),
-           (page.isLoading && page.url.map(OpenTabs.isRestorable) == true) || load(address, in: page) {
+        let display = FirstPageDisplay()
+        let firstPage = openingPage(in: window, tab: tab)
+        if let page = firstPage,
+           (page.isLoading && WebAddress.isSameDocument(page.url, address)) || load(address, in: page) {
             requested.add(page)
         } else if let tab {
             _ = SafariChrome.load(address, in: tab)
         }
+        if let firstPage { display.attach(to: firstPage) }
         Task { @MainActor [weak window] in
+            defer { display.removeFromSuperview() }
             var target = firstTab
-            for _ in 0..<25 {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, !isLeaving, let window, window.isVisible || window.isMiniaturized else { return }
                 if let latest = AddressBarCommit.current, ObjectIdentifier(latest) != initialIntent, latest.window === window { return }
@@ -216,7 +221,11 @@ enum SafariTabs {
                     continue
                 }
                 guard let page = openingPage(in: window, tab: selected) else { continue }
-                if page.backForwardList.currentItem.map({ OpenTabs.isRestorable($0.url) }) == true { return }
+                display.attach(to: page)
+                if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
+                    if display.hasPainted(page, committed: committed) { return }
+                    continue
+                }
                 // The address can be visible before the replacement view starts any load.
                 // Follow the tab, but never replay a request in the same web view.
                 if !requested.contains(page), page.isLoading || load(address, in: page) { requested.add(page) }
@@ -224,6 +233,66 @@ enum SafariTabs {
             if requested.allObjects.isEmpty {
                 log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
             }
+        }
+    }
+
+    /// Cover only the page area. Safari's controls stay available while the selected
+    /// profile view is attaching, loading its document and drawing its first frame.
+    final class FirstPageDisplay: NSView {
+        private var committedURL: URL?
+        private var painted = false
+        private var checking = false
+
+        init() {
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            autoresizingMask = [.width, .height]
+            let indicator = NSProgressIndicator()
+            indicator.style = .spinning
+            indicator.controlSize = .small
+            indicator.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(indicator)
+            NSLayoutConstraint.activate([indicator.centerXAnchor.constraint(equalTo: centerXAnchor),
+                                         indicator.centerYAnchor.constraint(equalTo: centerYAnchor)])
+            indicator.startAnimation(nil)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func attach(to page: WKWebView) {
+            guard superview !== page else { return }
+            removeFromSuperview()
+            committedURL = nil
+            painted = false
+            checking = false
+            frame = page.bounds
+            page.addSubview(self, positioned: .above, relativeTo: nil)
+        }
+
+        func hasPainted(_ page: WKWebView, committed: URL) -> Bool {
+            if committedURL != committed {
+                committedURL = committed
+                painted = false
+                checking = false
+            }
+            if painted { return true }
+            guard !checking else { return false }
+            checking = true
+            // The second animation frame comes after the browser could draw the document.
+            // Use an isolated world and let the enclosing startup deadline cover a stalled site.
+            page.callAsyncJavaScript("""
+                return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
+                    resolve(document.body && document.readyState !== "loading" ? location.href : null))));
+                """, arguments: [:], in: nil, in: .defaultClient) { [weak self, weak page] result in
+                guard let self, let page, self.superview === page, self.committedURL == committed else { return }
+                self.checking = false
+                guard let address = try? result.get() as? String else { return }
+                self.painted = WebAddress.isSameDocument(URL(string: address), committed)
+            }
+            return false
         }
     }
 
@@ -236,7 +305,7 @@ enum SafariTabs {
 
     /// The tab's page; nil for a tab without one, and for a tab left on an address that became a
     /// download (a link to a file opened in a tab of its own): that is no page to open again.
-    private static func address(of item: NSObject) -> URL? {
+    static func address(of item: NSObject) -> URL? {
         guard let url = statedAddress(of: item), !HostedDownloads.shared.addresses.contains(url) else { return nil }
         return url
     }
@@ -1006,6 +1075,10 @@ enum SafariTabs {
     private static func submit(_ entry: PendingPage, tracking loading: NSHashTable<WKWebView>) {
         guard let item = entry.item, let window = item.tabView?.window, isOpen(window),
               canLoadRestoredAddress(entry, in: item) else { return }
+        if entry.selected {
+            startWebPage(entry.address, in: window)
+            return
+        }
         if let page = openingPage(in: window, tab: item) {
             guard page.url.map(OpenTabs.isRestorable) != true else { return }
             if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
@@ -1026,7 +1099,7 @@ enum SafariTabs {
                 if page.url.map(OpenTabs.isRestorable) == true ||
                     (page.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) == true { return }
                 if page.isLoading { continue }
-                if !entry.selected && loading.allObjects.lazy.filter({ $0.isLoading }).prefix(3).count >= 3 { continue }
+                if loading.allObjects.lazy.filter({ $0.isLoading }).prefix(3).count >= 3 { continue }
                 if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
             }
         }
