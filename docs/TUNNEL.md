@@ -199,9 +199,10 @@ manager asks where the proxy's TCP leaves from (`ProxyExitLookup`): Cloudflare's
 through the proxy only, regardless of the profile's bypass list. The hostname gives proxies
 that refuse numeric destinations another way to reach the trace. The trace must report an IPv4
 exit. The UDP check already uses Cloudflare's STUN server. The relay only when the STUN answer's address and the trace's are the same; every
-allocation of the relay is then held to that address (`TunnelRoute.exit`): a proxy that sends a
-later association's UDP from elsewhere — a pool, a rotation since the launch — gets no relayed
-address for it (403), and an IPv6 relay next to an IPv4 exit none either. Different addresses:
+allocation of the relay is then held to that address (`TunnelRoute.exit`). The launch check and
+TURN allocation each try one fresh association if the proxy initially uses a different exit.
+If the second attempt also differs, the allocation gets no relayed address (403). An IPv6
+relay likewise cannot use an IPv4 exit. Different addresses:
 "its proxy sends UDP out from another address than its TCP"; no exit found: "the address its
 proxy leaves from could not be found out", and if it repeats, that the proxy does not let the
 check through.

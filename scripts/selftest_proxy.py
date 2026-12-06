@@ -1242,13 +1242,13 @@ def rtc_page(run: str, mode: str) -> bytes:
             f"<body><p>WebRTC {mode}</p><script>{script}</script></body></html>").encode()
 
 
-def stun_binding_answer(request: bytes, public_port: int) -> bytes:
+def stun_binding_answer(request: bytes, public_port: int, public_ip: str = UDP_PUBLIC_IP) -> bytes:
     """The STUN Binding success (RFC 5389) for `request`, with XOR-MAPPED-ADDRESS the association's
     public address. None when `request` is no Binding request."""
     if len(request) < 20 or request[0:2] != b"\x00\x01" or request[4:8] != b"\x21\x12\xa4\x42":
         return None
     transaction = request[8:20]
-    ip = socket.inet_aton(UDP_PUBLIC_IP)
+    ip = socket.inet_aton(public_ip)
     xport = public_port ^ 0x2112
     xip = bytes(b ^ m for b, m in zip(ip, b"\x21\x12\xa4\x42"))
     attribute = struct.pack("!HH", 0x0020, 8) + b"\x00\x01" + struct.pack("!H", xport) + xip
@@ -1276,6 +1276,9 @@ def parse_socks_udp(datagram: bytes):
     if len(rest) < 2:
         return None
     return host, struct.unpack("!H", rest[:2])[0], rest[2:]
+
+
+ROTATING_STUN_FIRST_ASSOCIATION = {}
 
 
 def run_udp_association(relay: socket.socket, public_port: int, control: socket.socket) -> None:
@@ -1314,7 +1317,13 @@ def run_udp_association(relay: socket.socket, public_port: int, control: socket.
             with UDP_LOCK:
                 UDP_STATS["toPeerUndelivered"].append(f"{host}:{port}")
             continue
-        answer = stun_binding_answer(payload, public_port)
+        response_ip = UDP_PUBLIC_IP
+        if host == "rotating-stun.selftest.invalid":
+            with UDP_LOCK:
+                first_port = ROTATING_STUN_FIRST_ASSOCIATION.setdefault(host, public_port)
+            if public_port == first_port:
+                response_ip = "203.0.113.78"
+        answer = stun_binding_answer(payload, public_port, response_ip)
         if answer is not None:
             if host == "silent-stun.selftest.invalid":
                 continue

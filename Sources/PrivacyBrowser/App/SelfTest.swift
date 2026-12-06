@@ -3936,6 +3936,10 @@ final class SelfTest {
             check("proxy checker, UDP: the next trace restores WebRTC when the first cannot give a TCP exit",
                   recovered.support == .supported && recovered.exit?.description == "203.0.113.77")
             ProxyExitLookup.endpoints = [trace]
+            let rotated = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test",
+                                                       stunServers: ["rotating-stun.selftest.invalid:3478"])
+            check("proxy checker, UDP: a fresh association can match the original TCP exit",
+                  rotated.support == .supported && rotated.exit?.description == "203.0.113.77")
             let wholeStarted = Date()
             let carries = await ProxyChecker.check(withUDP)
             let wholeSeconds = Date().timeIntervalSince(wholeStarted)
@@ -3946,6 +3950,9 @@ final class SelfTest {
                   plain.isAlive && plain.udp == .unsupported && plain.udpLabel == .unsupported, String(describing: plain))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace?ip=203.0.113.78")!]
             let apart = await ProxyChecker.check(withUDP)
+            let mismatch = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test")
+            check("proxy checker, UDP: a persistent mismatch still prevents WebRTC",
+                  mismatch.support == .elsewhere && mismatch.exit == nil)
             check("proxy checker, UDP: UDP that leaves from another address than the pages is reported separately",
                   apart.isAlive && apart.udp == .elsewhere && apart.udpLabel == .elsewhere, String(describing: apart))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/pb-no-trace")!]

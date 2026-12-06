@@ -81,6 +81,7 @@ public final class TURNServer {
         let tuple: FiveTuple
         let family: IPAddr.Family
         var relay: PeerRelay?
+        var relayAttempt = 0
         /// Nil until the relay is ready.
         var relayed: SocketAddress?
         var expiresAt: Double
@@ -313,26 +314,31 @@ public final class TURNServer {
     }
 
     /// The association of an admitted allocation, through the profile's proxy.
-    private func openRelay(for allocation: Allocation, message: STUNMessage) {
+    private func openRelay(for allocation: Allocation, message: STUNMessage, attempt: Int = 1) {
         let tuple = allocation.tuple
         let family = allocation.family
+        allocation.relayAttempt = attempt
+        close(allocation)
         let relay = relays.openRelay(for: route, family: family, onReady: { [weak self, weak allocation] result in
-            guard let self, let allocation, self.allocations[tuple] === allocation else { return }
+            guard let self, let allocation, self.allocations[tuple] === allocation,
+                  allocation.relayAttempt == attempt else { return }
             self.relayReady(allocation, message: message, result: result)
         }, onReceive: { [weak self, weak allocation] peer, payload in
-            guard let self, let allocation, self.allocations[tuple] === allocation else { return }
+            guard let self, let allocation, self.allocations[tuple] === allocation,
+                  allocation.relayAttempt == attempt else { return }
             self.receiveFromPeer(peer, payload, allocation: allocation)
         }, onClosed: { [weak self, weak allocation] in
             // Without its association the allocation cannot carry anything: drop it. libwebrtc's
             // next Refresh then gets 437, which ends that TURN port (its connections are pruned);
             // a new gathering or an ICE restart allocates again, through a new association.
-            guard let self, let allocation, self.allocations[tuple] === allocation else { return }
+            guard let self, let allocation, self.allocations[tuple] === allocation,
+                  allocation.relayAttempt == attempt else { return }
             self.log("relay of \(tuple.client) closed by the proxy")
             self.close(allocation)
             self.allocations[tuple] = nil
         })
         // A relay may fail before `openRelay` returns: the allocation is gone then, and so must the relay be.
-        if allocations[tuple] === allocation {
+        if allocations[tuple] === allocation, allocation.relayAttempt == attempt {
             allocation.relay = relay
         } else {
             relay.close()
@@ -351,7 +357,11 @@ public final class TURNServer {
             // than no WebRTC. A proxy that sends its UDP elsewhere, or moved since the launch's
             // check, gets no relayed address; nor does a route whose exit is not known.
             log("allocation \(tuple.client): the proxy's UDP leaves from \(relayed.ip), its TCP from \(route.exit.map { "\($0)" } ?? "an unknown address")")
-            fail(allocation, message: message, code: 403, reason: "Forbidden")
+            if route.exit != nil, allocation.relayAttempt == 1 {
+                openRelay(for: allocation, message: message, attempt: 2)
+            } else {
+                fail(allocation, message: message, code: 403, reason: "Forbidden")
+            }
         case let .success(relayed):
             allocation.relayed = relayed
             // The mapped address is the proxy's egress as well: the client's own is this Mac's.

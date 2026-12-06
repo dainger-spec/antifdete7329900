@@ -1006,11 +1006,12 @@ final class ProfileManager: ObservableObject {
     /// same time), the one sites see the pages come from. That address comes back with `.supported`
     /// alone, for the relay to hold every allocation to it (`TunnelRoute.exit`). Internal for the
     /// self-test.
-    static func proxyUDP(_ proxy: ProxySettings, userAgent: String) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
+    static func proxyUDP(_ proxy: ProxySettings, userAgent: String,
+                         stunServers: [String] = TunnelAddressing.defaultSTUNServers) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
         guard proxy.kind == .socks5 else { return (.unsupported, nil) }
         guard let port = UInt16(exactly: proxy.port), port != 0 else { return (.unknown, nil) }
-        async let outcome = ProxyUDPCheck.run(proxy: SOCKSProxy(host: proxy.host, port: port,
-                                                                username: proxy.username, password: proxy.password))
+        let socks = SOCKSProxy(host: proxy.host, port: port, username: proxy.username, password: proxy.password)
+        async let outcome = ProxyUDPCheck.run(proxy: socks, stunServers: stunServers)
         async let tcpExit = ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent)
         let egress: SocketAddress
         switch await outcome {
@@ -1022,11 +1023,19 @@ final class ProfileManager: ObservableObject {
             webRTCLog.notice("WebRTC: where the proxy's TCP leaves from could not be found out, so its UDP cannot be compared with it")
             return (.exitUnknown, nil)
         }
-        guard egress.ip == exit else {
-            webRTCLog.notice("WebRTC: the proxy's UDP leaves from another address than its TCP (\(egress.ip.description, privacy: .private) against \(exit.description, privacy: .private))")
-            return (.elsewhere, nil)
+        if egress.ip == exit { return (.supported, exit) }
+
+        // Each UDP association can get a different exit from a proxy pool. Try
+        // one fresh association against the same TCP exit. The TURN server still
+        // checks the exit of each allocation before giving it to the profile.
+        if !Task.isCancelled,
+           case let .supported(retry) = await ProxyUDPCheck.run(proxy: socks, timeout: 6, stunServers: stunServers),
+           retry.ip == exit {
+            webRTCLog.notice("WebRTC: the proxy's second UDP association matched its TCP exit")
+            return (.supported, exit)
         }
-        return (.supported, exit)
+        webRTCLog.notice("WebRTC: no UDP association matched the proxy's TCP exit (first UDP exit \(egress.ip.description, privacy: .private), TCP exit \(exit.description, privacy: .private))")
+        return (.elsewhere, nil)
     }
 
     // MARK: The relay of a link or an OpenVPN connection

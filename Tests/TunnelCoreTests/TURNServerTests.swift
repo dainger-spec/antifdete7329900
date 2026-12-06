@@ -447,6 +447,33 @@ final class TURNServerTests: XCTestCase {
         return (try XCTUnwrap(STUNMessage.parse(try XCTUnwrap(answers.last))), server)
     }
 
+    func testAllocationRetriesOnceWithoutPublishingTheFirstAddress() throws {
+        relays.egress = [:]
+        let attributes: [(UInt16, [UInt8])] = [(STUNMessage.Attribute.requestedTransport, [17, 0, 0, 0])]
+        let challenge = try exchange(turn.request(.allocate, attributes, authenticated: false))
+        turn.nonce = try XCTUnwrap(challenge.attribute(STUNMessage.Attribute.nonce))
+        let request = turn.request(.allocate, attributes)
+        sent.removeAll()
+        server.receive(request, from: client, to: relayAddress)
+
+        let first = try XCTUnwrap(relays.relays.first)
+        first.onReady(.success(SocketAddress(ip: IPAddr("203.0.113.10")!, port: 40002)))
+        XCTAssertTrue(first.closed)
+        XCTAssertEqual(relays.relays.count, 2)
+        server.receive(request, from: client, to: relayAddress)
+        first.onClosed()
+        first.onReady(.success(egress))
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(server.allocationCount, 1)
+        XCTAssertEqual(relays.relays.count, 2)
+
+        relays.relays[1].onReady(.success(egress))
+        let answer = try XCTUnwrap(STUNMessage.parse(try XCTUnwrap(sent.last)))
+        XCTAssertEqual(answer.messageClass, .success)
+        XCTAssertEqual(STUNMessage.decodeXorAddress(try XCTUnwrap(answer.attribute(STUNMessage.Attribute.xorRelayedAddress)),
+                                                   transactionID: answer.transactionID), egress)
+    }
+
     func testTheExitsOwnAddressOnAnotherPortIsTheRelayedAddress() throws {
         let (answer, server) = try allocate(on: route("one-address"), egress: SocketAddress(ip: IPAddr("203.0.113.9")!, port: 52_000))
         XCTAssertEqual(answer.messageClass, .success)
