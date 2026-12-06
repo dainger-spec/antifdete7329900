@@ -216,6 +216,15 @@ enum ProfileSealCheck {
         try expect(try Data(contentsOf: archive) == saved, "Changed archive")
         try expect(try Data(contentsOf: sample) == newer, "Changed working copy")
         try expect(try !Data(contentsOf: marker).isEmpty, "Lost review record")
+
+        // Once the live owner has closed, a tree left partially removed can
+        // contain only archived files even though the earlier seal marked it uncertain.
+        try fm.removeItem(at: sample)
+        try expect(try await again.prepareForLaunch(profileID: id, key: key) == .archive,
+                   "Verified removal residue blocked launch")
+        try expect(try Data(contentsOf: sample) == Data("old".utf8), "Incomplete archive restore")
+        try expect(try Data(contentsOf: archive) == saved, "Recovery rewrote the archive")
+        try expect(!fm.fileExists(atPath: marker.path), "Recovery left the profile blocked")
     }
 
     private static func restrict(_ root: URL, leaving bytes: Int) throws -> URL {

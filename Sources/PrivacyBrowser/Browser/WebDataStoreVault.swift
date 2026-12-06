@@ -502,10 +502,13 @@ final class WebDataStoreVault {
             let record: Data
             do { record = try Data(contentsOf: marker) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
-            if record == Self.uncertainRemoval { throw VaultError.uncertainRemoval }
-            if record.isEmpty || record == Self.pendingRemoval {
+            // Older releases permanently blocked uncertain seals. Recheck them
+            // offline using the authenticated archive, just as for interrupted
+            // removals. A real difference still preserves both copies.
+            let needsComparison = record == Self.pendingRemoval || record == Self.uncertainRemoval
+            if record.isEmpty || needsComparison {
                 let directories = layout.discoverDirectories(for: profileID)
-                if record == Self.pendingRemoval {
+                if needsComparison {
                     var roots: [String: URL] = [:]
                     for directory in directories {
                         let label = try layout.label(for: directory)
