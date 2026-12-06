@@ -1025,14 +1025,16 @@ final class ProfileManager: ObservableObject {
         }
         if egress.ip == exit { return (.supported, exit) }
 
-        // Each UDP association can get a different exit from a proxy pool. Try
-        // one fresh association against the same TCP exit. The TURN server still
-        // checks the exit of each allocation before giving it to the profile.
-        if !Task.isCancelled,
-           case let .supported(retry) = await ProxyUDPCheck.run(proxy: socks, timeout: 6, stunServers: stunServers),
-           retry.ip == exit {
-            webRTCLog.notice("WebRTC: the proxy's second UDP association matched its TCP exit")
-            return (.supported, exit)
+        // A proxy pool can give different exits to consecutive associations.
+        // Keep the same measured TCP exit and allow up to two bounded retries.
+        for attempt in 2...3 {
+            guard !Task.isCancelled else { break }
+            guard case let .supported(retry) = await ProxyUDPCheck.run(proxy: socks, timeout: 5, stunServers: stunServers)
+            else { break }
+            if retry.ip == exit {
+                webRTCLog.notice("WebRTC: UDP association \(attempt, privacy: .public) matched the proxy's TCP exit")
+                return (.supported, exit)
+            }
         }
         webRTCLog.notice("WebRTC: no UDP association matched the proxy's TCP exit (first UDP exit \(egress.ip.description, privacy: .private), TCP exit \(exit.description, privacy: .private))")
         return (.elsewhere, nil)

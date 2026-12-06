@@ -3938,7 +3938,7 @@ final class SelfTest {
             ProxyExitLookup.endpoints = [trace]
             let rotated = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test",
                                                        stunServers: ["rotating-stun.selftest.invalid:3478"])
-            check("proxy checker, UDP: a fresh association can match the original TCP exit",
+            check("proxy checker, UDP: a third association can match the original TCP exit",
                   rotated.support == .supported && rotated.exit?.description == "203.0.113.77")
             let wholeStarted = Date()
             let carries = await ProxyChecker.check(withUDP)

@@ -82,6 +82,7 @@ public final class TURNServer {
         let family: IPAddr.Family
         var relay: PeerRelay?
         var relayAttempt = 0
+        var relayStartedAt: Double?
         /// Nil until the relay is ready.
         var relayed: SocketAddress?
         var expiresAt: Double
@@ -317,6 +318,7 @@ public final class TURNServer {
     private func openRelay(for allocation: Allocation, message: STUNMessage, attempt: Int = 1) {
         let tuple = allocation.tuple
         let family = allocation.family
+        if attempt == 1 { allocation.relayStartedAt = now() }
         allocation.relayAttempt = attempt
         close(allocation)
         let relay = relays.openRelay(for: route, family: family, onReady: { [weak self, weak allocation] result in
@@ -357,8 +359,10 @@ public final class TURNServer {
             // than no WebRTC. A proxy that sends its UDP elsewhere, or moved since the launch's
             // check, gets no relayed address; nor does a route whose exit is not known.
             log("allocation \(tuple.client): the proxy's UDP leaves from \(relayed.ip), its TCP from \(route.exit.map { "\($0)" } ?? "an unknown address")")
-            if route.exit != nil, allocation.relayAttempt == 1 {
-                openRelay(for: allocation, message: message, attempt: 2)
+            // Retry only while enough time remains for a fresh association.
+            if route.exit != nil, allocation.relayAttempt < 3,
+               let started = allocation.relayStartedAt, now() - started < 10 {
+                openRelay(for: allocation, message: message, attempt: allocation.relayAttempt + 1)
             } else {
                 fail(allocation, message: message, code: 403, reason: "Forbidden")
             }

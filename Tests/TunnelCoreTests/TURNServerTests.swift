@@ -447,7 +447,7 @@ final class TURNServerTests: XCTestCase {
         return (try XCTUnwrap(STUNMessage.parse(try XCTUnwrap(answers.last))), server)
     }
 
-    func testAllocationRetriesOnceWithoutPublishingTheFirstAddress() throws {
+    func testAllocationCanMatchOnTheThirdAttemptWithoutPublishingEarlierAddresses() throws {
         relays.egress = [:]
         let attributes: [(UInt16, [UInt8])] = [(STUNMessage.Attribute.requestedTransport, [17, 0, 0, 0])]
         let challenge = try exchange(turn.request(.allocate, attributes, authenticated: false))
@@ -467,11 +467,34 @@ final class TURNServerTests: XCTestCase {
         XCTAssertEqual(server.allocationCount, 1)
         XCTAssertEqual(relays.relays.count, 2)
 
-        relays.relays[1].onReady(.success(egress))
+        let second = relays.relays[1]
+        second.onReady(.success(SocketAddress(ip: IPAddr("203.0.113.11")!, port: 40003)))
+        XCTAssertTrue(second.closed)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(relays.relays.count, 3)
+        relays.relays[2].onReady(.success(egress))
         let answer = try XCTUnwrap(STUNMessage.parse(try XCTUnwrap(sent.last)))
         XCTAssertEqual(answer.messageClass, .success)
         XCTAssertEqual(STUNMessage.decodeXorAddress(try XCTUnwrap(answer.attribute(STUNMessage.Attribute.xorRelayedAddress)),
                                                    transactionID: answer.transactionID), egress)
+    }
+
+    func testLateMismatchDoesNotStartAnotherAssociation() throws {
+        relays.egress = [:]
+        let attributes: [(UInt16, [UInt8])] = [(STUNMessage.Attribute.requestedTransport, [17, 0, 0, 0])]
+        let challenge = try exchange(turn.request(.allocate, attributes, authenticated: false))
+        turn.nonce = try XCTUnwrap(challenge.attribute(STUNMessage.Attribute.nonce))
+        sent.removeAll()
+        server.receive(turn.request(.allocate, attributes), from: client, to: relayAddress)
+        clock += 10
+        let first = try XCTUnwrap(relays.relays.first)
+        first.onReady(.success(SocketAddress(ip: IPAddr("203.0.113.10")!, port: 40002)))
+
+        let answer = try XCTUnwrap(STUNMessage.parse(try XCTUnwrap(sent.last)))
+        XCTAssertEqual(answer.attribute(STUNMessage.Attribute.errorCode).flatMap(STUNMessage.decodeErrorCode), 403)
+        XCTAssertEqual(relays.relays.count, 1)
+        XCTAssertTrue(first.closed)
+        XCTAssertEqual(server.allocationCount, 0)
     }
 
     func testTheExitsOwnAddressOnAnotherPortIsTheRelayedAddress() throws {
@@ -492,7 +515,8 @@ final class TURNServerTests: XCTestCase {
         XCTAssertNil(answer.attribute(STUNMessage.Attribute.xorRelayedAddress))
         XCTAssertNil(answer.attribute(STUNMessage.Attribute.xorMappedAddress))
         XCTAssertEqual(server.allocationCount, 0)
-        XCTAssertTrue(try XCTUnwrap(relays.relays.last).closed, "the association is closed")
+        XCTAssertEqual(relays.relays.count, 3)
+        XCTAssertTrue(relays.relays.allSatisfy(\.closed), "all mismatched associations are closed")
     }
 
     /// No exit known for the route: nothing to compare with, so no relayed address at all.

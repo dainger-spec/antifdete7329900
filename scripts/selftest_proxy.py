@@ -1278,7 +1278,7 @@ def parse_socks_udp(datagram: bytes):
     return host, struct.unpack("!H", rest[:2])[0], rest[2:]
 
 
-ROTATING_STUN_FIRST_ASSOCIATION = {}
+ROTATING_STUN_MISMATCHED_ASSOCIATIONS = set()
 
 
 def run_udp_association(relay: socket.socket, public_port: int, control: socket.socket) -> None:
@@ -1320,9 +1320,10 @@ def run_udp_association(relay: socket.socket, public_port: int, control: socket.
         response_ip = UDP_PUBLIC_IP
         if host == "rotating-stun.selftest.invalid":
             with UDP_LOCK:
-                first_port = ROTATING_STUN_FIRST_ASSOCIATION.setdefault(host, public_port)
-            if public_port == first_port:
-                response_ip = "203.0.113.78"
+                if len(ROTATING_STUN_MISMATCHED_ASSOCIATIONS) < 2:
+                    ROTATING_STUN_MISMATCHED_ASSOCIATIONS.add(public_port)
+                if public_port in ROTATING_STUN_MISMATCHED_ASSOCIATIONS:
+                    response_ip = "203.0.113.78"
         answer = stun_binding_answer(payload, public_port, response_ip)
         if answer is not None:
             if host == "silent-stun.selftest.invalid":
