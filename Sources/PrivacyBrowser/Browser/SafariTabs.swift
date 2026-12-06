@@ -175,7 +175,7 @@ enum SafariTabs {
 
     /// A new window or restored tab can display an address before its WebKit page is ready.
     /// Target the requested tab and use only the registered profile's data store.
-    private static func openingPage(in window: NSWindow, tab: NSObject?) -> WKWebView? {
+    static func openingPage(in window: NSWindow, tab: NSObject?) -> WKWebView? {
         guard let store = ProfileNetworkGuard.session?.dataStore else { return nil }
         if let tab {
             if let page = existingProfilePage(of: tab, in: store) { return page }

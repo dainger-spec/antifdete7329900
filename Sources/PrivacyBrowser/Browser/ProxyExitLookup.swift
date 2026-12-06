@@ -12,17 +12,21 @@ import TunnelCore
 /// PRIVACY: asked only THROUGH the proxy, never direct — whatever the profile's bypass list says
 /// (`ProxyConfigurationFactory.makeWithoutBypass`, `allowFailover = false`) — over HTTPS, with the
 /// certificate checked without this Mac fetching anything (`ServerTrust`), no cookies, no cache, the
-/// profile's User-Agent. From Cloudflare's trace at Cloudflare's IPv4 addresses: no name is resolved
-/// anywhere, and the answer can only be the proxy's IPv4 exit. Cloudflare's STUN server is one of
-/// the two the UDP check asks already: no other party learns of the launch.
+/// profile's User-Agent. Use Cloudflare's trace at its numeric addresses and hostname.
+/// Cloudflare's STUN server is already one of the two the UDP check asks. Keep the
+/// same provider and proxy for every attempt.
 @MainActor
 enum ProxyExitLookup {
     /// Asked in turn until one answers with an IPv4 address. Replaced by the self-test with the
     /// trace of its own proxy.
-    static var endpoints = [URL(string: "https://1.1.1.1/cdn-cgi/trace")!, URL(string: "https://1.0.0.1/cdn-cgi/trace")!]
+    static var endpoints = [
+        URL(string: "https://1.1.1.1/cdn-cgi/trace")!,
+        URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!,
+        URL(string: "https://1.0.0.1/cdn-cgi/trace")!
+    ]
 
     /// How long one endpoint is waited for before the next is asked.
-    static var perEndpoint: TimeInterval = 5
+    static var perEndpoint: TimeInterval = 4
 
     private static let log = Logger(subsystem: "PrivacyBrowser", category: "ProxyExitLookup")
 
@@ -41,11 +45,13 @@ enum ProxyExitLookup {
         let session = URLSession(configuration: configuration, delegate: challenges, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let deadline = Date().addingTimeInterval(timeout)
-        for endpoint in endpoints {
+        let candidates = endpoints
+        for (index, endpoint) in candidates.enumerated() {
             let left = deadline.timeIntervalSinceNow
             guard left > 0.5, !challenges.proxyRequiredCredentials else { break }
             var request = URLRequest(url: endpoint)
-            request.timeoutInterval = min(left, perEndpoint)
+            // Reserve time for each remaining endpoint even if the first stalls.
+            request.timeoutInterval = min(perEndpoint, left / Double(candidates.count - index))
             do {
                 let response = try await ProxyLookupResponse.read(request, in: session, limit: 8 * 1024)
                 let status = response.status ?? 0
@@ -54,7 +60,8 @@ enum ProxyExitLookup {
                 }
                 log.notice("\(endpoint.host ?? "?", privacy: .public) gave no IPv4 exit through the proxy (HTTP \(status))")
             } catch {
-                log.notice("\(endpoint.host ?? "?", privacy: .public) through the proxy failed: \(error.localizedDescription, privacy: .private)")
+                let failure = error as NSError
+                log.notice("\(endpoint.host ?? "?", privacy: .public) through the proxy failed (\(failure.domain, privacy: .public) \(failure.code, privacy: .public))")
             }
         }
         return nil

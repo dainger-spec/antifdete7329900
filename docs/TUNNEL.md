@@ -195,10 +195,10 @@ it cannot carry UDP.
 from the proxy's TCP exit and WebRTC from its UDP egress; two different addresses tell it the
 profile goes through a proxy — worse than no WebRTC. So at the same time as the UDP check the
 manager asks where the proxy's TCP leaves from (`ProxyExitLookup`): Cloudflare's trace
-(`https://1.1.1.1/cdn-cgi/trace`, then `1.0.0.1`) through the proxy only — whatever the profile's
-bypass list says — by address, so nothing is resolved and the answer can only be the IPv4 exit;
-Cloudflare's STUN server is asked by the UDP check already, so no other party learns of the
-launch. The relay only when the STUN answer's address and the trace's are the same; every
+(`https://1.1.1.1/cdn-cgi/trace`, then the same path on `www.cloudflare.com` and `1.0.0.1`)
+through the proxy only, regardless of the profile's bypass list. The hostname gives proxies
+that refuse numeric destinations another way to reach the trace. The trace must report an IPv4
+exit. The UDP check already uses Cloudflare's STUN server. The relay only when the STUN answer's address and the trace's are the same; every
 allocation of the relay is then held to that address (`TunnelRoute.exit`): a proxy that sends a
 later association's UDP from elsewhere — a pool, a rotation since the launch — gets no relayed
 address for it (403), and an IPv6 relay next to an IPv4 exit none either. Different addresses:
@@ -493,8 +493,8 @@ the guard drops each of those flows, because they are counted for the held profi
 - **…from the address its TCP leaves from.** Providers that send UDP out of another pool or
   another address than TCP, or rotate the exit per connection, get no WebRTC: the launch says so,
   and an allocation whose association leaves from elsewhere is refused while the profile runs. A
-  proxy that blocks requests to 1.1.1.1 and 1.0.0.1 gives no exit to compare with: no WebRTC
-  either. An IPv6 egress is never relayed (the exit is the IPv4 one).
+  proxy that cannot reach any of the trace endpoints gives no TCP exit to compare with, so
+  WebRTC stays off. An IPv6 egress is never relayed (the exit is the IPv4 one).
 - **What the filter sees.** The start of every new flow of the Mac passes through it (it lets all
   but a held profile's through at once). If the extension were not running at all, macOS would let
   flows through: that is why the app stops held profiles the moment it stops answering, and why

@@ -81,6 +81,7 @@ enum AddressBarCommit {
     static func install() {
         guard !isInstalled else { return }
         isInstalled = true
+        guardMissingNavigation()
         watchReturn()
         AddressBarSearchClick.install()
         _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
@@ -99,6 +100,33 @@ enum AddressBarCommit {
                 MainActor.assumeIsolated { AddressBarCommit.noteThrow("-[\(key)] \(name)", at: caughtAt) }
             }
         }
+    }
+
+    /// Safari may receive no WKNavigation when WebKit has not started a request.
+    /// Skip registering that missing object for a process swap. The Return watcher
+    /// still checks whether a load began and recovers the original intent if needed.
+    private static func guardMissingNavigation() {
+        let selector = NSSelectorFromString("addNavigationNeedingNewProcess:")
+        guard let controller = NSClassFromString("BrowserViewController"),
+              let method = class_getInstanceMethod(controller, selector),
+              method_getNumberOfArguments(method) == 3,
+              let argument = method_copyArgumentType(method, 2) else { return }
+        defer { free(argument) }
+        let result = method_copyReturnType(method)
+        defer { free(result) }
+        guard String(cString: argument) == "@", String(cString: result) == "v",
+              let encoding = method_getTypeEncoding(method) else { return }
+
+        typealias Register = @convention(c) (NSObject, Selector, WKNavigation?) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Register.self)
+        let replacement: @convention(block) (NSObject, WKNavigation?) -> Void = { object, navigation in
+            guard let navigation else {
+                log.notice("Safari requested a process swap without a navigation")
+                return
+            }
+            original(object, selector, navigation)
+        }
+        class_replaceMethod(controller, selector, imp_implementationWithBlock(replacement), encoding)
     }
 
     /// `-[NSWindow sendEvent:]`: a Return pressed in an address bar starts an intent, and the event
@@ -468,8 +496,8 @@ enum AddressBarCommit {
             loadInPage(url, for: intent, place: place)
             return
         }
-        if SafariChromeHost.frontPage(in: window) == nil, let page = SafariTabs.preparePage(in: window),
-           page.load(URLRequest(url: url)) != nil { return }
+        if !intent.thrownIn.isEmpty || SafariChromeHost.frontPage(in: window) == nil,
+           startProfilePage(url, in: window, tab: tab) { return }
         if let tab, SafariChrome.load(url, in: tab) {
             // Safari's own tab took it: if it does not start loading, its web view is told directly.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -490,8 +518,7 @@ enum AddressBarCommit {
                       !started(intent) else { return }
                 let selected = SafariTabs.selectedItem(in: window)
                 if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID,
-                   let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window),
-                   page.load(URLRequest(url: url)) != nil {
+                   startProfilePage(url, in: window, tab: selected) {
                     return
                 }
                 // The start tab may still be attaching its web view.
@@ -501,6 +528,14 @@ enum AddressBarCommit {
             }
             failedToLoad(place)
         }
+    }
+
+    private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?) -> Bool {
+        var navigation: WKNavigation?
+        let failure = PBCatchException {
+            navigation = SafariTabs.openingPage(in: window, tab: tab)?.load(URLRequest(url: url))
+        }
+        return failure == nil && navigation != nil
     }
 
     /// Nothing could load what was asked: the window says so, never silence.

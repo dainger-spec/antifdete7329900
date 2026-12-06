@@ -3930,6 +3930,12 @@ final class SelfTest {
             check("proxy checker, UDP: a fresh association recovers after the first domain-form STUN request is lost",
                   recoveredIP == "203.0.113.77", String(describing: retried))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace")!]
+            let trace = ProxyExitLookup.endpoints[0]
+            ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/pb-no-trace")!, trace]
+            let recovered = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test")
+            check("proxy checker, UDP: the next trace restores WebRTC when the first cannot give a TCP exit",
+                  recovered.support == .supported && recovered.exit?.description == "203.0.113.77")
+            ProxyExitLookup.endpoints = [trace]
             let wholeStarted = Date()
             let carries = await ProxyChecker.check(withUDP)
             let wholeSeconds = Date().timeIntervalSince(wholeStarted)
