@@ -173,9 +173,20 @@ public struct VMGuestSettings: Equatable, Sendable {
     /// An IANA time zone as its name is written — letters, digits, `_`, `+`, `-` and `/` between
     /// parts ("America/Argentina/Buenos_Aires", "Etc/GMT+3") — and one this system knows.
     public static func isTimeZone(_ text: String) -> Bool {
-        guard (1...64).contains(text.count), !text.hasPrefix("/"), !text.hasSuffix("/"), !text.contains("//"), !text.contains("..") else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-/")
-        guard text.unicodeScalars.allSatisfy(allowed.contains) else { return false }
+        let bytes = text.utf8
+        guard (1...64).contains(bytes.count), bytes.first != 0x2F, bytes.last != 0x2F else { return false }
+        var afterSlash = false
+        for byte in bytes {
+            switch byte {
+            case 0x2F: // /
+                guard !afterSlash else { return false }
+                afterSlash = true
+            case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x5F, 0x2B, 0x2D: // A-Z a-z 0-9 _ + -
+                afterSlash = false
+            default:
+                return false
+            }
+        }
         return TimeZone(identifier: text) != nil
     }
 
@@ -219,8 +230,8 @@ public struct VMGuestSettings: Equatable, Sendable {
     public static func computerName(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...40).contains(trimmed.count) else { return nil }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -'")
-        guard trimmed.unicodeScalars.allSatisfy(allowed.contains), !trimmed.contains("  ") else { return nil }
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -'".utf8)
+        guard trimmed.utf8.allSatisfy(allowed.contains), !trimmed.contains("  ") else { return nil }
         return trimmed
     }
 

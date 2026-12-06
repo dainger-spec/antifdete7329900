@@ -235,9 +235,9 @@ public struct VMProfile: Codable, Equatable, Identifiable, Sendable {
         guard (3...253).contains(name.utf8.count) else { return nil }
         let labels = name.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return nil }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-")
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-".utf8)
         for label in labels {
-            guard (1...63).contains(label.utf8.count), label.unicodeScalars.allSatisfy(allowed.contains),
+            guard (1...63).contains(label.utf8.count), label.utf8.allSatisfy(allowed.contains),
                   !label.hasPrefix("-"), !label.hasSuffix("-") else { return nil }
         }
         // Four numbers are an address, not a name.

@@ -172,6 +172,19 @@ final class VMProfileTests: XCTestCase {
         XCTAssertNil(VMProfile(name: "A").followingProxy(check: check).timeZoneIdentifier)
     }
 
+    @MainActor
+    func testTheSingaporeExitSetsTheGuestClockOnLaunch() async throws {
+        let proxy = ProxySettings(kind: .socks5, host: "sg.example", port: 1080)
+        let reply = Data(#"{"country":"SG","timezone":"Asia/Singapore"}"#.utf8)
+        let fields = try JSONCoding.decoder.decode([String: String].self, from: reply)
+        let check = ProxyCheckResult(exitIP: "203.0.113.7", countryCode: fields["country"],
+                                     timeZoneIdentifier: fields["timezone"])
+        let original = VMProfile(name: "A", proxy: proxy, timeZoneIdentifier: "America/Los_Angeles")
+        let settings = VMGuestSettings(profile: original.followingProxy(check: check)).text
+        XCTAssertTrue(settings.contains("LUMEN_TIMEZONE=Asia/Singapore\n"))
+        XCTAssertTrue(settings.contains("LUMEN_LOCALE=en_SG\n"))
+    }
+
     func testNewMachinesFollowTheConnectionAndExistingMachinesKeepTheirLocaleChoice() throws {
         let exit = ProxyCheckResult(checkedAt: Date(), exitIP: "203.0.113.9", countryCode: "de", timeZoneIdentifier: "Europe/Berlin")
         let plain = VMProfile(name: "A", localeFollowsConnection: false)
