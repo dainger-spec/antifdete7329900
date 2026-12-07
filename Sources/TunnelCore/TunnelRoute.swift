@@ -91,7 +91,9 @@ public enum TunnelAddressing {
     public static let ipv6Interface = IPAddr("fd6b:3a1c:94e2:1::1")!
     public static let turnPort: UInt16 = 3478
     public static let realm = "privacybrowser.relay"
-    public static let defaultSTUNServers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"]
+    // A SOCKS5 proxy may resolve both names to IPv6. Also probe Cloudflare's A record so the
+    // IPv4 relay can be verified through the same SOCKS5 association.
+    public static let defaultSTUNServers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302", "162.159.207.0:3478"]
     /// The AAAA records of the two names above (October 2026).
     public static let defaultSTUNServersIPv6 = ["[2606:4700:49::]:3478", "[2001:4860:4864:5:8000::1]:19302"]
     /// Relay slots: host numbers 10…249 of the /24 (and the same in the /64).
