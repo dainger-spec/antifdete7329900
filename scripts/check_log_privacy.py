@@ -122,6 +122,7 @@ ALLOWED_IN_FILE = {
     ("ProxyExitLookup.swift", "endpoint.host ?? \"?\""): "Cloudflare's trace address of the app's own list (1.1.1.1, 1.0.0.1), not the proxy",
     ("ContentRules.swift", "identifier"): "the rule list's identifier, a constant of the code",
     ("ExceptionLog.swift", "when"): "where an exception was seen: a fixed text of that file",
+    ("ProfileManager.swift", "attempt"): "the number of the retry in the fixed UDP association loop",
     ("ProfileManager.swift", "report.forced"): "a yes/no: whether a seal was forced",
     ("ProfileProcess.swift", "pid"): "a profile's process id",
     ("ProfileProcess.swift", "signaled ? \"signal\" : \"exit status\""): "a fixed text",

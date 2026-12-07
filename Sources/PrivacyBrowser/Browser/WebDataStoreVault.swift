@@ -414,7 +414,7 @@ final class WebDataStoreVault {
         // process, and a filesystem error. The first two return before deletion.
         let refused = storeError && (reason == "Data store is in use" || reason == "Data store is in use (by network process)")
         if !refused {
-            log.notice("WebKit store removal could not be confirmed (\(ns.domain, privacy: .public) \(ns.code, privacy: .public)): \(reason ?? "", privacy: .private)")
+            log.notice("WebKit store removal could not be confirmed (\(error.logKind, privacy: .public)): \(reason ?? "", privacy: .private)")
             let layout = Self.layout
             try await Task.detached(priority: .userInitiated) {
                 let current = layout.discoverDirectories(for: profileID)

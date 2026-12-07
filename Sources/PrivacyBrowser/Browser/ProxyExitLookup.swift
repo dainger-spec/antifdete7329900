@@ -60,8 +60,7 @@ enum ProxyExitLookup {
                 }
                 log.notice("\(endpoint.host ?? "?", privacy: .public) gave no IPv4 exit through the proxy (HTTP \(status))")
             } catch {
-                let failure = error as NSError
-                log.notice("\(endpoint.host ?? "?", privacy: .public) through the proxy failed (\(failure.domain, privacy: .public) \(failure.code, privacy: .public))")
+                log.notice("\(endpoint.host ?? "?", privacy: .public) through the proxy failed (\(error.logKind, privacy: .public))")
             }
         }
         return nil
