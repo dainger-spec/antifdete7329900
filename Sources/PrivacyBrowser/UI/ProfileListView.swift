@@ -63,7 +63,12 @@ struct RootView: View {
         .tint(Theme.accentFill)
         .alert(model.errorAlertTitle, isPresented: Binding(get: { model.errorMessage != nil },
                                                        set: { if !$0 { model.errorMessage = nil } })) {
-            Button(L("common.ok"), role: .cancel) {}
+            if let id = model.archiveRecoveryProfile {
+                Button(L("webdata.recovery.restore")) { Task { await model.recoverProfileArchive(id) } }
+                Button(L("common.cancel"), role: .cancel) {}
+            } else {
+                Button(L("common.ok"), role: .cancel) {}
+            }
         } message: {
             Text(model.errorMessage ?? "")
         }

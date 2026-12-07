@@ -86,6 +86,48 @@ final class WebDataStoreVault {
     /// copies for review. A nonempty, non-installation record also stops older
     /// readers that understand interrupted multi-root installations.
     private nonisolated static let uncertainRemoval = Data("Lumen: uncertain WebKit removal".utf8)
+    private nonisolated static let archiveRecoveryCommitted = Data("Lumen: restore saved WebKit archive".utf8)
+
+    func hasInterruptedRemoval(for profileID: UUID) -> Bool {
+        guard let record = try? Data(contentsOf: forcedSealMarkerURL(for: profileID)) else { return false }
+        return record == Self.pendingRemoval || record == Self.uncertainRemoval || record == Self.archiveRecoveryCommitted
+    }
+
+    /// Resolve a marked removal while the manager still owns the profile's home.
+    /// A genuine conflict can be reported there before starting the child.
+    func recoverInterruptedRemoval(for profileID: UUID, key: SymmetricKey, layouts: [WebKitDataLayout]) async throws {
+        try await discardArchivedResidue(profileID: profileID, key: key, recoveryLayouts: layouts, removeMarker: false)
+    }
+
+    /// The user chose the saved archive. Lock out other writers while verifying
+    /// it and keeping an encrypted copy of every remaining working file.
+    func restoreArchiveAfterInterruptedRemoval(for profileID: UUID, key: SymmetricKey, layouts: [WebKitDataLayout]) async throws {
+        let marker = forcedSealMarkerURL(for: profileID)
+        let archive = repository.webDataArchiveURL(for: profileID)
+        try await Task.detached(priority: .userInitiated) {
+            if try Data(contentsOf: marker) == Self.archiveRecoveryCommitted { return }
+            for label in try EncryptedDirectoryArchive.labels(in: archive, key: key) {
+                _ = try Self.layout.destination(forLabel: label, profileID: profileID)
+            }
+            let stores = layouts.map { (layout: $0, directories: $0.discoverDirectories(for: profileID)) }
+            for (layout, directories) in stores where !directories.isEmpty {
+                let roots = try Self.archiveRoots(directories, in: layout)
+                let backup = marker.deletingLastPathComponent()
+                    .appendingPathComponent("webdata-recovery-\(UUID().uuidString).pbsa")
+                try EncryptedDirectoryArchive.seal(roots: roots, to: backup, key: key)
+                guard try EncryptedDirectoryArchive.containsResidue(roots, in: backup, key: key) else {
+                    throw VaultError.uncertainRemoval
+                }
+            }
+            guard stores.allSatisfy({ $0.layout.discoverDirectories(for: profileID) == $0.directories }) else {
+                throw VaultError.uncertainRemoval
+            }
+            // The chosen archive is still in its original location. This record
+            // lets cleanup resume the decision after an interruption.
+            try Self.archiveRecoveryCommitted.write(to: marker, options: .atomic)
+        }.value
+        try await recoverInterruptedRemoval(for: profileID, key: key, layouts: layouts)
+    }
 
     /// Layout of the running process (sandboxed or not).
     nonisolated static var layout: WebKitDataLayout {
@@ -367,8 +409,12 @@ final class WebDataStoreVault {
         let marker = forcedSealMarkerURL(for: profileID)
         let ns = error as NSError
         let storeError = ns.domain == "WKWebSiteDataStore" && ns.code == 1
-        let refused = storeError && ns.userInfo[NSLocalizedDescriptionKey] as? String == "Data store is in use"
+        let reason = ns.userInfo[NSLocalizedDescriptionKey] as? String
+        // WebKit uses the same code for an active page, a retained network
+        // process, and a filesystem error. The first two return before deletion.
+        let refused = storeError && (reason == "Data store is in use" || reason == "Data store is in use (by network process)")
         if !refused {
+            log.notice("WebKit store removal could not be confirmed (\(ns.domain, privacy: .public) \(ns.code, privacy: .public)): \(reason ?? "", privacy: .private)")
             let layout = Self.layout
             try await Task.detached(priority: .userInitiated) {
                 let current = layout.discoverDirectories(for: profileID)
@@ -491,10 +537,20 @@ final class WebDataStoreVault {
         !Self.discoverDirectories(for: profileID).isEmpty
     }
 
+    private nonisolated static func archiveRoots(_ directories: [URL], in layout: WebKitDataLayout) throws -> [String: URL] {
+        var roots: [String: URL] = [:]
+        for directory in directories {
+            let label = try layout.label(for: directory)
+            guard roots.updateValue(directory, forKey: label) == nil else { throw VaultError.uncertainRemoval }
+        }
+        return roots
+    }
+
     /// An empty marker commits a seal. A restore records the directories it owns and
     /// can remove only those copies. Keep the marker if recovery cannot finish.
     @discardableResult
-    private func discardArchivedResidue(profileID: UUID, key: SymmetricKey) async throws -> Bool {
+    private func discardArchivedResidue(profileID: UUID, key: SymmetricKey,
+                                        recoveryLayouts: [WebKitDataLayout]? = nil, removeMarker: Bool = true) async throws -> Bool {
         let marker = forcedSealMarkerURL(for: profileID)
         let archive = repository.webDataArchiveURL(for: profileID)
         let layout = Self.layout
@@ -506,28 +562,26 @@ final class WebDataStoreVault {
             // offline using the authenticated archive, just as for interrupted
             // removals. A real difference still preserves both copies.
             let needsComparison = record == Self.pendingRemoval || record == Self.uncertainRemoval
-            if record.isEmpty || needsComparison {
-                let directories = layout.discoverDirectories(for: profileID)
+            if record.isEmpty || record == Self.archiveRecoveryCommitted || needsComparison {
+                let stores = (recoveryLayouts ?? [layout]).map { ($0, $0.discoverDirectories(for: profileID)) }
                 if needsComparison {
-                    var roots: [String: URL] = [:]
-                    for directory in directories {
-                        let label = try layout.label(for: directory)
-                        guard roots.updateValue(directory, forKey: label) == nil else { throw VaultError.uncertainRemoval }
+                    for (storeLayout, directories) in stores {
+                        let roots = try Self.archiveRoots(directories, in: storeLayout)
+                        guard try EncryptedDirectoryArchive.containsResidue(roots, in: archive, key: key),
+                              storeLayout.discoverDirectories(for: profileID) == directories else {
+                            throw VaultError.uncertainRemoval
+                        }
                     }
-                    guard try EncryptedDirectoryArchive.containsResidue(roots, in: archive, key: key),
-                          Set(layout.discoverDirectories(for: profileID)) == Set(directories) else {
-                        throw VaultError.uncertainRemoval
-                    }
-                } else if !directories.isEmpty {
+                } else if stores.contains(where: { !$0.1.isEmpty }) {
                     _ = try EncryptedDirectoryArchive.labels(in: archive, key: key)
                 }
-                for directory in directories { try FileManager.default.removeItem(at: directory) }
+                for directory in Set(stores.flatMap(\.1)) { try FileManager.default.removeItem(at: directory) }
             } else {
                 try EncryptedDirectoryArchive.discardInterruptedInstallation(record: record, from: archive, key: key) { label in
                     try layout.destination(forLabel: label, profileID: profileID)
                 }
             }
-            try FileManager.default.removeItem(at: marker)
+            if removeMarker { try FileManager.default.removeItem(at: marker) }
             return true
         }.value
     }

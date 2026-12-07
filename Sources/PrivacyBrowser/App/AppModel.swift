@@ -34,8 +34,14 @@ final class AppModel: ObservableObject {
     private var isSyncing: Bool { runningSync != nil }
     var isFinishingPreviousSync: Bool { isSyncing && runningSync != syncSelection }
     @Published var errorMessage: String? {
-        didSet { if errorMessage == nil { errorTitle = nil } }
+        didSet {
+            if errorMessage == nil {
+                errorTitle = nil
+                archiveRecoveryProfile = nil
+            }
+        }
     }
+    @Published private(set) var archiveRecoveryProfile: UUID?
     /// What the alert of `errorMessage` is titled: what happened ("Update not installed"), when
     /// whoever raised it said so (`showError(_:title:)`); nil — and the generic «Error» — when it did
     /// not, or when messages of different titles are shown together.
@@ -1235,6 +1241,17 @@ final class AppModel: ObservableObject {
     func exportProfile(_ id: UUID, to url: URL, password: String) async throws -> ProfileTransfer.Manifest {
         guard let manager else { throw CoreError.vaultNotFound }
         return try await manager.exportProfile(id, to: url, password: password)
+    }
+
+    func recoverProfileArchive(_ id: UUID) async {
+        var restored = false
+        await perform(for: id) {
+            guard let manager, lockTask == nil else { throw CoreError.vaultNotFound }
+            guard !isSyncing else { throw DraftProblem(L("restorePoints.waitForSync")) }
+            try await manager.restoreProfileArchive(id)
+            restored = self.manager === manager && lockTask == nil
+        }
+        if restored { await launch(id) }
     }
 
     /// What a profile export holds, opened with its password (nothing is imported).
@@ -2702,7 +2719,12 @@ final class AppModel: ObservableObject {
         do {
             try await work()
         } catch {
-            let text = errorText(error)
+            var text = errorText(error)
+            if case WebDataStoreVault.VaultError.uncertainRemoval = error, let id,
+               onFailure == nil, archiveRecoveryProfile == nil {
+                archiveRecoveryProfile = id
+                text = L("webdata.recovery.explanation")
+            }
             if let onFailure { onFailure(text) }
             else { showError(id.map { named(text, for: $0) } ?? text) }
         }

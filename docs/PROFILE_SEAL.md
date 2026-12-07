@@ -25,13 +25,20 @@ mean that those unencrypted files have been removed.
   the working tree then participate in the next attempt. Only a busy store can reach forced
   cleanup at quit. A failed write or a permissions error must reach the caller.
 - The public WebKit error does not distinguish every failure. The observed in-use response
-  has domain `WKWebSiteDataStore`, code 1 and description `Data store is in use`.
+  has domain `WKWebSiteDataStore`, code 1 and description `Data store is in use` or
+  `Data store is in use (by network process)`. WebKit returns either before removal starts.
   For an unfamiliar response, compare the current directory stamp with the archive pass.
   An unchanged tree can safely retry. If no files remain, keep the pending marker.
   If the trees differ or cannot be compared, a separate nonempty record in the same marker
   stops automatic replacement in either direction. Preserve the entire vault and both
   working directories. Do not clear the record or delete the profile to dismiss the message.
-  Choosing a copy in this exceptional case requires review. There is no automatic merge.
+  A launch that finds a real conflict offers to reopen the same profile from the
+  authenticated archive. It can predate recent changes. Before committing the choice,
+  verify and keep an encrypted `webdata-recovery-*.pbsa` backup of the remaining files
+  with the same profile key. Check the shared library and the profile process's
+  separate Safari home, including one already sealed. The original encrypted WebKit
+  archive remains in place. Keep the committed recovery marker until the Safari
+  home has also been sealed, so interrupted cleanup can resume on the next launch.
 - A different nonempty record identifies directories created by a multi-root installation.
   That recovery still checks ownership before removing an interrupted installation.
 - The Safari home has its own marker and cleanup path. A failed marker write now surfaces

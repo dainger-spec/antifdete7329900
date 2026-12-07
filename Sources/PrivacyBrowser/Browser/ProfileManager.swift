@@ -364,6 +364,14 @@ final class ProfileManager: ObservableObject {
         let summary = try repository.summary(for: id)
         let key = try repository.profileKey(for: id)
         let stored = try repository.loadConfiguration(id, key: key)
+        if !runsInProfileProcess, !stored.ephemeral {
+            do {
+                try await resolveInterruptedWebData(for: id, key: key)
+            } catch WebDataStoreVault.VaultError.uncertainRemoval {
+                log.notice("Archived WebKit data and remaining files differ for profile \(id.uuidString, privacy: .public)")
+                throw WebDataStoreVault.VaultError.uncertainRemoval
+            }
+        }
         // A proxy that a relay of the app's carries — a share link's, an OpenVPN connection — is
         // reached through that relay alone (`LocalRelays`, docs/TUNNEL.md, "Relays"): it is started
         // here, before anything asks the proxy — the probe, the lookup, the process — and the
@@ -2332,6 +2340,48 @@ final class ProfileManager: ObservableObject {
 
     // MARK: Crash recovery
 
+    /// Restore the confirmed archive of a stopped profile while holding its home
+    /// lock. The vault preserves the remaining files before replacing them.
+    func restoreProfileArchive(_ id: UUID) async throws {
+        guard !isShuttingDown else { throw CancellationError() }
+        guard !isRunning(id), !busyProfileIDs.contains(id) else {
+            throw LaunchError.stillSealing(name: (try? repository.summary(for: id).name) ?? "")
+        }
+        busyProfileIDs.insert(id)
+        defer { busyProfileIDs.remove(id) }
+        let access = try await claimHome(of: id)
+        defer { withExtendedLifetime(access) {} }
+        try await resolveInterruptedWebData(for: id, key: repository.profileKey(for: id), usingArchive: true)
+    }
+
+    /// The child's WebKit library is inside the Safari home and may already be
+    /// archived. The same profile may also have data from the in-window mode.
+    private func resolveInterruptedWebData(for id: UUID, key: SymmetricKey, usingArchive: Bool = false) async throws {
+        guard webDataVault.hasInterruptedRemoval(for: id) else { return }
+        let home = safariHomeVault.homeDirectory(for: id)
+        var layouts = [WebDataStoreVault.layout]
+        var preparation: SafariHomeVault.Preparation?
+        if FileManager.default.fileExists(atPath: home.path) ||
+            FileManager.default.fileExists(atPath: repository.safariHomeArchiveURL(for: id).path) {
+            let layout = layouts[0]
+            preparation = try await safariHomeVault.prepareForLaunch(profileID: id, key: key)
+            layouts.append(WebKitDataLayout(library: home.appendingPathComponent("Library", isDirectory: true),
+                                            bundleID: layout.bundleID, sandboxed: layout.sandboxed))
+        }
+        do {
+            if usingArchive {
+                try await webDataVault.restoreArchiveAfterInterruptedRemoval(for: id, key: key, layouts: layouts)
+            } else {
+                try await webDataVault.recoverInterruptedRemoval(for: id, key: key, layouts: layouts)
+            }
+        } catch {
+            if let preparation { try await safariHomeVault.closeUnstartedHome(preparation, profileID: id, key: key) }
+            throw error
+        }
+        if preparation != nil { try await safariHomeVault.seal(profileID: id, key: key) }
+        try FileManager.default.removeItem(at: webDataVault.forcedSealMarkerURL(for: id))
+    }
+
     /// Export a settled profile, including any data an interrupted run left on disk. Hold the
     /// reservation until the export has read all its files.
     func exportProfile(_ id: UUID, to url: URL, password: String) async throws -> ProfileTransfer.Manifest {
@@ -2422,6 +2472,17 @@ final class ProfileManager: ObservableObject {
             busyProfileIDs.insert(id)
             defer { busyProfileIDs.remove(id) }
             let key = try repository.profileKey(for: id)
+            if webDataVault.hasInterruptedRemoval(for: id) {
+                do {
+                    try await resolveInterruptedWebData(for: id, key: key)
+                } catch WebDataStoreVault.VaultError.uncertainRemoval {
+                    // Offer the profile-specific recovery action when the user opens it.
+                    log.notice("Waiting for an archive recovery decision for profile \(id.uuidString, privacy: .public)")
+                } catch {
+                    onError?(String(format: L("recovery.webDataNotSealed"), summary.name, error.localizedDescription))
+                }
+                return true
+            }
             do {
                 try await safariHomeVault.seal(profileID: id, key: key)
             } catch {

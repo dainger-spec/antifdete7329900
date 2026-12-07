@@ -151,7 +151,18 @@ enum ProfileSealCheck {
             throw Failure(reason: "Accepted a live view")
         } catch WebDataStoreVault.VaultError.storeStillInUse {}
         try expect(!fm.fileExists(atPath: marker.path), "Busy refusal left a deletion marker")
+        let archive = repo.webDataArchiveURL(for: id)
+        let label = try WebDataStoreVault.layout.label(for: directory(id))
+        let stamp = try EncryptedDirectoryArchive.seal(roots: [label: directory(id)], to: archive, key: key).stamp
+        try WebDataStoreVault.pendingRemoval.write(to: marker, options: .atomic)
         try Data("new".utf8).write(to: sample)
+        let networkBusy = NSError(domain: "WKWebSiteDataStore", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Data store is in use (by network process)"])
+        guard case .storeStillInUse(let found) = try await vault.removalFailure(networkBusy, profileID: id, archived: stamp)
+                as? WebDataStoreVault.VaultError, found == id else {
+            throw Failure(reason: "Network process refusal was not recognized")
+        }
+        try expect(!fm.fileExists(atPath: marker.path), "Network process refusal left a deletion marker")
         vault.forceSealWhenStoreStaysInUse = true
         let result = try await vault.seal(profileID: id, key: key)
         try expect(result.forced && fm.fileExists(atPath: marker.path), "Forced quit lost marker")
@@ -216,6 +227,89 @@ enum ProfileSealCheck {
         try expect(try Data(contentsOf: archive) == saved, "Changed archive")
         try expect(try Data(contentsOf: sample) == newer, "Changed working copy")
         try expect(try !Data(contentsOf: marker).isEmpty, "Lost review record")
+
+        if !failWrite {
+            let manager = ProfileManager(repository: repo)
+            do {
+                try await manager.launch(id)
+                throw Failure(reason: "Normal launch ignored the conflicting archive")
+            } catch WebDataStoreVault.VaultError.uncertainRemoval {}
+
+            let reviewRecord = try Data(contentsOf: marker)
+            func backups() throws -> [URL] {
+                try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: []).filter {
+                    $0.lastPathComponent.hasPrefix("webdata-recovery-") && $0.pathExtension == "pbsa"
+                }
+            }
+
+            let damaged = Data(saved.dropLast())
+            try damaged.write(to: archive, options: .atomic)
+            do {
+                try await manager.restoreProfileArchive(id)
+                throw Failure(reason: "Recovered a damaged archive")
+            } catch where !(error is Failure) {}
+            try expect(try Data(contentsOf: archive) == damaged && Data(contentsOf: sample) == newer
+                        && Data(contentsOf: marker) == reviewRecord && backups().isEmpty,
+                       "A damaged archive caused the working files or marker to change")
+            try saved.write(to: archive, options: .atomic)
+            var configuration = try repo.loadConfiguration(id)
+            configuration.startURL = URL(string: "about:blank")
+            try repo.saveConfiguration(configuration, for: id)
+            let homeVault = SafariHomeVault(repository: repo)
+            let home = homeVault.homeDirectory(for: id)
+            let currentLayout = WebDataStoreVault.layout
+            let childLayout = WebKitDataLayout(library: home.appendingPathComponent("Library"),
+                                               bundleID: currentLayout.bundleID, sandboxed: currentLayout.sandboxed)
+            let childDirectory = try childLayout.destination(forLabel: label, profileID: id)
+            try fm.createDirectory(at: childDirectory, withIntermediateDirectories: true)
+            let childNewer = Data("newer in profile process".utf8)
+            let childSample = childDirectory.appendingPathComponent("sample")
+            try childNewer.write(to: childSample)
+            let safariFile = home.appendingPathComponent("safari-state")
+            try Data("Safari state".utf8).write(to: safariFile)
+            try await homeVault.seal(profileID: id, key: key)
+
+            let model = AppModel()
+            model.welcomeFinished = true
+            await model.unlock(password: "fixture")
+            guard let opened = model.manager else { throw Failure(reason: "Could not open the recovery fixture") }
+            await opened.waitWhileBusy()
+            try expect(model.errorMessage == nil, "Unlock interrupted the user before they chose a profile")
+            await model.launch(id)
+            try expect(model.archiveRecoveryProfile == id
+                        && model.errorMessage?.contains(L("webdata.recovery.explanation")) == true,
+                       "Opening the blocked profile did not offer archive recovery")
+            model.errorMessage = nil
+            try expect(model.archiveRecoveryProfile == nil, "Dismissing the recovery alert kept its action")
+
+            await model.recoverProfileArchive(id)
+            try expect(await opened.waitForWindow(id, seconds: 30) && model.errorMessage == nil,
+                       "Recovery did not open the original profile")
+            var backedUp: Set<Data> = []
+            for (index, backup) in try backups().enumerated() {
+                let check = repo.root.appendingPathComponent("recovery-backup-check-\(index)", isDirectory: true)
+                try EncryptedDirectoryArchive.unseal(from: backup, key: key, destinations: [label: check])
+                backedUp.insert(try Data(contentsOf: check.appendingPathComponent("sample")))
+            }
+            try expect(backedUp == [newer, childNewer], "A working version was missing from the encrypted backups")
+            try expect(!fm.fileExists(atPath: marker.path), "Recovery left the original profile blocked")
+            try expect(try Data(contentsOf: childSample) == Data("old".utf8) && Data(contentsOf: archive) == saved,
+                       "Restoring did not keep the chosen archive intact")
+            try expect(try Data(contentsOf: safariFile) == Data("Safari state".utf8),
+                       "Restoring website data changed other Safari state")
+            await model.stop(id)
+            await model.launch(id)
+            try expect(await opened.waitForWindow(id, seconds: 30) && model.errorMessage == nil,
+                       "The recovery alert returned when reopening the original profile")
+            await model.stop(id)
+            await model.lock()
+            // Recreate the legacy marker and changed file for the automatic
+            // retry below, independently of the user's choice just checked.
+            try saved.write(to: archive, options: .atomic)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try reviewRecord.write(to: marker, options: .atomic)
+            try newer.write(to: sample)
+        }
 
         // Once the live owner has closed, a tree left partially removed can
         // contain only archived files even though the earlier seal marked it uncertain.

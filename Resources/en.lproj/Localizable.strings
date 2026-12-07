@@ -527,6 +527,8 @@
 "profile.seal.outOfSpace" = "There is not enough disk space to finish saving the profile. Some files may still be unencrypted. Free up space, then lock and unlock Lumen to try again.";
 "webdata.error.cleanupPending" = "Profile cleanup was interrupted. Lock and unlock Lumen so it can check the saved archive and finish cleanup.";
 "webdata.error.uncertainRemoval" = "Lumen could not determine which copy of the profile is complete. It kept the archive and the remaining files. Some files may be unencrypted. Keep the profile and contact support for help recovering it.";
+"webdata.recovery.restore" = "Open from the archive";
+"webdata.recovery.explanation" = "The saved archive and the remaining files differ. To open this profile, Lumen can restore the archive and keep an encrypted backup of the remaining files. The archive may be missing recent changes.";
 "webdata.error.stillInUse" = "The profile's data is not encrypted yet: WebKit has not let it go. It is encrypted at the next stop or unlock.";
 "error.newerFormat" = "The file %@ was saved by a newer version of Lumen. This version neither reads nor changes it: install the newer version to open it.";
 "errorpage.proxy.noCredentials" = "The profile’s proxy requires a user name and password. Add them in the profile settings.";
