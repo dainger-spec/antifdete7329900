@@ -1,12 +1,6 @@
 import Foundation
 
-/// The launch screen's decision (the app's `WelcomeSplash`): whether this start of the app shows
-/// it. (It wrote a greeting by hand until 17 November; the owner then chose the mark, "Lumen" and a
-/// line in the interface's language.) The owner, 15 November: a greeting
-/// written as with a pen, a couple of seconds, then the app opens smoothly — "only at the first
-/// launch of the app"; on 16 November, at every start and always the English "welcome"; and later
-/// the same day, having lived with it: only at the first start after all, with a setting (Settings →
-/// Appearance, off by default) that greets at every start for whoever wants it.
+/// Shows the welcome screen once by default, or at every interactive start when enabled.
 public enum WelcomeSplashPolicy {
     /// How this process came to run.
     public enum Start: Equatable, Sendable {

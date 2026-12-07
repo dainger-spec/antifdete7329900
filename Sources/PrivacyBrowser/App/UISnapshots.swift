@@ -372,6 +372,9 @@ enum UISnapshots {
             return 1
         }
         NSApp.activate(ignoringOtherApps: true)
+        if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "welcome" {
+            return await welcome(into: folder)
+        }
         // The update's windows alone, for a quick look (a scratch run of CI): PB_SNAPSHOTS_ONLY=updates.
         if ProcessInfo.processInfo.environment["PB_SNAPSHOTS_ONLY"] == "onboarding" {
             let license = previewLicenses().signedOut
@@ -1143,22 +1146,27 @@ enum UISnapshots {
 
     /// The launch screen (WelcomeSplash), still at chosen moments, in the run's language: a later
     /// launch's, settled; the first launch's, with its button; and the first launch's mid-way, the
-    /// title fading in above the arc.
+    /// pen partway through the lettering.
     private static func welcome(into folder: URL) async -> Int {
-        let settled = WelcomeTiming(reduced: false).settledAt + 0.5
+        let greeting = WelcomeLettering.interfaceGreeting
+        let settled = WelcomeTiming(duration: greeting.duration, reduced: false).settledAt + 0.5
+        let writing = WelcomeTiming.penStart + greeting.duration * 0.6
         let size = CGSize(width: 1180, height: 740)
         var problems = 0
         problems += await Shot(name: "welcome", size: size, edges: true) {
-            WelcomeSplash(firstLaunch: false, opening: {}, finished: {}, still: settled)
+            WelcomeSplash(greeting: greeting, firstLaunch: false, opening: {}, finished: {}, still: settled)
         }.capture(into: folder)
         problems += await Shot(name: "welcome-first", size: size, edges: true) {
-            WelcomeSplash(firstLaunch: true, opening: {}, finished: {}, still: settled)
+            WelcomeSplash(greeting: greeting, firstLaunch: true, opening: {}, finished: {}, still: settled)
         }.capture(into: folder)
         problems += await Shot(name: "welcome-first-rising", size: size, edges: true) {
-            WelcomeSplash(firstLaunch: true, opening: {}, finished: {}, still: 0.55)
+            WelcomeSplash(greeting: greeting, firstLaunch: true, opening: {}, finished: {}, still: writing)
         }.capture(into: folder)
         problems += await Shot(name: "welcome-first-small", size: CGSize(width: 900, height: 560), edges: true) {
-            WelcomeSplash(firstLaunch: true, opening: {}, finished: {}, still: settled)
+            WelcomeSplash(greeting: greeting, firstLaunch: true, opening: {}, finished: {}, still: settled)
+        }.capture(into: folder)
+        problems += await Shot(name: "welcome-first-fallback", size: size, edges: true) {
+            WelcomeSplash(greeting: greeting, firstLaunch: true, opening: {}, finished: {}, still: settled, fallbackGlass: true)
         }.capture(into: folder)
         return problems
     }

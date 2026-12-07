@@ -36,6 +36,7 @@ enum WelcomeLaunch {
                                             everyStart: AppearancePreferences.greetsEveryStart(defaults))
         guard mode != .none else { return nil }
         defaults.set(true, forKey: Keys.shown)
+        WelcomeGlassRenderer.prepare()
         return Decision(firstLaunch: mode == .firstLaunch)
     }
 }

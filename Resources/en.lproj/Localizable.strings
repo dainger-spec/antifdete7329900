@@ -1438,7 +1438,6 @@
 "unlock.subtitle" = "Enter your master password to continue.";
 "unlock.title" = "Vault locked";
 "welcome.start" = "Get started";
-"welcome.tagline" = "Profiles on real Safari";
 "welcome.skip" = "Continue";
 "welcome.hint" = "Press any key to continue.";
 "unlock.vault.info" = "Opened the vault created %1$@, in:\n%2$@\nIf you set your password in another build (from Cursor or swift run, unsandboxed, or with another bundle id), that build has its own vault with its own password.";
@@ -2361,7 +2360,7 @@
 "settings.appearance.light" = "Lumen's light at entry";
 "settings.appearance.light.detail" = "The horizon on the lock screen and a soft light in the Profiles window.";
 "settings.appearance.welcome" = "Show the greeting at every start";
-"settings.appearance.welcome.detail" = "Otherwise only at the very first start.";
+"settings.appearance.welcome.detail" = "When off, the splash screen appears only on the first launch of Lumen.";
 "settings.appearance.listAndMotion" = "List and motion";
 "settings.appearance.density" = "Profile list density";
 "settings.appearance.density.detail" = "Compact: lower rows, more profiles on screen.";

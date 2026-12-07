@@ -1437,8 +1437,7 @@
 "unlock.reset.title" = "Создать новое хранилище?";
 "unlock.subtitle" = "Введите мастер-пароль, чтобы продолжить.";
 "unlock.title" = "Хранилище заблокировано";
-"welcome.start" = "Начать";
-"welcome.tagline" = "Профили на настоящем Safari";
+"welcome.start" = "Приступить";
 "welcome.skip" = "Продолжить";
 "welcome.hint" = "Любая клавиша — дальше.";
 "unlock.vault.info" = "Открыто хранилище, созданное %1$@, в папке:\n%2$@\nЕсли пароль задавался в другой сборке (из Cursor или swift run, без sandbox или с другим bundle id), у неё своё хранилище со своим паролем.";
@@ -2361,7 +2360,7 @@
 "settings.appearance.light" = "Свет Lumen при входе";
 "settings.appearance.light.detail" = "Горизонт на экране входа и мягкий свет в окне профилей.";
 "settings.appearance.welcome" = "Показывать приветствие при каждом запуске";
-"settings.appearance.welcome.detail" = "Иначе — только при первом запуске.";
+"settings.appearance.welcome.detail" = "Когда выключено, заставка показывается только при первом запуске Lumen.";
 "settings.appearance.listAndMotion" = "Список и движение";
 "settings.appearance.density" = "Плотность списка профилей";
 "settings.appearance.density.detail" = "Компактно — ниже строки, больше профилей на экране.";
