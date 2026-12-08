@@ -540,17 +540,22 @@ enum AddressBarCommit {
                     try? await Task.sleep(for: .milliseconds(200))
                 }
             }
-            guard let window = intent.window else { return }
+            guard let window = intent.window, window.isVisible, window.attachedSheet == nil,
+                  !started(intent) else { return }
             // An empty shell can keep accepting address text while its WebKit
             // view refuses every load. Use one fresh native tab in that window.
-            if !started(intent), !intent.hadCommittedPage,
-               window.isVisible, window.attachedSheet == nil, SafariTabs.hasEmptyTabStrip(in: window) {
+            let tabState = SafariTabs.emptyTabState(in: window)
+            if !intent.hadCommittedPage, tabState == .empty {
                 log.notice("Retrying the address in a new Safari tab after the empty tab could not navigate")
                 if await SafariTabs.openTab(url, in: window, while: { tab in
                     current === intent && !intent.editedAfterSubmit && !SafariTabs.isLeaving
                         && window.isVisible && window.attachedSheet == nil
                         && (tab == nil || SafariTabs.selectedItem(in: window) === tab)
                 }) { return }
+            } else if intent.hadCommittedPage {
+                log.notice("Address-bar recovery left the original tab in place: a page had already committed before Return")
+            } else {
+                log.notice("Address-bar recovery left the original tab in place: \(tabState.rawValue, privacy: .public)")
             }
             guard current === intent, !intent.editedAfterSubmit, !SafariTabs.isLeaving,
                   window.isVisible, window.attachedSheet == nil else { return }

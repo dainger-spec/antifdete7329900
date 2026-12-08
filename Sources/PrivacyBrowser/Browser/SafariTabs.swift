@@ -267,7 +267,7 @@ enum SafariTabs {
                 }
             }
             guard !acceptedRequest, !isLeaving, let window, window.isVisible,
-                  hasEmptyTabStrip(in: window) else { return }
+                  emptyTabState(in: window) == .empty else { return }
             // The address bar can show the requested URL without a WebKit
             // navigation. Keep the same profile and retry once in a fresh tab.
             guard canRetryStartup(in: window, initialIntent: initialIntent) else { return }
@@ -285,12 +285,18 @@ enum SafariTabs {
         return ObjectIdentifier(latest) == initialIntent
     }
 
-    static func hasEmptyTabStrip(in window: NSWindow) -> Bool {
+    enum EmptyTabState: String {
+        case empty, multipleTabs, loading, committedPage
+    }
+
+    static func emptyTabState(in window: NSWindow) -> EmptyTabState {
         let tab = selectedItem(in: window)
         let strip = (tab as? NSTabViewItem)?.tabView
-        guard (strip?.numberOfTabViewItems ?? 0) <= 1 else { return false }
-        guard let page = openingPage(in: window, tab: tab) else { return true }
-        return !page.isLoading && page.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } != true
+        guard (strip?.numberOfTabViewItems ?? 0) <= 1 else { return .multipleTabs }
+        guard let page = openingPage(in: window, tab: tab) else { return .empty }
+        if page.isLoading { return .loading }
+        if let item = page.backForwardList.currentItem, OpenTabs.isRestorable(item.url) { return .committedPage }
+        return .empty
     }
 
     /// Cover only the page area. Safari's controls stay available while the selected
