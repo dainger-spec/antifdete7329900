@@ -253,7 +253,12 @@ enum AddressBarTyping {
         guard let originalTab = SafariTabs.selectedItem(in: empty), refusingView != nil else {
             return (false, "the unusable tab fixture has no profile page")
         }
-        AddressBarCommit.confirmSearch(recovered, text: "replacement fixture", in: empty)
+        // Safari can expose the address in its chrome while WebKit still
+        // shows a blank page. Simulate a reported URL without a history entry.
+        guard let emptyPage = refusingView,
+              showPendingAddress(recovered, on: emptyPage, in: empty) else {
+            return (false, "the unusable tab fixture did not report its uncommitted address")
+        }
         guard await rendered(recovered, in: empty), refused > 0,
               SafariTabs.selectedItem(in: empty) !== originalTab, SafariChrome.noticesPresented == notices else {
             return (false, "a new profile tab did not recover the address from the unusable tab")
@@ -265,6 +270,27 @@ enum AddressBarTyping {
         guard await rendered(startupRetry, in: startupWindow, attempts: 150), !startupRefused.isEmpty,
               SafariChrome.noticesPresented == notices else { return (false, "startup did not recover in a new profile tab") }
         return (true, "startup, delayed startup, search, typed address, stale tab index and retries in fresh tabs rendered; the loading cover cleared")
+    }
+
+    private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow) -> Bool {
+        let selector = #selector(getter: WKWebView.url)
+        guard let method = class_getInstanceMethod(Swift.type(of: page), selector) else { return false }
+        typealias ReadURL = @convention(c) (WKWebView, Selector) -> Unmanaged<NSURL>?
+        let implementation = method_getImplementation(method)
+        let original = unsafeBitCast(implementation, to: ReadURL.self)
+        let pending = address as NSURL
+        let read: @convention(block) (WKWebView) -> Unmanaged<NSURL>? = { view in
+            view === page ? Unmanaged.passUnretained(pending) : original(view, selector)
+        }
+        let replacement = imp_implementationWithBlock(read)
+        method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, implementation)
+            imp_removeBlock(replacement)
+        }
+        AddressBarCommit.confirmSearch(address, text: "replacement fixture", in: window)
+        guard let intent = AddressBarCommit.current else { return false }
+        return intent.pageURL == address && !intent.hadCommittedPage
     }
 
     /// Supply an index left over from a tab that is no longer in the controller's list.

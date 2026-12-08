@@ -35,6 +35,7 @@ enum AddressBarCommit {
         weak var window: NSWindow?
         weak var page: WKWebView?
         let pageURL: URL?
+        let hadCommittedPage: Bool
         /// A previous search still loading in this tab can roll back to its earlier URL.
         var previousNavigationURLs: Set<URL> = []
         var editedAfterSubmit = false
@@ -58,6 +59,7 @@ enum AddressBarCommit {
             self.window = window
             self.page = page
             self.pageURL = pageURL
+            hadCommittedPage = page?.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } == true
         }
     }
 
@@ -541,7 +543,7 @@ enum AddressBarCommit {
             guard let window = intent.window else { return }
             // An empty shell can keep accepting address text while its WebKit
             // view refuses every load. Use one fresh native tab in that window.
-            if !started(intent), intent.pageURL.map(OpenTabs.isRestorable) != true,
+            if !started(intent), !intent.hadCommittedPage,
                window.isVisible, window.attachedSheet == nil, SafariTabs.hasEmptyTabStrip(in: window) {
                 log.notice("Retrying the address in a new Safari tab after the empty tab could not navigate")
                 if await SafariTabs.openTab(url, in: window, while: { tab in
