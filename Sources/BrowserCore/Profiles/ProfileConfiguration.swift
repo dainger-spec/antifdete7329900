@@ -204,7 +204,7 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
                 deviceGenerationID: String? = nil,
                 matchProxyLocation: Bool = true,
                 lastProxyLocation: ProxyLocation? = nil,
-                warnOnProxyIPChange: Bool = false,
+                warnOnProxyIPChange: Bool = true,
                 passwordAutoFill: Bool = true,
                 passwordNeverSaveSites: [String] = [],
                 syncCookies: Bool = true,

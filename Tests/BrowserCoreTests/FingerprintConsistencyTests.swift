@@ -285,7 +285,11 @@ final class ProxyLocationTests: XCTestCase {
         let old = try JSONCoding.decoder.decode(ProfileConfiguration.self, from: Data(legacy.utf8))
         XCTAssertTrue(old.matchProxyLocation)
         XCTAssertNil(old.lastProxyLocation)
-        XCTAssertFalse(old.warnOnProxyIPChange)
+        XCTAssertTrue(old.warnOnProxyIPChange)
+        XCTAssertTrue(ProfileConfiguration().warnOnProxyIPChange)
+        let optedOut = #"{"warnOnProxyIPChange":false}"#
+        let saved = try JSONCoding.decoder.decode(ProfileConfiguration.self, from: Data(optedOut.utf8))
+        XCTAssertFalse(saved.warnOnProxyIPChange)
         // A location stored before the exit IP was kept decodes without one.
         let olderLocation = #"{"geolocation":{"deny":{}},"webRTCPolicy":"disabled","lastProxyLocation":{"timeZoneIdentifier":"Europe/Paris","countryCode":"FR","proxyEndpoint":"socks5://p:1080","resolvedAt":"2026-10-01T10:00:00Z"}}"#
         let withOlderLocation = try JSONCoding.decoder.decode(ProfileConfiguration.self, from: Data(olderLocation.utf8))

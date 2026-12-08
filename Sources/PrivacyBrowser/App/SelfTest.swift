@@ -3641,7 +3641,7 @@ final class SelfTest {
     /// `ProfileManager.rememberedLookupWait`: the lookup finishes in the background, and a new time
     /// zone is remembered and noted for the next launch. Without one it waits at most
     /// `ProfileManager.firstLookupWait`.
-    /// With `warnOnProxyIPChange` (off by default) a changed exit IP is reported, and only then.
+    /// With `warnOnProxyIPChange` a changed exit IP is reported, and only then.
     private func proxyLookupAndExitIP(_ repository: ProfileRepository) async throws {
         guard let httpPort = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
             skip("launch: how long a launch waits for the lookup through the proxy, and the exit IP warning", "PB_SELFTEST_HTTP_PROXY_PORT not set: scripts/selftest_proxy.py is not running")
@@ -3705,7 +3705,8 @@ final class SelfTest {
         // matching, which the lookup then runs for alone); never with the option off.
         let watched = try repository.create(name: "IP watched", configuration: ProfileConfiguration(
             proxy: proxy, ephemeral: true, matchProxyLocation: false, warnOnProxyIPChange: true))
-        let unwatched = try repository.create(name: "IP not watched", configuration: ProfileConfiguration(proxy: proxy, ephemeral: true))
+        let unwatched = try repository.create(name: "IP not watched", configuration: ProfileConfiguration(
+            proxy: proxy, ephemeral: true, warnOnProxyIPChange: false))
         func run(_ id: UUID, ip: String) async throws -> [String] {
             geo("ip=\(ip)")
             messages.removeAll()
@@ -3762,7 +3763,7 @@ final class SelfTest {
         let optionOff = !unwatchedStored.warnOnProxyIPChange
         // Its time zone is remembered, its exit IP is not.
         let ipKept = unwatchedStored.lastProxyLocation.map { $0.exitIP != nil } ?? true
-        check("exit IP: off by default, a changed proxy IP is not reported, nor stored",
+        check("exit IP: when the warning is off, a changed proxy IP is not reported or stored",
               quiet.isEmpty && optionOff && !ipKept, "\(quiet) | \(String(describing: unwatchedStored.lastProxyLocation))")
         try repository.delete(watched.id)
         try repository.delete(unwatched.id)

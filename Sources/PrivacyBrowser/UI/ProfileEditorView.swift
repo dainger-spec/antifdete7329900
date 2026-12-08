@@ -69,7 +69,7 @@ struct ProfileDraft: Equatable {
     var localeMix: LocaleMix?
     /// Carried through unchanged (a cache for launching; see ProfileConfiguration).
     var lastProxyLocation: ProxyLocation?
-    var warnOnProxyIPChange = false
+    var warnOnProxyIPChange = ProfileConfiguration().warnOnProxyIPChange
     var menusInAppLanguage = false
     var webRTC: WebRTCMode = .disabled
     /// What a page's camera (and, with it, the microphone) is handed; `.off` by default
