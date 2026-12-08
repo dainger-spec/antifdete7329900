@@ -3627,6 +3627,16 @@ final class SelfTest {
         check("proxy launch confirmation: an unconfirmed exit leaves the profile closed and marks its row",
               confirmations.count == 3 && !confirmations[2].running && !manager.isRunning(id)
                 && manager.proxyLocationUnknown.contains(id))
+        ProxyGeoLookup.services = [.init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?hold=headers&delay=10")!,
+                                        timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+        approved = true
+        do {
+            try await manager.launch(id, allowProxyConfirmation: true)
+            check("proxy launch confirmation: a tunnel handshake without an HTTP response does not open the profile", false)
+        } catch ProfileManager.LaunchError.proxyUnavailable {
+            check("proxy launch confirmation: a tunnel handshake without an HTTP response does not open the profile",
+                  confirmations.count == 3 && !manager.isRunning(id))
+        }
         try repository.delete(id)
 
         let dead = try repository.create(name: "Unreachable proxy", configuration: ProfileConfiguration(

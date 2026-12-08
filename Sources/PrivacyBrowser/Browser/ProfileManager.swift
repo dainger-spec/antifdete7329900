@@ -434,10 +434,15 @@ final class ProfileManager: ObservableObject {
                                            interactive: allowProxyConfirmation)
                 return
             }
+            let checksExit = BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty
+            // A successful tunnel handshake does not prove the proxy can carry a request.
+            if checksExit, !result.answered {
+                proxyLocationUnknown.insert(id)
+                throw LaunchError.proxyUnavailable(summary.name)
+            }
             // A partial geo response cannot replace the last verified exit.
             if result.location?.exitIP == nil { result.location = nil }
-            if refusesFailingProxy(), result.location == nil,
-               BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
+            if checksExit, refusesFailingProxy(), result.location == nil {
                 proxyLocationUnknown.insert(id)
                 throw LaunchError.proxyUnavailable(summary.name)
             }
