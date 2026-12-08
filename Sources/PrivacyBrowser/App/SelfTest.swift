@@ -3631,9 +3631,19 @@ final class SelfTest {
 
         let dead = try repository.create(name: "Unreachable proxy", configuration: ProfileConfiguration(
             proxy: ProxySettings(kind: .socks5, host: "127.0.0.1", port: 1), ephemeral: true))
+        var blocked: [UUID] = []
+        manager.onProxyLaunchRefused = { id, _, _ in blocked.append(id) }
+        approved = true
         try await manager.launch(dead.id, allowProxyConfirmation: true)
-        check("proxy launch confirmation: an unreachable proxy still asks before opening the profile",
-              confirmations.count == 4 && !manager.isRunning(dead.id))
+        check("proxy launch confirmation: a dead proxy leaves the profile closed without offering to override",
+              confirmations.count == 3 && !manager.isRunning(dead.id) && blocked == [dead.id])
+        do {
+            try await manager.launch(dead.id, openingWindow: false)
+            check("proxy launch confirmation: a dead proxy also blocks a background launch", false)
+        } catch ProfileManager.LaunchError.proxyUnavailable {
+            check("proxy launch confirmation: a dead proxy also blocks a background launch",
+                  confirmations.count == 3 && !manager.isRunning(dead.id))
+        }
         try repository.delete(dead.id)
     }
 

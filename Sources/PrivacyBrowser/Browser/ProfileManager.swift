@@ -228,6 +228,7 @@ final class ProfileManager: ObservableObject {
         /// The proxy answered 407 and the profile has no user name and password for it.
         case proxyNeedsCredentials(host: String)
         case proxyConfirmationRequired(String)
+        case proxyUnavailable(String)
         case proxySettingsChanged
         /// A process of the profile that an earlier run of the app left behind is still sealing
         /// its data (`launch`).
@@ -244,6 +245,7 @@ final class ProfileManager: ObservableObject {
             case .sessionAccess(let name): return String(format: L("cookies.session.accessDenied"), name)
             case .proxyNeedsCredentials(let host): return String(format: L("launch.error.proxyNeedsCredentials"), host)
             case .proxyConfirmationRequired(let message): return message
+            case .proxyUnavailable(let name): return String(format: L("launch.proxyPreflight.unavailable"), name)
             case .proxySettingsChanged: return L("launch.proxyPreflight.settingsChanged")
             case .stillSealing(let name): return String(format: L("launch.error.stillSealing"), name)
             case .openVPN(let name, let reason): return String(format: L("launch.error.openVPN"), name, reason)
@@ -412,31 +414,35 @@ final class ProfileManager: ObservableObject {
             selectedGateway = diagnosis.gateway
             guard !isShuttingDown, !Task.isCancelled else { return }
 
-            let proxyFailed = !diagnosis.isWorking && (diagnosis.verdict != .noUpstream || reportsNoUpstream)
-            if refusesFailingProxy(), proxyFailed {
-                if allowProxyConfirmation {
-                    onProxyLaunchRefused?(id, proxy, diagnosis)
-                    return
-                }
-                throw LaunchError.proxyConfirmationRequired(String(format: L("launch.proxyPreflight.failed"), summary.name))
+            if !diagnosis.isWorking, diagnosis.verdict != .noUpstream {
+                try refuseUnavailableProxy(id, name: summary.name, proxy: proxy, diagnosis: diagnosis,
+                                           interactive: allowProxyConfirmation)
+                return
             }
 
-            // A refusal to reach the launch probe's target can be specific to that site.
-            // If the proxy connection itself failed, wait for no additional network request.
-            var result: ProxyGeoLookup.Result
-            if diagnosis.isWorking || diagnosis.verdict == .noUpstream {
-                result = await lookUpProxyLocation(stored, gateway: selectedGateway, forPreflight: true)
-            } else {
-                result = ProxyGeoLookup.Result()
-            }
-            // A partial geo response cannot replace the last verified exit.
-            if result.location?.exitIP == nil { result.location = nil }
+            var result = await lookUpProxyLocation(stored, gateway: selectedGateway, forPreflight: true)
             guard !isShuttingDown, !Task.isCancelled else { return }
-            if refusesFailingProxy(), result.proxyRequiresCredentials {
+            if result.proxyRequiresCredentials {
                 throw LaunchError.proxyNeedsCredentials(host: proxy.host)
             }
 
-            if let warning = proxyLaunchWarning(name: summary.name, stored: stored, result: result, proxyFailed: proxyFailed) {
+            // The proxy accepted the handshake but could not tunnel to the test target.
+            // An HTTPS response through it distinguishes a target-specific failure.
+            let targetFailed = diagnosis.verdict == .noUpstream && reportsNoUpstream
+            if diagnosis.verdict == .noUpstream, !result.answered || (targetFailed && refusesFailingProxy()) {
+                try refuseUnavailableProxy(id, name: summary.name, proxy: proxy, diagnosis: diagnosis,
+                                           interactive: allowProxyConfirmation)
+                return
+            }
+            // A partial geo response cannot replace the last verified exit.
+            if result.location?.exitIP == nil { result.location = nil }
+            if refusesFailingProxy(), result.location == nil,
+               BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
+                proxyLocationUnknown.insert(id)
+                throw LaunchError.proxyUnavailable(summary.name)
+            }
+
+            if let warning = proxyLaunchWarning(name: summary.name, stored: stored, result: result, targetFailed: targetFailed) {
                 if result.location == nil { proxyLocationUnknown.insert(id) }
                 guard allowProxyConfirmation else { throw LaunchError.proxyConfirmationRequired(warning.message) }
                 guard confirmProxyLaunch(warning) else { return }
@@ -1308,18 +1314,22 @@ final class ProfileManager: ObservableObject {
         runsInProfileProcess && ProcessInfo.processInfo.environment[ProfileProcess.proxyLookupCompletedVariable] == "1"
     }
 
-    private func proxyLaunchWarning(name: String, stored: ProfileConfiguration, result: ProxyGeoLookup.Result,
-                                    proxyFailed: Bool) -> ProxyLaunchWarning? {
-        if result.proxyRequiresCredentials {
-            return ProxyLaunchWarning(title: L("launch.proxyPreflight.credentials.title"),
-                                      message: String(format: L("launch.proxyPreflight.credentials"), name))
+    private func refuseUnavailableProxy(_ id: UUID, name: String, proxy: ProxySettings,
+                                        diagnosis: ProxyDiagnosis, interactive: Bool) throws {
+        if interactive, let onProxyLaunchRefused {
+            onProxyLaunchRefused(id, proxy, diagnosis)
+        } else {
+            throw LaunchError.proxyUnavailable(name)
         }
+    }
+
+    private func proxyLaunchWarning(name: String, stored: ProfileConfiguration, result: ProxyGeoLookup.Result,
+                                    targetFailed: Bool) -> ProxyLaunchWarning? {
         var messages: [String] = []
-        if proxyFailed { messages.append(String(format: L("launch.proxyPreflight.failed"), name)) }
+        if targetFailed { messages.append(String(format: L("launch.proxyPreflight.target"), name)) }
         if stored.warnOnProxyIPChange, let change = result.location?.exitIPChange(since: stored.lastProxyLocation) {
             messages.append(String(format: L("launch.proxyIPChanged"), name, change.old, change.new))
-        } else if !proxyFailed, result.location?.exitIP == nil,
-                  BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
+        } else if result.location == nil, BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
             messages.append(String(format: L("launch.proxyPreflight.unknown"), name))
         }
         guard !messages.isEmpty else { return nil }
