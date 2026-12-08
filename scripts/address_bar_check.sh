@@ -76,11 +76,12 @@ counts = Counter(json.load(connection.getresponse()))
 connection.close()
 # One request in each profile (direct and proxied), including the slow response.
 expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2,
-            "lumen-delayed-start": 2, "lumen-abandoned-address": 0}
+            "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
+            "lumen-replaced-startup-tab": 2, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:
         sys.exit(f"ADDRESS-BAR FAIL {path}: expected {count} requests, received {counts['/' + path]}")
-print("ADDRESS-BAR PASS delayed startup and slow restored page requested once per profile; cancelled address never requested")
+print("ADDRESS-BAR PASS delayed startup, tab recovery and restored pages requested once per profile; cancelled address never requested")
 PY
   status=${PIPESTATUS[0]}
 fi

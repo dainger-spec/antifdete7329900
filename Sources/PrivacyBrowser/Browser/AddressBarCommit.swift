@@ -538,6 +538,20 @@ enum AddressBarCommit {
                     try? await Task.sleep(for: .milliseconds(200))
                 }
             }
+            guard let window = intent.window else { return }
+            // An empty shell can keep accepting address text while its WebKit
+            // view refuses every load. Use one fresh native tab in that window.
+            if !started(intent), intent.pageURL.map(OpenTabs.isRestorable) != true,
+               window.isVisible, window.attachedSheet == nil, SafariTabs.hasEmptyTabStrip(in: window) {
+                log.notice("Retrying the address in a new Safari tab after the empty tab could not navigate")
+                if await SafariTabs.openTab(url, in: window, while: { tab in
+                    current === intent && !intent.editedAfterSubmit && !SafariTabs.isLeaving
+                        && window.isVisible && window.attachedSheet == nil
+                        && (tab == nil || SafariTabs.selectedItem(in: window) === tab)
+                }) { return }
+            }
+            guard current === intent, !intent.editedAfterSubmit, !SafariTabs.isLeaving,
+                  window.isVisible, window.attachedSheet == nil else { return }
             failedToLoad(place)
         }
     }

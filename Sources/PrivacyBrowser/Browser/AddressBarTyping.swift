@@ -74,8 +74,8 @@ enum AddressBarTyping {
               base.user == nil, base.password == nil else { return (false, "unexpected fixture address") }
         guard let page = SafariChromeHost.frontPage(in: window), let store = ProfileNetworkGuard.session?.dataStore,
               page.configuration.websiteDataStore === store else { return (false, "no visible profile page at startup") }
-        func rendered(_ url: URL, in other: NSWindow? = nil) async -> Bool {
-            for _ in 0..<100 {
+        func rendered(_ url: URL, in other: NSWindow? = nil, attempts: Int = 100) async -> Bool {
+            for _ in 0..<attempts {
                 let target: WKWebView? = if let other { SafariChromeHost.frontPage(in: other) } else { page }
                 if let page = target, page.configuration.websiteDataStore === store,
                    page.url == url, page.title == "PB proxied " + url.path + (url.query.map { "?" + $0 } ?? ""),
@@ -101,7 +101,8 @@ enum AddressBarTyping {
         let native = unsafeBitCast(original, to: Load.self)
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
             if url.host == base.host,
-               item === tab || url.path?.hasPrefix("/lumen-restore-") == true || url.path == "/lumen-delayed-start" { return }
+               item === tab || url.path?.hasPrefix("/lumen-restore-") == true
+                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab"].contains(url.path ?? "") { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -155,8 +156,8 @@ enum AddressBarTyping {
         controller.showWindow(nil)
         defer { other.close() }
         guard await rendered(first, in: other) else { return (false, "restored window did not render the first address") }
-        guard await SafariTabs.openTab(next, in: other), await rendered(next, in: other) else {
-            return (false, "additional tab did not render its own address on the same host")
+        guard await openWithStaleTabIndex(next, in: other), await rendered(next, in: other) else {
+            return (false, "additional tab with a stale insertion index did not render its own address")
         }
         guard await rendered(base.appendingPathComponent("lumen-cold-address")), SafariChrome.noticesPresented == notices else {
             return (false, "opening the other window changed the original tab or displayed a notice")
@@ -188,8 +189,24 @@ enum AddressBarTyping {
         let loadImplementation = method_getImplementation(loadMethod)
         let loadRequest = unsafeBitCast(loadImplementation, to: LoadRequest.self)
         let acceptAfter = ProcessInfo.processInfo.systemUptime + 2.6
+        let recovered = base.appendingPathComponent("lumen-replaced-empty-tab")
+        let startupRetry = base.appendingPathComponent("lumen-replaced-startup-tab")
+        weak var refusingView: WKWebView?
+        var startupRefused = Set<ObjectIdentifier>()
+        var refused = 0
         var deferred = 0
         let delay: @convention(block) (WKWebView, NSURLRequest) -> Unmanaged<WKNavigation>? = { view, request in
+            if request.url == recovered, view === refusingView {
+                refused += 1
+                return nil
+            }
+            if request.url == startupRetry {
+                let candidate = ObjectIdentifier(view)
+                if startupRefused.isEmpty || startupRefused.contains(candidate) {
+                    startupRefused.insert(candidate)
+                    return nil
+                }
+            }
             if request.url == slow, ProcessInfo.processInfo.systemUptime < acceptAfter {
                 deferred += 1
                 return nil
@@ -223,7 +240,54 @@ enum AddressBarTyping {
             try? await Task.sleep(for: .milliseconds(50))
         }
         guard !showsLoadingCover() else { return (false, "the loading cover stayed over the rendered page") }
-        return (true, "startup, delayed startup, search, typed address and restored tabs rendered; the loading cover cleared")
+        guard let emptyController = SafariChrome.openWindow(address: URL(string: "about:blank")),
+              let empty = emptyController.window else { return (false, "no window for the unusable tab fixture") }
+        defer { empty.close() }
+        emptyController.showWindow(nil)
+        empty.makeKeyAndOrderFront(nil)
+        for _ in 0..<20 {
+            refusingView = SafariTabs.openingPage(in: empty, tab: SafariTabs.selectedItem(in: empty))
+            if refusingView != nil { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard let originalTab = SafariTabs.selectedItem(in: empty), refusingView != nil else {
+            return (false, "the unusable tab fixture has no profile page")
+        }
+        AddressBarCommit.confirmSearch(recovered, text: "replacement fixture", in: empty)
+        guard await rendered(recovered, in: empty), refused > 0,
+              SafariTabs.selectedItem(in: empty) !== originalTab, SafariChrome.noticesPresented == notices else {
+            return (false, "a new profile tab did not recover the address from the unusable tab")
+        }
+        guard let startupController = SafariChrome.openWindow(address: startupRetry),
+              let startupWindow = startupController.window else { return (false, "no window for the startup retry fixture") }
+        defer { startupWindow.close() }
+        startupController.showWindow(nil)
+        guard await rendered(startupRetry, in: startupWindow, attempts: 150), !startupRefused.isEmpty,
+              SafariChrome.noticesPresented == notices else { return (false, "startup did not recover in a new profile tab") }
+        return (true, "startup, delayed startup, search, typed address, stale tab index and retries in fresh tabs rendered; the loading cover cleared")
+    }
+
+    /// Supply an index left over from a tab that is no longer in the controller's list.
+    private static func openWithStaleTabIndex(_ address: URL, in window: NSWindow) async -> Bool {
+        let selector = #selector(NSTabViewController.insertTabViewItem(_:at:))
+        guard let owner = NSClassFromString("BrowserWindowTabViewController") as? NSTabViewController.Type,
+              let method = class_getInstanceMethod(owner, selector) else { return false }
+        typealias Insert = @convention(c) (NSTabViewController, Selector, NSTabViewItem, Int) -> Void
+        let implementation = method_getImplementation(method)
+        let native = unsafeBitCast(implementation, to: Insert.self)
+        var suppliedStaleIndex = false
+        let inject: @convention(block) (NSTabViewController, NSTabViewItem, Int) -> Void = { controller, item, index in
+            let shouldInject = !suppliedStaleIndex && controller.viewIfLoaded?.window === window
+            if shouldInject { suppliedStaleIndex = true }
+            native(controller, selector, item, shouldInject ? NSNotFound : index)
+        }
+        let replacement = imp_implementationWithBlock(inject)
+        method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, implementation)
+            imp_removeBlock(replacement)
+        }
+        return await SafariTabs.openTab(address, in: window) && suppliedStaleIndex
     }
 
     /// Exercise the fallback in a real profile even on a Mac where Safari's search service works.

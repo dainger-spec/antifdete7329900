@@ -110,6 +110,7 @@ enum SafariChromeHost {
         // before the menu brings up the rest of Safari's application.
         ProfileNetworkGuard.takeOverDefaultStore()
         SafariChrome.prepare()
+        SafariTabs.keepInsertionInBounds()
         SafariChrome.installMainMenu()
         giveSafarisWebViewsTheProfilesData()
         isPrepared = true

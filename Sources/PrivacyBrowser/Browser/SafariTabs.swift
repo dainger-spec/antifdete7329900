@@ -41,6 +41,30 @@ enum SafariTabs {
     /// How the tabs' pages were last read — for the log and the self-test.
     private(set) static var source = "not read yet"
 
+    /// Safari 27.2 can try to insert relative to a tab that AppKit no longer
+    /// contains. Append at the controller's actual end in that case, using
+    /// Safari's own implementation so it still installs and selects the new tab.
+    static func keepInsertionInBounds() {
+        let selector = #selector(NSTabViewController.insertTabViewItem(_:at:))
+        guard let cls = NSClassFromString("BrowserWindowTabViewController") as? NSTabViewController.Type,
+              let method = class_getInstanceMethod(cls, selector),
+              let base = class_getInstanceMethod(NSTabViewController.self, selector),
+              let encoding = method_getTypeEncoding(method),
+              let expected = method_getTypeEncoding(base),
+              strcmp(encoding, expected) == 0 else { return }
+        typealias Insert = @convention(c) (NSTabViewController, Selector, NSTabViewItem, Int) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Insert.self)
+        let insert: @convention(block) (NSTabViewController, NSTabViewItem, Int) -> Void = { controller, item, index in
+            let count = controller.tabViewItems.count
+            let position = 0...count ~= index ? index : count
+            if position != index {
+                log.notice("Safari requested an invalid tab insertion index; inserting at the end of the attached strip")
+            }
+            original(controller, selector, item, position)
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(insert), encoding)
+    }
+
     // MARK: Reading
 
     /// Safari's names for a tab's address, in the order they are tried.
@@ -145,9 +169,16 @@ enum SafariTabs {
     /// The window can name its active tab even while AppKit is attaching the tab view.
     static func selectedItem(in window: NSWindow) -> NSObject? {
         guard SafariChromeHost.isBrowserWindow(window) else { return nil }
-        if let controller = window.windowController,
-           let item = object(controller, "selectedTab") as? NSTabViewItem,
-           item.responds(to: NSSelectorFromString("loadURL:")) { return item }
+        let named = window.windowController.flatMap { object($0, "selectedTab") as? NSTabViewItem }
+        let canLoad = NSSelectorFromString("loadURL:")
+        if let strip = named?.tabView, strip.window === window,
+           let selected = strip.selectedTabViewItem, selected.responds(to: canLoad) { return selected }
+        if let attached = items().first(where: { object in
+            guard let tab = object as? NSTabViewItem, let strip = tab.tabView else { return false }
+            return strip.window === window && strip.selectedTabViewItem === tab
+        }) { return attached }
+        // A cold window may name its first tab before AppKit attaches it.
+        if let named, named.tabView?.window == nil, named.responds(to: canLoad) { return named }
         return tabs().first { $0.window === window && $0.isSelected }?.item
     }
 
@@ -197,9 +228,11 @@ enum SafariTabs {
         let requested = NSHashTable<WKWebView>.weakObjects()
         let display = FirstPageDisplay()
         let firstPage = openingPage(in: window, tab: tab)
+        var acceptedRequest = false
         if let page = firstPage,
            (page.isLoading && WebAddress.isSameDocument(page.url, address)) || load(address, in: page) {
             requested.add(page)
+            acceptedRequest = true
         } else if let tab {
             _ = SafariChrome.load(address, in: tab)
         }
@@ -228,12 +261,36 @@ enum SafariTabs {
                 }
                 // The address can be visible before the replacement view starts any load.
                 // Follow the tab, but never replay a request in the same web view.
-                if !requested.contains(page), page.isLoading || load(address, in: page) { requested.add(page) }
+                if !requested.contains(page), page.isLoading || load(address, in: page) {
+                    requested.add(page)
+                    acceptedRequest = true
+                }
             }
-            if requested.allObjects.isEmpty {
-                log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
-            }
+            guard !acceptedRequest, !isLeaving, let window, window.isVisible,
+                  hasEmptyTabStrip(in: window) else { return }
+            // The address bar can show the requested URL without a WebKit
+            // navigation. Keep the same profile and retry once in a fresh tab.
+            guard canRetryStartup(in: window, initialIntent: initialIntent) else { return }
+            if await openTab(address, in: window, while: { tab in
+                canRetryStartup(in: window, initialIntent: initialIntent)
+                    && (tab == nil || selectedItem(in: window) === tab)
+            }) { return }
+            log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
         }
+    }
+
+    private static func canRetryStartup(in window: NSWindow, initialIntent: ObjectIdentifier?) -> Bool {
+        guard !isLeaving, window.isVisible, window.attachedSheet == nil else { return false }
+        guard let latest = AddressBarCommit.current, latest.window === window else { return true }
+        return ObjectIdentifier(latest) == initialIntent
+    }
+
+    static func hasEmptyTabStrip(in window: NSWindow) -> Bool {
+        let tab = selectedItem(in: window)
+        let strip = (tab as? NSTabViewItem)?.tabView
+        guard (strip?.numberOfTabViewItems ?? 0) <= 1 else { return false }
+        guard let page = openingPage(in: window, tab: tab) else { return true }
+        return !page.isLoading && page.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } != true
     }
 
     /// Cover only the page area. Safari's controls stay available while the selected
@@ -704,7 +761,8 @@ enum SafariTabs {
     /// address bar make it. False when this Safari makes no tab that way, or the tab does not take
     /// the address.
     @discardableResult
-    static func openTab(_ address: URL, in window: NSWindow) async -> Bool {
+    static func openTab(_ address: URL, in window: NSWindow, while shouldContinue: (NSObject?) -> Bool = { _ in true }) async -> Bool {
+        guard shouldContinue(nil) else { return false }
         let before = Set(items().map { ObjectIdentifier($0) })
         guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
             log.error("Safari's window took no New Tab")
@@ -712,11 +770,12 @@ enum SafariTabs {
         }
         // Safari makes the tab as the action runs; a few turns of the run loop all the same.
         for _ in 0..<20 {
+            guard !Task.isCancelled, shouldContinue(nil) else { return false }
             let selected = selectedItem(in: window)
             if let tab = items().last(where: { item in
                 !before.contains(ObjectIdentifier(item)) && (item === selected || Self.window(of: item) === window)
             }) {
-                return await send(tab, to: address, in: window)
+                return await send(tab, to: address, in: window, while: { shouldContinue(tab) })
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -726,12 +785,14 @@ enum SafariTabs {
 
     /// Wait for the new tab's WebKit page. The URL on the tab item can change while the
     /// document still shows Favorites, even if the previous and requested paths share a host.
-    private static func send(_ tab: NSObject, to address: URL, in window: NSWindow) async -> Bool {
+    private static func send(_ tab: NSObject, to address: URL, in window: NSWindow,
+                             while shouldContinue: () -> Bool = { true }) async -> Bool {
         var submittedPage: WKWebView?
         var nativeRequested = false
         var initialURL: URL?
         for attempt in 0...8 {
             try? await Task.sleep(for: .milliseconds(attempt == 0 ? 150 : 400))
+            guard !Task.isCancelled, shouldContinue() else { return false }
             guard let page = openingPage(in: window, tab: tab) else {
                 if attempt == 0 { nativeRequested = SafariChrome.load(address, in: tab) }
                 continue
@@ -747,7 +808,7 @@ enum SafariTabs {
             }
             if page !== submittedPage {
                 initialURL = page.url
-                if page.load(URLRequest(url: address)) != nil { submittedPage = page }
+                if load(address, in: page) { submittedPage = page }
             }
         }
         if submittedPage?.isLoading == true { return true }
