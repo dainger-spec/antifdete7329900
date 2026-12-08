@@ -773,6 +773,17 @@ final class AppModel: ObservableObject {
             self?.reportProxyProblem(of: id, proxy: proxy, diagnosis: diagnosis)
         }
         manager.refusesFailingProxy = { [weak self] in self?.settings.proxyFailure == .doNotLaunch }
+        manager.confirmProxyLaunch = { [weak self] warning in
+            guard self?.canStartSelection == true else { return false }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = warning.title
+            alert.informativeText = warning.message + "\n\n" + L("launch.proxyPreflight.keepProxy")
+            alert.addButton(withTitle: L("common.cancel")).keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: L("launch.proxyPreflight.open")).keyEquivalent = ""
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertSecondButtonReturn
+        }
         loadTagColors(from: vault)
         loadScenarios(from: vault)
         loadScenarioValues(from: vault)
@@ -1355,7 +1366,9 @@ final class AppModel: ObservableObject {
         await changeIPBeforeLaunch(id)
         guard manager === owner, lockTask == nil, !Task.isCancelled else { return }
         let wasRunning = isRunning(id)
-        await perform(for: id, onFailure: onFailure) { try await owner.launch(id, openingWindow: openingWindow) }
+        await perform(for: id, onFailure: onFailure) {
+            try await owner.launch(id, openingWindow: openingWindow, allowProxyConfirmation: openingWindow)
+        }
         guard manager === owner else { return }
         if !wasRunning, isRunning(id) { recordInJournal(.launched, for: id) }
         refresh()

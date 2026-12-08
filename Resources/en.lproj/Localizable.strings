@@ -570,6 +570,14 @@
 "profile.home.busy" = "“%@” is already open in another Lumen process.";
 "launch.languageFixed" = "Sites see the language “%1$@”, and this profile's proxy needs “%2$@”. Quit Lumen and open this profile first.";
 "launch.proxyIPChanged" = "“%1$@”: the proxy now goes out from %3$@ (it was %2$@).";
+"launch.proxyPreflight.title" = "Check the proxy before opening";
+"launch.proxyPreflight.failed" = "“%@”: the proxy connection check failed. Pages may not load.";
+"launch.proxyPreflight.unknown" = "“%@”: the proxy’s current exit IP could not be confirmed.";
+"launch.proxyPreflight.credentials.title" = "The proxy requires sign-in";
+"launch.proxyPreflight.credentials" = "“%@”: the proxy rejected the connection without valid credentials.";
+"launch.proxyPreflight.settingsChanged" = "The profile changed during the proxy check. Open it again to check its current settings.";
+"launch.proxyPreflight.keepProxy" = "The profile will keep its configured proxy.";
+"launch.proxyPreflight.open" = "Open Profile";
 "launch.proxyNeedsCredentialsStopped" = "The proxy “%@” now asks for a login and password. The profile was stopped — enter them in its settings.";
 "launch.proxyZoneChanged" = "“%1$@”: the proxy is now in the %2$@ time zone. The profile moves to it at its next start.";
 "launch.proxyLocationUnknown.last" = "“%1$@”: the proxy's country could not be found. The time zone and language are as at the last start (%2$@).";
@@ -2104,8 +2112,8 @@
 "settings.proxies.checks.detail" = "Only when you ask: Check in the list and in a profile's editor. A profile's start asks its proxy alone, once, to say if it does not work.";
 "settings.proxies.checks.value" = "On request";
 "settings.proxies.failure" = "A proxy that does not work";
-"settings.proxies.failure.detail" = "Either way nothing goes around the proxy: such a profile loads no page, and the Profiles window says why.";
-"settings.proxies.failure.launch" = "Start the profile, say why";
+"settings.proxies.failure.detail" = "The profile keeps its configured proxy. Choose whether to open it when the proxy check fails.";
+"settings.proxies.failure.launch" = "Ask before opening";
 "settings.proxies.failure.doNotLaunch" = "Do not start the profile";
 "settings.downloads.subtitle" = "Where files from every profile are saved.";
 "settings.downloads.folder" = "Save downloads to";

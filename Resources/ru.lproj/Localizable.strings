@@ -570,6 +570,14 @@
 "profile.home.busy" = "Профиль «%@» уже открыт в другом процессе Lumen.";
 "launch.languageFixed" = "Сайты видят язык «%1$@», а для прокси этого профиля нужен «%2$@». Перезапустите Lumen и откройте этот профиль первым.";
 "launch.proxyIPChanged" = "«%1$@»: прокси теперь выходит с адреса %3$@ (был %2$@).";
+"launch.proxyPreflight.title" = "Проверка прокси перед открытием";
+"launch.proxyPreflight.failed" = "«%@»: проверка подключения к прокси не прошла. Страницы могут не загрузиться.";
+"launch.proxyPreflight.unknown" = "«%@»: не удалось подтвердить текущий выходной IP прокси.";
+"launch.proxyPreflight.credentials.title" = "Прокси требует авторизацию";
+"launch.proxyPreflight.credentials" = "«%@»: прокси не принял подключение без действующих данных для входа.";
+"launch.proxyPreflight.settingsChanged" = "Настройки профиля изменились во время проверки. Откройте его снова, чтобы проверить текущие настройки.";
+"launch.proxyPreflight.keepProxy" = "При открытии профиль сохранит настроенный прокси.";
+"launch.proxyPreflight.open" = "Открыть профиль";
 "launch.proxyNeedsCredentialsStopped" = "Прокси «%@» теперь просит логин и пароль. Профиль остановлен — укажите их в настройках профиля.";
 "launch.proxyZoneChanged" = "«%1$@»: прокси теперь в часовом поясе %2$@. Профиль перейдёт на него при следующем запуске.";
 "launch.proxyLocationUnknown.last" = "«%1$@»: не удалось узнать страну прокси. Часовой пояс и язык — как при прошлом запуске (%2$@).";
@@ -2104,8 +2112,8 @@
 "settings.proxies.checks.detail" = "Только когда вы просите: «Проверить» в списке и в редакторе профиля. При запуске профиля его прокси один раз спрашивается сам — чтобы сказать, если он не работает.";
 "settings.proxies.checks.value" = "По запросу";
 "settings.proxies.failure" = "Если прокси не работает";
-"settings.proxies.failure.detail" = "В любом случае ничего не идёт в обход прокси: такой профиль не открывает страниц, а окно профилей говорит почему.";
-"settings.proxies.failure.launch" = "Запускать профиль и говорить почему";
+"settings.proxies.failure.detail" = "Профиль сохраняет настроенный прокси. Если проверка не прошла, можно выбрать, открывать ли профиль.";
+"settings.proxies.failure.launch" = "Спрашивать перед открытием";
 "settings.proxies.failure.doNotLaunch" = "Не запускать профиль";
 "settings.downloads.subtitle" = "Куда сохраняются файлы из всех профилей.";
 "settings.downloads.folder" = "Сохранять загрузки в";

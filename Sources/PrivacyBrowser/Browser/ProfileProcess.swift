@@ -103,7 +103,7 @@ final class ProfileProcess {
                       locale: String?,
                       timeZone: String?,
                       forWarmUpOnly: Bool = false,
-                      proxyLocationFound: Bool = false,
+                      proxyLookupCompleted: Bool = false,
                       preferences: BrowsingPreferences = BrowsingPreferences(),
                       menusInAppLanguage: Bool = false,
                       cameraAllowed: Bool = true,
@@ -123,7 +123,7 @@ final class ProfileProcess {
 
         process.environment = try childEnvironment(inheriting: ProcessInfo.processInfo.environment, home: home,
                                                    vaultRoot: vaultRoot, timeZone: timeZone, forWarmUpOnly: forWarmUpOnly,
-                                                   proxyLocationFound: proxyLocationFound,
+                                                   proxyLookupCompleted: proxyLookupCompleted,
                                                    preferences: preferences, menusInAppLanguage: menusInAppLanguage,
                                                    cameraAllowed: cameraAllowed,
                                                    systemCameraActive: systemCameraActive)
@@ -210,7 +210,7 @@ final class ProfileProcess {
         "HOME", "TMPDIR", "PATH", "CFFIXED_USER_HOME", "PRIVACYBROWSER_VAULT_DIR", "TZ", "__XPC_TZ", "PB_WARM_UP_ONLY",
         menusInAppLanguageVariable,
         browsingPreferencesVariable,
-        proxyLocationFoundVariable,
+        proxyLookupCompletedVariable,
         cameraAllowedVariable,
         systemCameraActiveVariable,
     ])
@@ -243,7 +243,7 @@ final class ProfileProcess {
     /// Set when the manager found where the profile's proxy exits for this very launch, moments
     /// before it started the process: the location is in the profile's settings already, and the
     /// process does not ask the geolocation services a second time (`ProfileManager.launch`).
-    static let proxyLocationFoundVariable = "PB_PROXY_LOCATION_FOUND"
+    static let proxyLookupCompletedVariable = "PB_PROXY_LOOKUP_COMPLETED"
 
     /// The interface's language a profile's process is given: this process's own
     /// (`Localization.languageCode`) — or, the self-test choosing one for a profile's process, a
@@ -256,7 +256,7 @@ final class ProfileProcess {
 
     /// The environment of a profile's process, built from `inheritedEnvironment` and the profile.
     static func childEnvironment(inheriting parent: [String: String], home: URL, vaultRoot: URL,
-                                 timeZone: String?, forWarmUpOnly: Bool, proxyLocationFound: Bool = false,
+                                 timeZone: String?, forWarmUpOnly: Bool, proxyLookupCompleted: Bool = false,
                                  preferences: BrowsingPreferences = BrowsingPreferences(),
                                  menusInAppLanguage: Bool = false,
                                  cameraAllowed: Bool = true,
@@ -294,7 +294,7 @@ final class ProfileProcess {
         // Started to warm the profile up and nothing else: it opens no window of its own and
         // quits when the run ends, which is what seals what the run collected.
         if forWarmUpOnly { environment["PB_WARM_UP_ONLY"] = "1" }
-        if proxyLocationFound { environment[proxyLocationFoundVariable] = "1" }
+        if proxyLookupCompleted { environment[proxyLookupCompletedVariable] = "1" }
         // Safari's menus and panel in the app's language (the profile's setting): the process pins
         // its bundles to the interface's language (`Localization.pinInterfaceLanguage`). Otherwise
         // they follow the websites' list on the command line, and with them the browser's own words

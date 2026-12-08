@@ -122,6 +122,15 @@ final class ProfileManager: ObservableObject {
     var refusesFailingProxy: () -> Bool = { false }
     var onProxyLaunchRefused: ((UUID, ProxySettings, ProxyDiagnosis) -> Void)?
 
+    /// The app supplies the confirmation. Background launches cannot approve it.
+    var confirmProxyLaunch: ((ProxyLaunchWarning) -> Bool)?
+
+    struct ProxyLaunchWarning {
+        var title: String
+        var message: String
+    }
+
+
     /// The manager owns the proxy list. Each profile can ask for its own saved timing.
     var lastProxyTiming: ((ProxySettings) -> ProxyTiming?)?
     var requestProxyTiming: (() -> Void)?
@@ -218,6 +227,8 @@ final class ProfileManager: ObservableObject {
         case sessionAccess(String)
         /// The proxy answered 407 and the profile has no user name and password for it.
         case proxyNeedsCredentials(host: String)
+        case proxyConfirmationRequired(String)
+        case proxySettingsChanged
         /// A process of the profile that an earlier run of the app left behind is still sealing
         /// its data (`launch`).
         case stillSealing(name: String)
@@ -232,6 +243,8 @@ final class ProfileManager: ObservableObject {
             case .invalidProxy(let host): return String(format: L("launch.error.proxyInvalid"), host)
             case .sessionAccess(let name): return String(format: L("cookies.session.accessDenied"), name)
             case .proxyNeedsCredentials(let host): return String(format: L("launch.error.proxyNeedsCredentials"), host)
+            case .proxyConfirmationRequired(let message): return message
+            case .proxySettingsChanged: return L("launch.proxyPreflight.settingsChanged")
             case .stillSealing(let name): return String(format: L("launch.error.stillSealing"), name)
             case .openVPN(let name, let reason): return String(format: L("launch.error.openVPN"), name, reason)
             case .relayNotInBuild(let name): return String(format: L("launch.error.relayNotInBuild"), name)
@@ -339,7 +352,8 @@ final class ProfileManager: ObservableObject {
     /// `forExport`: started without a window only to take its data out (the cookies' export) — the
     /// license's export-only mode allows that (CONTRACT §8.1, the owner's decision), so the gate is
     /// not asked; nothing is navigated.
-    func launch(_ id: UUID, openingWindow: Bool = true, forExport: Bool = false) async throws {
+    func launch(_ id: UUID, openingWindow: Bool = true, forExport: Bool = false,
+                allowProxyConfirmation: Bool = false) async throws {
         guard !isShuttingDown else { return }
         try repository.recoverInterruptedRestore(for: id)
         if sessions[id] == nil, children[id] == nil { proxyLocationUnknown.remove(id) }
@@ -363,7 +377,7 @@ final class ProfileManager: ObservableObject {
         AppEnvironment.removeUnsealLeftovers(vault: repository.root, of: id)
         let summary = try repository.summary(for: id)
         let key = try repository.profileKey(for: id)
-        let stored = try repository.loadConfiguration(id, key: key)
+        var stored = try repository.loadConfiguration(id, key: key)
         if !runsInProfileProcess, !stored.ephemeral {
             do {
                 try await resolveInterruptedWebData(for: id, key: key)
@@ -390,7 +404,52 @@ final class ProfileManager: ObservableObject {
         // Settings → Proxies → "Do not start it": the proxy is asked before anything is decrypted,
         // and a profile whose proxy does not work stays stopped; the Profiles window says why.
         var selectedGateway = gatewayFromManager
-        if let proxy = stored.proxy, !runsInProfileProcess, (try? proxy.validate()) != nil {
+        var checkedExit: ProxyGeoLookup.Result?
+        if let proxy = stored.proxy, !runsInProfileProcess, !forExport, let confirmProxyLaunch {
+            do { try proxy.validate() } catch { throw LaunchError.invalidProxy(host: proxy.host) }
+            let (probe, reportsNoUpstream) = launchProbe(startURL: stored.startURL)
+            let diagnosis = await probe.run(proxy)
+            selectedGateway = diagnosis.gateway
+            guard !isShuttingDown, !Task.isCancelled else { return }
+
+            let proxyFailed = !diagnosis.isWorking && (diagnosis.verdict != .noUpstream || reportsNoUpstream)
+            if refusesFailingProxy(), proxyFailed {
+                if allowProxyConfirmation {
+                    onProxyLaunchRefused?(id, proxy, diagnosis)
+                    return
+                }
+                throw LaunchError.proxyConfirmationRequired(String(format: L("launch.proxyPreflight.failed"), summary.name))
+            }
+
+            // A refusal to reach the launch probe's target can be specific to that site.
+            // If the proxy connection itself failed, wait for no additional network request.
+            var result: ProxyGeoLookup.Result
+            if diagnosis.isWorking || diagnosis.verdict == .noUpstream {
+                result = await lookUpProxyLocation(stored, gateway: selectedGateway, forPreflight: true)
+            } else {
+                result = ProxyGeoLookup.Result()
+            }
+            // A partial geo response cannot replace the last verified exit.
+            if result.location?.exitIP == nil { result.location = nil }
+            guard !isShuttingDown, !Task.isCancelled else { return }
+            if refusesFailingProxy(), result.proxyRequiresCredentials {
+                throw LaunchError.proxyNeedsCredentials(host: proxy.host)
+            }
+
+            if let warning = proxyLaunchWarning(name: summary.name, stored: stored, result: result, proxyFailed: proxyFailed) {
+                if result.location == nil { proxyLocationUnknown.insert(id) }
+                guard allowProxyConfirmation else { throw LaunchError.proxyConfirmationRequired(warning.message) }
+                guard confirmProxyLaunch(warning) else { return }
+            }
+            guard !isShuttingDown, !Task.isCancelled else { return }
+            // Editing the profile while the check or alert was up invalidates the approval.
+            guard try repository.loadConfiguration(id, key: key) == stored else { throw LaunchError.proxySettingsChanged }
+            if let found = result.location {
+                rememberProxyLocation(found, for: id)
+                stored = try repository.loadConfiguration(id, key: key)
+            }
+            checkedExit = result
+        } else if let proxy = stored.proxy, !runsInProfileProcess, (try? proxy.validate()) != nil {
             let strict = refusesFailingProxy()
             let (probe, reportsNoUpstream) = launchProbe(startURL: stored.startURL)
             let resolved = strict || ProxyGateway.canSelect(for: proxy) ? await probe.resolve(proxy) : nil
@@ -415,7 +474,6 @@ final class ProfileManager: ObservableObject {
         // process's, and the network guard holds the profile's process to its proxy
         // (`decideWebRTC`, docs/TUNNEL.md).
         if ProfileProcess.isEnabled, !runsInProfileProcess {
-            var stored = stored
             // Its languages and time zone are fixed when the process starts: WebKit reads the
             // language list from the process's command line before anything in it can change it.
             // So where the proxy exits is looked up here first, at every launch — not only when
@@ -425,8 +483,8 @@ final class ProfileManager: ObservableObject {
             // long as a first launch does, since what it starts with stays; a lookup slower than
             // that leaves the remembered location, and the profile's process looks again and says
             // when the country changed.
-            var launchMeasurement: ProxyGeoLookup.Result?
-            if stored.needsProxyLocation, stored.proxy == nil || (try? stored.proxy?.validate()) != nil {
+            var launchMeasurement = checkedExit
+            if checkedExit == nil, stored.needsProxyLocation, stored.proxy == nil || (try? stored.proxy?.validate()) != nil {
                 let lookup = Task { await self.lookUpProxyLocation(stored, gateway: gateway) }
                 if let result = await Self.value(of: lookup, within: Self.firstLookupWait), result.location != nil {
                     proxyLookupFinished(result, for: id, name: summary.name, stored: stored)
@@ -459,7 +517,7 @@ final class ProfileManager: ObservableObject {
         let token = UUID()
         latestLaunch[id] = token
         var lookupTask: Task<ProxyGeoLookup.Result, Never>?
-        if stored.needsProxyLookup, !locationFoundByManager {
+        if checkedExit == nil, stored.needsProxyLookup, !proxyLookupCompletedByManager {
             lookupsInFlight.insert(token)
             lookupTask = Task {
                 let result = await self.lookUpProxyLocation(stored, gateway: gateway)
@@ -484,7 +542,7 @@ final class ProfileManager: ObservableObject {
         // The proxy's time zone and language should apply from the first page: the launch waits
         // a little for the lookup (briefly when a location is remembered for this proxy, which is
         // used if the lookup is slower). A lookup made only for the exit IP is not waited for.
-        var lookup: ProxyGeoLookup.Result?
+        var lookup = checkedExit
         if let lookupTask {
             let wait = !stored.needsProxyLocation ? 0
                 : stored.rememberedProxyLocation == nil ? Self.firstLookupWait : min(Self.firstLookupWait, Self.rememberedLookupWait)
@@ -501,11 +559,11 @@ final class ProfileManager: ObservableObject {
         }
         // A proxy that wants credentials the profile does not have: WebKit would leave every page
         // loading forever (it never shows the proxy's challenge). Refuse the launch instead.
-        if lookup?.proxyRequiresCredentials == true, let proxy = stored.proxy {
+        if checkedExit == nil, lookup?.proxyRequiresCredentials == true, let proxy = stored.proxy {
             if !stored.ephemeral { _ = try? await webDataVault.seal(profileID: id, key: key, activeStore: false) }
             throw LaunchError.proxyNeedsCredentials(host: proxy.host)
         }
-        if let lookup { proxyLookupFinished(lookup, for: id, name: summary.name, stored: stored) }
+        if checkedExit == nil, let lookup { proxyLookupFinished(lookup, for: id, name: summary.name, stored: stored) }
         var configuration = stored.applying(location)
         if let proxy = configuration.proxy, let gateway { configuration.proxy = gateway.transport(for: proxy) }
         let webRTC = await webRTCLaunch(for: id, configuration)
@@ -738,7 +796,7 @@ final class ProfileManager: ObservableObject {
                 locale: languages.first.map { $0.replacingOccurrences(of: "-", with: "_") },
                 timeZone: stored.timeZoneIdentifier ?? location?.timeZoneIdentifier,
                 forWarmUpOnly: forWarmUpOnly,
-                proxyLocationFound: launchMeasurement?.location != nil,
+                proxyLookupCompleted: launchMeasurement != nil,
                 preferences: BrowsingPreferences.current.forProfileProcess,
                 menusInAppLanguage: stored.menusInAppLanguage,
                 cameraAllowed: cameraAllowed(),
@@ -1245,18 +1303,35 @@ final class ProfileManager: ObservableObject {
         }
     }
 
-    /// In a profile's own process: the manager found where the proxy exits for this very launch,
-    /// moments before it started the process, and stored it in the profile's settings — which is
-    /// what this launch runs by. Asking the services again would be a second request for one
-    /// launch, and one that fails here would say the location is unknown when it was just found.
-    private var locationFoundByManager: Bool {
-        runsInProfileProcess && ProcessInfo.processInfo.environment[ProfileProcess.proxyLocationFoundVariable] == "1"
+    /// The parent already checked this launch before handing it to the child.
+    private var proxyLookupCompletedByManager: Bool {
+        runsInProfileProcess && ProcessInfo.processInfo.environment[ProfileProcess.proxyLookupCompletedVariable] == "1"
     }
 
-    private func lookUpProxyLocation(_ configuration: ProfileConfiguration, gateway: ProxyGateway?) async -> ProxyGeoLookup.Result {
-        guard configuration.needsProxyLookup else { return ProxyGeoLookup.Result() }
+    private func proxyLaunchWarning(name: String, stored: ProfileConfiguration, result: ProxyGeoLookup.Result,
+                                    proxyFailed: Bool) -> ProxyLaunchWarning? {
+        if result.proxyRequiresCredentials {
+            return ProxyLaunchWarning(title: L("launch.proxyPreflight.credentials.title"),
+                                      message: String(format: L("launch.proxyPreflight.credentials"), name))
+        }
+        var messages: [String] = []
+        if proxyFailed { messages.append(String(format: L("launch.proxyPreflight.failed"), name)) }
+        if stored.warnOnProxyIPChange, let change = result.location?.exitIPChange(since: stored.lastProxyLocation) {
+            messages.append(String(format: L("launch.proxyIPChanged"), name, change.old, change.new))
+        } else if !proxyFailed, result.location?.exitIP == nil,
+                  BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
+            messages.append(String(format: L("launch.proxyPreflight.unknown"), name))
+        }
+        guard !messages.isEmpty else { return nil }
+        return ProxyLaunchWarning(title: L("launch.proxyPreflight.title"), message: messages.joined(separator: "\n\n"))
+    }
+
+    private func lookUpProxyLocation(_ configuration: ProfileConfiguration, gateway: ProxyGateway?,
+                                     forPreflight: Bool = false) async -> ProxyGeoLookup.Result {
+        guard forPreflight || configuration.needsProxyLookup else { return ProxyGeoLookup.Result() }
         let result = await ProxyGeoLookup.lookUp(proxy: configuration.proxy, gateway: gateway,
-                                                 userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version))
+                                                 userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version),
+                                                 timeout: forPreflight ? 6 : 12)
         if result.location == nil {
             log.notice("Could not look up where the profile's proxy exits; using \(configuration.lastProxyLocation == nil ? "the system time zone" : "the last known location", privacy: .public)")
         }

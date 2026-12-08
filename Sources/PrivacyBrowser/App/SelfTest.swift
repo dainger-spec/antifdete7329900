@@ -394,6 +394,7 @@ final class SelfTest {
         await group("proxy location at launch") { try await proxyLocationAtLaunch(repository) }
         await group("SOCKS5 profiles side by side") { try await socksProfilesSideBySide(repository) }
         await group("proxy lookup and exit IP") { try await proxyLookupAndExitIP(repository) }
+        await group("proxy launch confirmation") { try await proxyLaunchConfirmation(repository) }
         await group("proxy checker") { try await proxyChecker(repository) }
         await group("share link check report") {
             let proxy = try ProxySettings(shareLink: "vless://test-user@relay.example:443?security=tls&type=ws")
@@ -3568,6 +3569,73 @@ final class SelfTest {
     }
 
     // MARK: Launch speed and the proxy's exit IP
+
+    private func proxyLaunchConfirmation(_ repository: ProfileRepository) async throws {
+        guard let port = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
+            skip("proxy launch confirmation", "scripts/selftest_proxy.py is not running")
+            return
+        }
+        let services = ProxyGeoLookup.services
+        defer { ProxyGeoLookup.services = services }
+        let proxy = ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port)
+        let previousIP = "203.0.113.7"
+        let newIP = "198.51.100.4"
+        let previous = ProxyLocation(timeZoneIdentifier: "Europe/Berlin", countryCode: "DE",
+                                     proxyEndpoint: ProxyLocation.endpoint(of: proxy), exitIP: previousIP)
+        var configuration = ProfileConfiguration(proxy: proxy, ephemeral: true, warnOnProxyIPChange: true)
+        configuration.lastProxyLocation = previous
+        let profile = try repository.create(name: "Confirmation test", configuration: configuration)
+        let id = profile.id
+        let manager = ProfileManager(repository: repository)
+        var approved = false
+        var confirmations: [(message: String, running: Bool)] = []
+        manager.confirmProxyLaunch = { [weak manager] warning in
+            confirmations.append((warning.message, manager?.isRunning(id) == true))
+            return approved
+        }
+
+        ProxyGeoLookup.services = [.init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?ip=\(newIP)")!,
+                                        timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+        try await manager.launch(id, allowProxyConfirmation: true)
+        let afterCancel = try repository.loadConfiguration(id)
+        check("proxy launch confirmation: warning includes both IPs before any profile is running; cancel retains the old IP",
+              confirmations.count == 1 && confirmations[0].message.contains(previousIP)
+                && confirmations[0].message.contains(newIP) && !confirmations[0].running
+                && !manager.isRunning(id) && afterCancel.lastProxyLocation?.exitIP == previousIP,
+              "warnings: \(confirmations), saved: \(afterCancel.lastProxyLocation?.exitIP ?? "nil")")
+
+        do {
+            try await manager.launch(id, openingWindow: false)
+            check("proxy launch confirmation: a background launch cannot accept a changed IP", false)
+        } catch {
+            check("proxy launch confirmation: a background launch cannot accept a changed IP",
+                  confirmations.count == 1 && !manager.isRunning(id))
+        }
+
+        approved = true
+        try await manager.launch(id, allowProxyConfirmation: true)
+        let afterApproval = try repository.loadConfiguration(id)
+        check("proxy launch confirmation: approval keeps the proxy and records the new IP",
+              confirmations.count == 2 && !confirmations[1].running && manager.isRunning(id)
+                && afterApproval.proxy == proxy && afterApproval.lastProxyLocation?.exitIP == newIP)
+        if manager.isRunning(id) { try await manager.stop(id) }
+
+        ProxyGeoLookup.services = [.init(url: URL(string: "http://geo.selftest.invalid/pb-geo.json?ip=invalid")!,
+                                        timeZoneKeyPath: ["timezone"], countryKeyPath: ["country"])]
+        approved = false
+        try await manager.launch(id, allowProxyConfirmation: true)
+        check("proxy launch confirmation: an unconfirmed exit leaves the profile closed and marks its row",
+              confirmations.count == 3 && !confirmations[2].running && !manager.isRunning(id)
+                && manager.proxyLocationUnknown.contains(id))
+        try repository.delete(id)
+
+        let dead = try repository.create(name: "Unreachable proxy", configuration: ProfileConfiguration(
+            proxy: ProxySettings(kind: .socks5, host: "127.0.0.1", port: 1), ephemeral: true))
+        try await manager.launch(dead.id, allowProxyConfirmation: true)
+        check("proxy launch confirmation: an unreachable proxy still asks before opening the profile",
+              confirmations.count == 4 && !manager.isRunning(dead.id))
+        try repository.delete(dead.id)
+    }
 
     /// With a location remembered for the proxy, a launch waits for the lookup through it at most
     /// `ProfileManager.rememberedLookupWait`: the lookup finishes in the background, and a new time
