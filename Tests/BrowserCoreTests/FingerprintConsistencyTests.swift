@@ -192,7 +192,8 @@ final class ProxyLocationTests: XCTestCase {
     func testLookupIsNeededForTheTimeZoneOrTheIPCheck() {
         let proxy = ProxySettings(kind: .socks5, host: "203.0.113.7", port: 1080)
         XCTAssertTrue(ProfileConfiguration(proxy: proxy).needsProxyLookup)
-        XCTAssertFalse(ProfileConfiguration(proxy: proxy, matchProxyLocation: false).needsProxyLookup)
+        XCTAssertTrue(ProfileConfiguration(proxy: proxy, matchProxyLocation: false).needsProxyLookup, "the IP warning is on by default")
+        XCTAssertFalse(ProfileConfiguration(proxy: proxy, matchProxyLocation: false, warnOnProxyIPChange: false).needsProxyLookup)
         XCTAssertTrue(ProfileConfiguration(proxy: proxy, matchProxyLocation: false, warnOnProxyIPChange: true).needsProxyLookup)
         XCTAssertFalse(ProfileConfiguration(matchProxyLocation: false, warnOnProxyIPChange: true).needsProxyLookup,
                        "no proxy: the IP warning is a proxy's")
@@ -225,6 +226,8 @@ final class ProxyLocationTests: XCTestCase {
         let proxy = ProxySettings(kind: .socks5, host: "203.0.113.7", port: 1080)
         remembered.proxy = proxy
         XCTAssertNil(remembered.rememberedProxyLocation)
+        XCTAssertEqual(remembered.keepingStoredState(of: remembered).lastProxyLocation?.exitIP, "203.0.113.9")
+        remembered.warnOnProxyIPChange = false
         XCTAssertNil(remembered.keepingStoredState(of: remembered).lastProxyLocation?.exitIP)
         let berlin = ProxyLocation(timeZoneIdentifier: "Europe/Berlin", countryCode: "DE", proxyEndpoint: ProxyLocation.endpoint(of: proxy))
         XCTAssertNil(ProfileConfiguration(lastProxyLocation: berlin).rememberedProxyLocation, "remembered for a proxy")
