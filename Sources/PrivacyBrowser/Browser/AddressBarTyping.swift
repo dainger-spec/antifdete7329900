@@ -102,7 +102,7 @@ enum AddressBarTyping {
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
             if url.host == base.host,
                item === tab || url.path?.hasPrefix("/lumen-restore-") == true
-                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab"].contains(url.path ?? "") { return }
+                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip"].contains(url.path ?? "") { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -190,13 +190,14 @@ enum AddressBarTyping {
         let loadRequest = unsafeBitCast(loadImplementation, to: LoadRequest.self)
         let acceptAfter = ProcessInfo.processInfo.systemUptime + 2.6
         let recovered = base.appendingPathComponent("lumen-replaced-empty-tab")
+        let multi = base.appendingPathComponent("lumen-replaced-busy-strip")
         let startupRetry = base.appendingPathComponent("lumen-replaced-startup-tab")
         weak var refusingView: WKWebView?
         var startupRefused = Set<ObjectIdentifier>()
         var refused = 0
         var deferred = 0
         let delay: @convention(block) (WKWebView, NSURLRequest) -> Unmanaged<WKNavigation>? = { view, request in
-            if request.url == recovered, view === refusingView {
+            if request.url == recovered || request.url == multi, view === refusingView {
                 refused += 1
                 return nil
             }
@@ -263,16 +264,42 @@ enum AddressBarTyping {
               SafariTabs.selectedItem(in: empty) !== originalTab, SafariChrome.noticesPresented == notices else {
             return (false, "a new profile tab did not recover the address from the unusable tab")
         }
+        other.makeKeyAndOrderFront(nil)
+        guard let oldPage = SafariChromeHost.frontPage(in: other), oldPage.url == next,
+              let oldTab = SafariTabs.selectedItem(in: other) else { return (false, "missing original restored tab") }
+        refusingView = oldPage
+        let before = refused
+        guard showPendingAddress(multi, on: oldPage, in: other, afterReturn: true) else {
+            return (false, "Safari reporting an address after Return was mistaken for a load")
+        }
+        guard await rendered(multi, in: other), refused > before,
+              SafariTabs.selectedItem(in: other) !== oldTab, oldPage.backForwardList.currentItem?.url == next,
+              SafariTabs.tabs().contains(where: { $0.window === other && $0.url == first }),
+              SafariChrome.noticesPresented == notices else {
+            let intent = AddressBarCommit.current
+            return (false, "multi-tab recovery failed (started=\(intent?.navigationStarted == true), edited=\(intent?.editedAfterSubmit == true), rescued=\(intent?.rescued == multi), refusals=\(refused - before), switched=\(SafariTabs.selectedItem(in: other) !== oldTab), notices=\(SafariChrome.noticesPresented - notices))")
+        }
+        let separate = base.appendingPathComponent("lumen-recovery-window")
+        guard let replacementWindow = AddressBarCommit.openRecoveryWindow(separate) else {
+            return (false, "no recovery window")
+        }
+        defer { replacementWindow.close() }
+        guard replacementWindow !== other, await rendered(separate, in: replacementWindow),
+              await rendered(multi, in: other), SafariChrome.noticesPresented == notices else {
+            return (false, "the recovery window did not preserve the profile and original page")
+        }
         guard let startupController = SafariChrome.openWindow(address: startupRetry),
               let startupWindow = startupController.window else { return (false, "no window for the startup retry fixture") }
         defer { startupWindow.close() }
         startupController.showWindow(nil)
         guard await rendered(startupRetry, in: startupWindow, attempts: 150), !startupRefused.isEmpty,
               SafariChrome.noticesPresented == notices else { return (false, "startup did not recover in a new profile tab") }
-        return (true, "startup, delayed startup, search, typed address, stale tab index and retries in fresh tabs rendered; the loading cover cleared")
+        return (true, "startup, search, typed address and recovery with empty and populated tabs rendered. Existing pages survived and the loading cover cleared")
     }
 
-    private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow) -> Bool {
+    private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow,
+                                           afterReturn: Bool = false) -> Bool {
+        if afterReturn { AddressBarCommit.confirmSearch(address, text: "multiple tabs", in: window) }
         let selector = #selector(getter: WKWebView.url)
         guard let method = class_getInstanceMethod(Swift.type(of: page), selector) else { return false }
         typealias ReadURL = @convention(c) (WKWebView, Selector) -> Unmanaged<NSURL>?
@@ -283,14 +310,19 @@ enum AddressBarTyping {
             view === page ? Unmanaged.passUnretained(pending) : original(view, selector)
         }
         let replacement = imp_implementationWithBlock(read)
+        if afterReturn { page.willChangeValue(forKey: "URL") }
         method_setImplementation(method, replacement)
         defer {
             method_setImplementation(method, implementation)
             imp_removeBlock(replacement)
         }
+        if afterReturn {
+            page.didChangeValue(forKey: "URL")
+            return page.url == address && AddressBarCommit.current?.navigationStarted == false
+        }
         AddressBarCommit.confirmSearch(address, text: "replacement fixture", in: window)
         guard let intent = AddressBarCommit.current else { return false }
-        return intent.pageURL == address && !intent.hadCommittedPage
+        return intent.pageURL == address && intent.initialItem.map { !OpenTabs.isRestorable($0.url) } ?? true
     }
 
     /// Supply an index left over from a tab that is no longer in the controller's list.

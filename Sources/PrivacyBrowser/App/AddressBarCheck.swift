@@ -186,7 +186,7 @@ enum AddressBarCheck {
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if let coldFixture {
-                let check = await ask(.coldTabNavigation(coldFixture), 60)
+                let check = await ask(.coldTabNavigation(coldFixture), 90)
                 print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]

@@ -77,7 +77,8 @@ connection.close()
 # One request in each profile (direct and proxied), including the slow response.
 expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2,
             "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
-            "lumen-replaced-startup-tab": 2, "lumen-abandoned-address": 0}
+            "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
+            "lumen-recovery-window": 2, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:
         sys.exit(f"ADDRESS-BAR FAIL {path}: expected {count} requests, received {counts['/' + path]}")

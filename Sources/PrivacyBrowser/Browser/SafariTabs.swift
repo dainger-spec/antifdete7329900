@@ -808,12 +808,16 @@ enum SafariTabs {
                 submittedPage = page
                 nativeRequested = false
             }
-            if let currentURL = page.url {
-                if currentURL == address { return true }
-                if page === submittedPage, currentURL != initialURL, OpenTabs.isRestorable(currentURL) { return true }
+            // A provisional URL may already match on a view that has never loaded.
+            if page.isLoading && page.url == address { return true }
+            let committed = page.backForwardList.currentItem?.url
+            if let committed {
+                if committed == address { return true }
+                if (page === submittedPage || nativeRequested), committed != initialURL,
+                   OpenTabs.isRestorable(committed) { return true }
             }
             if page !== submittedPage {
-                initialURL = page.url
+                initialURL = committed
                 if load(address, in: page) { submittedPage = page }
             }
         }
