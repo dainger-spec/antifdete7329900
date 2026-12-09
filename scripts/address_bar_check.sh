@@ -13,6 +13,12 @@
 # TITLE names the notice on the run's page. QUICK=1 types "google" once, in one launch, per engine.
 # The Google check also renders fixture pages in direct and proxied profiles while the selected
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
+# The 0.1.46 regression keeps isLoading true on the previous document while
+# WebKit refuses the requested page. A second case refuses both the original
+# and replacement tabs after Return clears the editor. Check rendered content,
+# profile store identity and request counts. A missing alert alone proves nothing.
+# These injected refusals exercise recovery. They cannot identify what made
+# WebKit refuse navigation on a particular Mac.
 # PB_ADDRESS_BAR_LANGUAGE sets the profile's language (e.g. en-GB). In that case Google first
 # searches from a blank tab. PB_ADDRESS_BAR_RESTORED_PROFILE=1 gives the temporary Google
 # profile archived search preferences for Bing and a damaged history file before launch.

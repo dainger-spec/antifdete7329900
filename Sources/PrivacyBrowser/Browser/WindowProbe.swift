@@ -930,7 +930,7 @@ enum WindowProbe {
 
     /// The window's address bar: ours by name, Safari's as the first editable text field of its
     /// toolbar (its unified field).
-    private static func addressField(in window: NSWindow) -> NSTextField? {
+    static func addressField(in window: NSWindow) -> NSTextField? {
         if let controller = window.windowController as? BrowserWindowController { return controller.addressBar }
         var field: NSTextField?
         func search(_ view: NSView) {

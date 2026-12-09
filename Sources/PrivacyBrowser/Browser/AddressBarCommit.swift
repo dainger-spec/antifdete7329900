@@ -434,7 +434,12 @@ enum AddressBarCommit {
         if let original = intent.initialTabID,
            let selected = SafariTabs.selectedItem(in: window),
            ObjectIdentifier(selected) != original { return true }
-        guard let front = SafariChromeHost.frontPage(in: window) ?? intent.page else { return false }
+        return hasNavigation(SafariChromeHost.frontPage(in: window), for: intent)
+            || hasNavigation(intent.page, for: intent)
+    }
+
+    private static func hasNavigation(_ front: WKWebView?, for intent: Intent) -> Bool {
+        guard let front else { return false }
         if front.isLoading, representsNewNavigation(front.url, for: intent) { return true }
         // A changed URL alone can be a provisional address. A completed fast
         // navigation has a history entry, even when we missed its loading edge.
@@ -481,10 +486,11 @@ enum AddressBarCommit {
                 // after Return, even when the previous intent has expired. A newer
                 // user edit was already checked above.
                 let restoredAddress = WebAddress.isSameDocument(AddressBarIntent.website(typed: editor.string), intent.pageURL)
-                // A confirmed suggestion can leave a shortened address or an empty
-                // editor. Actual edits after submission cancel the intent above.
+                // Safari can also shorten or clear an explicitly submitted URL.
+                // The destination is already known. Only a real edit or marked
+                // text cancels it. Keep the text comparison for inferred searches.
                 if editor.hasMarkedText() ||
-                    (intent.confirmedSearch == nil && editor.string != intent.typed && !restoredAddress
+                    (intent.confirmedSearch == nil && intent.submittedWebsite == nil && editor.string != intent.typed && !restoredAddress
                         && intent.previousNavigationURLs.isEmpty) { return }
             }
         }
@@ -531,9 +537,10 @@ enum AddressBarCommit {
                 guard !SafariTabs.isLeaving, current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
                 let selected = SafariTabs.selectedItem(in: window)
-                if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID,
-                   startProfilePage(url, in: window, tab: selected) {
-                    return
+                if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID {
+                    if startProfilePage(url, in: window, tab: selected, diagnose: attempt == 24) { return }
+                } else if attempt == 24 {
+                    log.notice("Address recovery: the original tab is no longer attached")
                 }
                 // The start tab may still be attaching its web view.
                 if attempt < 24 {
@@ -543,38 +550,47 @@ enum AddressBarCommit {
             guard let window = intent.window, window.isVisible, window.attachedSheet == nil,
                   !started(intent) else { return }
             // A broken selected tab may have history or neighbouring tabs.
-            // Preserve them all. Only retry an idle, unchanged selection.
+            // Preserve them all. A stale loading flag on the original document
+            // must not veto recovery after every attempt refused the new request.
             let selected = SafariTabs.selectedItem(in: window)
             let page = SafariTabs.openingPage(in: window, tab: selected)
-            guard page?.isLoading != true, intent.page?.isLoading != true else {
-                log.notice("Address-bar recovery kept the active load in place")
-                return
+            guard !hasNavigation(page, for: intent), !started(intent) else { return }
+            if page?.isLoading == true || intent.page?.isLoading == true {
+                log.notice("Safari still reports loading without evidence of the submitted navigation. Retrying separately")
             }
             var offeredTab: NSObject?
             if selected != nil {
                 log.notice("Retrying the address in a new Safari tab after the selected tab refused navigation")
-                if await SafariTabs.openTab(url, in: window, while: { tab in
+                let result = await SafariTabs.openTabResult(url, in: window, while: { tab in
                     if let tab { offeredTab = tab }
                     return current === intent && !intent.editedAfterSubmit && !intent.navigationStarted && !SafariTabs.isLeaving
+                        && !hasNavigation(page, for: intent) && !hasNavigation(intent.page, for: intent)
                         && window.isVisible && window.attachedSheet == nil
                         && (tab == nil || SafariTabs.selectedItem(in: window) === tab)
-                }) { return }
+                })
+                switch result {
+                case .started, .cancelled: return
+                case .unconfirmed:
+                    log.notice("Safari accepted the replacement request without confirming its destination. Avoiding replay")
+                    failedToLoad(place)
+                    return
+                case .refused: break
+                }
             }
             guard current === intent, !intent.editedAfterSubmit, !intent.navigationStarted, !SafariTabs.isLeaving,
                   window.isVisible, window.attachedSheet == nil else { return }
+            guard !hasNavigation(page, for: intent), !hasNavigation(intent.page, for: intent) else { return }
             if let offeredTab {
                 guard SafariTabs.selectedItem(in: window) === offeredTab else { return }
             } else {
-                // No tab ever received the request. A damaged tab strip can also
-                // refuse New Tab. Use a separate native window in this profile.
                 guard !started(intent), SafariTabs.selectedItem(in: window) === selected else { return }
-                if openRecoveryWindow(url) != nil { return }
             }
-            failedToLoad(place)
+            // No tab accepted the request. Bypass this window's controllers once.
+            if openRecoveryWindow(url) == nil { failedToLoad(place) }
         }
     }
 
-    static func openRecoveryWindow(_ url: URL) -> NSWindow? {
+    private static func openRecoveryWindow(_ url: URL) -> NSWindow? {
         guard OpenTabs.isRestorable(url), ProfileNetworkGuard.session != nil,
               let controller = SafariChrome.openWindow(address: nil), let window = controller.window,
               SafariChromeHost.isBrowserWindow(window) else { return nil }
@@ -586,9 +602,12 @@ enum AddressBarCommit {
         return window
     }
 
-    private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?) -> Bool {
-        guard let page = SafariTabs.openingPage(in: window, tab: tab) else { return false }
-        return SafariTabs.load(url, in: page)
+    private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?, diagnose: Bool = false) -> Bool {
+        guard let page = SafariTabs.openingPage(in: window, tab: tab) else {
+            if diagnose { log.notice("Address recovery: no web view belonging to this profile was available") }
+            return false
+        }
+        return SafariTabs.load(url, in: page, diagnose: diagnose)
     }
 
     /// Nothing could load what was asked: the window says so, never silence.

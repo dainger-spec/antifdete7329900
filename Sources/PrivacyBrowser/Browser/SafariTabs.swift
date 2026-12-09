@@ -359,10 +359,17 @@ enum SafariTabs {
         }
     }
 
-    static func load(_ address: URL, in page: WKWebView) -> Bool {
-        guard page.configuration.websiteDataStore === ProfileNetworkGuard.session?.dataStore else { return false }
+    static func load(_ address: URL, in page: WKWebView, diagnose: Bool = false) -> Bool {
+        guard page.configuration.websiteDataStore === ProfileNetworkGuard.session?.dataStore else {
+            if diagnose { log.notice("Address recovery: rejected a web view outside the profile store") }
+            return false
+        }
         var navigation: WKNavigation?
         let failure = PBCatchException { navigation = page.load(URLRequest(url: address)) }
+        if diagnose {
+            if failure != nil { log.notice("Address recovery: WebKit threw while starting navigation") }
+            else if navigation == nil { log.notice("Address recovery: WebKit returned no navigation") }
+        }
         return failure == nil && navigation != nil
     }
 
@@ -768,15 +775,22 @@ enum SafariTabs {
     /// the address.
     @discardableResult
     static func openTab(_ address: URL, in window: NSWindow, while shouldContinue: (NSObject?) -> Bool = { _ in true }) async -> Bool {
-        guard shouldContinue(nil) else { return false }
+        await openTabResult(address, in: window, while: shouldContinue) == .started
+    }
+
+    enum TabLoad { case started, refused, cancelled, unconfirmed }
+
+    static func openTabResult(_ address: URL, in window: NSWindow,
+                              while shouldContinue: (NSObject?) -> Bool) async -> TabLoad {
+        guard shouldContinue(nil) else { return .cancelled }
         let before = Set(items().map { ObjectIdentifier($0) })
         guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
             log.error("Safari's window took no New Tab")
-            return false
+            return .refused
         }
         // Safari makes the tab as the action runs; a few turns of the run loop all the same.
         for _ in 0..<20 {
-            guard !Task.isCancelled, shouldContinue(nil) else { return false }
+            guard !Task.isCancelled, shouldContinue(nil) else { return .cancelled }
             let selected = selectedItem(in: window)
             if let tab = items().last(where: { item in
                 !before.contains(ObjectIdentifier(item)) && (item === selected || Self.window(of: item) === window)
@@ -786,19 +800,19 @@ enum SafariTabs {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         log.error("Safari's New Tab made no tab")
-        return false
+        return .refused
     }
 
     /// Wait for the new tab's WebKit page. The URL on the tab item can change while the
     /// document still shows Favorites, even if the previous and requested paths share a host.
     private static func send(_ tab: NSObject, to address: URL, in window: NSWindow,
-                             while shouldContinue: () -> Bool = { true }) async -> Bool {
+                             while shouldContinue: () -> Bool) async -> TabLoad {
         var submittedPage: WKWebView?
         var nativeRequested = false
         var initialURL: URL?
         for attempt in 0...8 {
             try? await Task.sleep(for: .milliseconds(attempt == 0 ? 150 : 400))
-            guard !Task.isCancelled, shouldContinue() else { return false }
+            guard !Task.isCancelled, shouldContinue() else { return .cancelled }
             guard let page = openingPage(in: window, tab: tab) else {
                 if attempt == 0 { nativeRequested = SafariChrome.load(address, in: tab) }
                 continue
@@ -809,21 +823,24 @@ enum SafariTabs {
                 nativeRequested = false
             }
             // A provisional URL may already match on a view that has never loaded.
-            if page.isLoading && page.url == address { return true }
+            if page.isLoading && page.url == address { return .started }
             let committed = page.backForwardList.currentItem?.url
             if let committed {
-                if committed == address { return true }
+                if committed == address { return .started }
                 if (page === submittedPage || nativeRequested), committed != initialURL,
-                   OpenTabs.isRestorable(committed) { return true }
+                   OpenTabs.isRestorable(committed) { return .started }
             }
             if page !== submittedPage {
                 initialURL = committed
                 if load(address, in: page) { submittedPage = page }
             }
         }
-        if submittedPage?.isLoading == true { return true }
+        if submittedPage?.isLoading == true { return .started }
+        // Never resend a request WebKit accepted, even if the response was
+        // a download, a redirect or a network failure without a history item.
+        if submittedPage != nil || nativeRequested { return .unconfirmed }
         log.error("A new tab of Safari's did not take its address")
-        return false
+        return .refused
     }
 
     /// The tab of `window` that is `wanted` in its tab bar brought in front, by Window › Show Next
