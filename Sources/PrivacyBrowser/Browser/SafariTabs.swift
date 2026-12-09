@@ -244,8 +244,39 @@ enum SafariTabs {
         return window
     }
 
+    private static var observedFailureDelegates: Set<ObjectIdentifier> = []
+
+    /// Install this before WebKit caches the delegate's supported callbacks.
+    /// Safari still receives the original callback and can show its own error page.
+    static func observeStartupFailure(on delegate: AnyObject) {
+        guard SafariChromeHost.isHosting, !(delegate is AnswersProfileChallenges),
+              let cls = object_getClass(delegate),
+              observedFailureDelegates.insert(ObjectIdentifier(cls)).inserted else { return }
+        let selector = #selector(WKNavigationDelegate.webView(_:didFailProvisionalNavigation:withError:))
+        typealias Failure = @convention(c) (AnyObject, Selector, WKWebView, WKNavigation?, NSError) -> Void
+        var original: Failure?
+        var encoding = "v@:@@@"
+        if let method = class_getInstanceMethod(cls, selector) {
+            guard method_getNumberOfArguments(method) == 5, let types = method_getTypeEncoding(method) else { return }
+            let signature = String(cString: types).filter { !$0.isNumber }
+            guard signature == encoding else { return }
+            original = unsafeBitCast(method_getImplementation(method), to: Failure.self)
+            encoding = String(cString: types)
+        }
+        let callback: @convention(block) (AnyObject, WKWebView, WKNavigation?, NSError) -> Void = { delegate, page, navigation, error in
+            if Thread.isMainThread, let window = page.window, let opening = openings.object(forKey: window) {
+                log.notice("Startup navigation failure code=\(error.code) matched=\(opening.matches(navigation, on: page))")
+                if let navigation { opening.recordFailure(of: navigation, on: page, error: error) }
+            }
+            original?(delegate, selector, page, navigation, error)
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(callback), encoding)
+    }
+
+    private(set) static var startupTransportRetries = 0
+
     // A newer startup or address edit supersedes only this window's pending work.
-    private static let openings = NSMapTable<NSWindow, NSObject>.weakToStrongObjects()
+    private static let openings = NSMapTable<NSWindow, FirstPageDisplay>.weakToStrongObjects()
 
     static func cancelOpeningAddress(in window: NSWindow) {
         openings.removeObject(forKey: window)
@@ -255,21 +286,21 @@ enum SafariTabs {
         // Some windows are still being constructed. Their first temporary
         // item is replaced before AppKit attaches the selected tab.
         let firstTab = window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil
-        let token = NSObject()
-        openings.setObject(token, forKey: window)
-        let requested = NSHashTable<WKWebView>.weakObjects()
         let display = FirstPageDisplay()
+        openings.setObject(display, forKey: window)
+        let requested = NSHashTable<WKWebView>.weakObjects()
         Task { @MainActor [weak window] in
             defer {
                 display.removeFromSuperview()
-                if let window, openings.object(forKey: window) === token { cancelOpeningAddress(in: window) }
+                if let window, openings.object(forKey: window) === display { cancelOpeningAddress(in: window) }
             }
             var acceptedRequest = false
             var target = firstTab
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            let attachmentDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+            var deadline = attachmentDeadline
             while ContinuousClock.now < deadline {
                 guard !Task.isCancelled, !isLeaving, let window,
-                      openings.object(forKey: window) === token else { return }
+                      openings.object(forKey: window) === display else { return }
                 // The factory can return a window before Safari attaches the
                 // selected tab. Don't submit a request to a transient view.
                 guard window.isVisible || window.isMiniaturized else {
@@ -286,13 +317,41 @@ enum SafariTabs {
                    let page = openingPage(in: window, tab: selected),
                    page.window === window {
                     display.attach(to: page)
-                    if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
+                    if display.transportRetryPending {
+                        // Safari may put its error document at the failed URL.
+                        // Its history entry is not a success for the tracked load.
+                        if let committed = page.backForwardList.currentItem,
+                           OpenTabs.isRestorable(committed.url),
+                           !WebAddress.isSameDocument(committed.url, address),
+                           !WebAddress.isSameDocument(committed.initialURL, address) { return }
+                        if display.canRetryTransport, !page.isLoading, window.attachedSheet == nil {
+                            display.consumeTransportRetry()
+                            startupTransportRetries += 1
+                            log.notice("Startup navigation: retrying once after a provisional connection failure")
+                            display.track(startLoad(address, in: page), on: page)
+                            requested.add(page)
+                        }
+                    } else if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
                         if display.hasPainted(page, committed: committed) { return }
+                        deadline = min(deadline, ContinuousClock.now.advanced(by: .seconds(2)))
                     } else if page.isLoading {
-                        if page.url.map(OpenTabs.isRestorable) == true { acceptedRequest = true }
-                    } else if !requested.contains(page), load(address, in: page) {
+                        if !acceptedRequest, page.url.map(OpenTabs.isRestorable) == true {
+                            acceptedRequest = true
+                            deadline = ContinuousClock.now.advanced(by: .seconds(65))
+                        }
+                    } else if !requested.contains(page), !display.didRetryTransport,
+                              let navigation = startLoad(address, in: page) {
                         requested.add(page)
+                        display.track(navigation, on: page)
+                        if !acceptedRequest {
+                            // View attachment and the HTTP request have different deadlines.
+                            // A pending network response can outlast the window's setup.
+                            deadline = ContinuousClock.now.advanced(by: .seconds(65))
+                        }
                         acceptedRequest = true
+                    } else if acceptedRequest, ContinuousClock.now >= attachmentDeadline {
+                        // A request that is no longer active stays with Safari's error UI.
+                        return
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(200))
@@ -300,7 +359,7 @@ enum SafariTabs {
             guard !acceptedRequest, let window else { return }
             @MainActor func active() -> Bool {
                 !Task.isCancelled && !isLeaving && window.isVisible && window.attachedSheet == nil
-                    && openings.object(forKey: window) === token
+                    && openings.object(forKey: window) === display
             }
             guard active() else { return }
             let original = selectedItem(in: window)
@@ -331,6 +390,41 @@ enum SafariTabs {
         private var committedURL: URL?
         private var painted = false
         private var checking = false
+        private weak var requestPage: WKWebView?
+        private var navigation: WKNavigation?
+        private var retryAfter: ContinuousClock.Instant?
+        private(set) var didRetryTransport = false
+
+        var transportRetryPending: Bool { retryAfter != nil }
+
+        var canRetryTransport: Bool {
+            retryAfter.map { ContinuousClock.now >= $0 } == true
+        }
+
+        func track(_ navigation: WKNavigation?, on page: WKWebView) {
+            self.navigation = navigation
+            requestPage = page
+        }
+
+        func matches(_ candidate: WKNavigation?, on page: WKWebView) -> Bool {
+            page === requestPage && navigation != nil && candidate === navigation
+        }
+
+        func recordFailure(of failed: WKNavigation, on page: WKWebView, error: NSError) {
+            guard matches(failed, on: page),
+                  retryAfter == nil, !didRetryTransport, error.domain == NSURLErrorDomain else { return }
+            switch error.code {
+            case NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost, NSURLErrorTimedOut:
+                retryAfter = ContinuousClock.now.advanced(by: .milliseconds(750))
+            default:
+                break
+            }
+        }
+
+        func consumeTransportRetry() {
+            retryAfter = nil
+            didRetryTransport = true
+        }
 
         init() {
             super.init(frame: .zero)
@@ -386,9 +480,13 @@ enum SafariTabs {
     }
 
     static func load(_ address: URL, in page: WKWebView, diagnose: Bool = false) -> Bool {
+        startLoad(address, in: page, diagnose: diagnose) != nil
+    }
+
+    private static func startLoad(_ address: URL, in page: WKWebView, diagnose: Bool = false) -> WKNavigation? {
         guard page.configuration.websiteDataStore === ProfileNetworkGuard.session?.dataStore else {
             if diagnose { log.notice("Address recovery: rejected a web view outside the profile store") }
-            return false
+            return nil
         }
         var navigation: WKNavigation?
         let failure = PBCatchException { navigation = page.load(URLRequest(url: address)) }
@@ -396,7 +494,7 @@ enum SafariTabs {
             if failure != nil { log.notice("Address recovery: WebKit threw while starting navigation") }
             else if navigation == nil { log.notice("Address recovery: WebKit returned no navigation") }
         }
-        return failure == nil && navigation != nil
+        return failure == nil ? navigation : nil
     }
 
     /// The tab's page; nil for a tab without one, and for a tab left on an address that became a

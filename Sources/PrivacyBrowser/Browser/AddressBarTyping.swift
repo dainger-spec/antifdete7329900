@@ -86,6 +86,36 @@ enum AddressBarTyping {
             return false
         }
         guard await rendered(base.appendingPathComponent("lumen-cold-start")) else { return (false, "startup document missing") }
+        let disconnected = base.appendingPathComponent("lumen-startup-disconnect")
+        let lateDisconnection = disconnected.appending(queryItems: [URLQueryItem(name: "late", value: "1")])
+        let priorRetries = SafariTabs.startupTransportRetries
+        guard let reconnecting = SafariChrome.openWindow(address: lateDisconnection),
+              let reconnectingWindow = reconnecting.window else {
+            return (false, "no Safari window for the interrupted startup connection")
+        }
+        reconnecting.showWindow(nil)
+        let reconnected = await rendered(lateDisconnection, in: reconnectingWindow, attempts: 170)
+        reconnectingWindow.close()
+        guard reconnected, SafariTabs.startupTransportRetries == priorRetries + 1 else {
+            return (false, "startup did not render after exactly one transport retry (rendered \(reconnected), retries \(SafariTabs.startupTransportRetries - priorRetries))")
+        }
+        let unavailable = disconnected.appending(queryItems: [URLQueryItem(name: "stay", value: "1")])
+        let retriesBeforeOutage = SafariTabs.startupTransportRetries
+        guard let stayingOffline = SafariChrome.openWindow(address: unavailable),
+              let offlineWindow = stayingOffline.window else {
+            return (false, "no Safari window for the continued startup outage")
+        }
+        stayingOffline.showWindow(nil)
+        for _ in 0..<40 {
+            if SafariTabs.startupTransportRetries > retriesBeforeOutage { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .seconds(2))
+        offlineWindow.close()
+        guard SafariTabs.startupTransportRetries == retriesBeforeOutage + 1 else {
+            return (false, "continued startup outage did not stop after one retry")
+        }
+
         // Reproduce both conditions from the report. Hiding the page alone is insufficient:
         // a healthy native loadURL: can still start the request and mask a broken fallback.
         let selector = NSSelectorFromString("loadURL:")

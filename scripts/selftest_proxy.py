@@ -725,6 +725,11 @@ def sweep_image() -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+# Disconnect the first startup load before response headers. A subsequent
+# app retry after the short outage reaches exactly the same endpoint.
+STARTUP_OUTAGES = {}
+
+
 def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
     """Answers the (tunnelled or forwarded) HTTP request `request` for `path`."""
     accept_language = next((line.split(":", 1)[1].strip() for line in request.split("\r\n")[1:]
@@ -740,6 +745,18 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                             "cookie": header(request, "Cookie"), "userAgent": header(request, "User-Agent"),
                             "language": accept_language})
         served = list(SERVED)
+    if plain_path == "/lumen-startup-disconnect":
+        with SERVED_LOCK:
+            now = time.monotonic()
+            key = (target, query)
+            first = key not in STARTUP_OUTAGES
+            delay = 10.4 if query == "late=1" else 0
+            outage_ends = STARTUP_OUTAGES.setdefault(key, now + delay + 0.6)
+        if query == "stay=1" or now < outage_ends:
+            if first and delay:
+                time.sleep(delay)
+            print(f"[selftest-proxy] dropped startup connection {via}", flush=True)
+            return
     if plain_path == "/pb-geo.json":
         params = {key: values[0] for key, values in parse_qs(query).items()}
         answer_json = json.loads(GEO_ANSWER)

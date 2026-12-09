@@ -205,7 +205,7 @@ enum AddressBarCheck {
                 continue
             }
             if let coldFixture {
-                let check = await ask(.coldTabNavigation(coldFixture), 100)
+                let check = await ask(.coldTabNavigation(coldFixture), 125)
                 print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]
