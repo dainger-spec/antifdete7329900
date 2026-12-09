@@ -130,6 +130,8 @@ enum AddressBarCheck {
         let firstSearch = engine == .google && language != nil
         let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
         let historyURL = "http://www.google.selftest.invalid/search?q=google"
+        let socks = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_SOCKS"] == "1"
+        let proxy = ProxySettings(kind: socks ? .socks5 : .httpConnect, host: "127.0.0.1", port: socks ? port + 1 : port)
         let startURL: URL?
         if let coldFixture {
             startURL = URL(string: coldFixture + "/lumen-cold-start")
@@ -144,7 +146,7 @@ enum AddressBarCheck {
         do {
             profile = try repository.create(name: "Address bar \(engine.name)", configuration: ProfileConfiguration(
                 startURL: startURL,
-                proxy: direct ? nil : ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), ephemeral: false,
+                proxy: direct ? nil : proxy, ephemeral: false,
                 matchProxyLocation: false, searchEngine: engine == .google ? nil : engine,
                 localRequests: direct ? .allowed : .protected, languageOverride: language))
             if restored {

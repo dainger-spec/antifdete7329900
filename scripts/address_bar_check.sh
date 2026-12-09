@@ -13,6 +13,7 @@
 # TITLE names the notice on the run's page. QUICK=1 types "google" once, in one launch, per engine.
 # The Google check also renders fixture pages in direct and proxied profiles while the selected
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
+# PB_ADDRESS_BAR_SOCKS=1 uses the SOCKS5 listener for the proxied profiles.
 # COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
 # The process-swap fixture submits a missing navigation to the same Safari
 # method as the client stack and verifies that the request is sent once.
