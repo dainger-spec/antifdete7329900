@@ -750,8 +750,8 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
             now = time.monotonic()
             key = (target, query)
             first = key not in STARTUP_OUTAGES
-            delay = 10.4 if query == "late=1" else 0
-            outage_ends = STARTUP_OUTAGES.setdefault(key, now + delay + 0.6)
+            delay = {"late=1": 10.4, "timeout=1": 120}.get(query, 0)
+            outage_ends = STARTUP_OUTAGES.setdefault(key, now + (60.2 if query == "timeout=1" else delay + 0.6))
         if query == "stay=1" or now < outage_ends:
             if first and delay:
                 time.sleep(delay)

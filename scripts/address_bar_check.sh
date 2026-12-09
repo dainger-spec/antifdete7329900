@@ -15,6 +15,7 @@
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
 # PB_ADDRESS_BAR_SOCKS=1 uses the SOCKS5 listener for the proxied profiles.
 # COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
+# Combine it with PB_ADDRESS_BAR_STARTUP_TIMEOUT=1 to check a silent connection through the request deadline.
 # The process-swap fixture submits a missing navigation to the same Safari
 # method as the client stack and verifies that the request is sent once.
 # The 0.1.46 regression keeps isLoading true on the previous document while
@@ -82,7 +83,7 @@ if [[ "${COLD_TAB_ONLY:-}" == 1 && "$status" == 0 ]]; then
     fi
   done
 fi
-if [[ "$status" == 0 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
+if [[ "$status" == 0 && "${PB_ADDRESS_BAR_STARTUP_TIMEOUT:-}" != 1 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
   python3 - "$PORT" <<'PY' | tee -a "$OUT/check.txt"
 from collections import Counter
 from http.client import HTTPConnection

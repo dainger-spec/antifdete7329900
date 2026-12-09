@@ -67,7 +67,7 @@ enum WindowProbeAction: Codable, Equatable {
     /// what was thrown and done on the way, as JSON in `detail` (`AddressBarTyping.Entered`).
     case enterInAddressBar(String, firstCompletion: Bool)
     case addressBarRecovery
-    case coldTabNavigation(String)
+    case coldTabNavigation(String, waitForTimeout: Bool)
     case googleStartupPage
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
     /// where Safari's path getters pointed, as JSON in `detail` (`SafariStores.Report`).
@@ -646,9 +646,9 @@ enum WindowProbe {
             if let window, let field = addressField(in: window) {
                 (look.found, look.detail) = await AddressBarTyping.checkRecovery(in: window, field: field)
             }
-        case .coldTabNavigation(let fixture):
+        case .coldTabNavigation(let fixture, let waitForTimeout):
             if let window, let field = addressField(in: window), let base = URL(string: fixture) {
-                (look.found, look.detail) = await AddressBarTyping.checkColdTab(in: window, field: field, base: base)
+                (look.found, look.detail) = await AddressBarTyping.checkColdTab(in: window, field: field, base: base, waitForTimeout: waitForTimeout)
             }
         case .googleStartupPage:
             look.action = "Google at startup"

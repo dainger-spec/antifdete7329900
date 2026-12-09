@@ -207,7 +207,8 @@ enum AddressBarCheck {
                 continue
             }
             if let coldFixture {
-                let check = await ask(.coldTabNavigation(coldFixture), 125)
+                let waitForTimeout = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_STARTUP_TIMEOUT"] == "1"
+                let check = await ask(.coldTabNavigation(coldFixture, waitForTimeout: waitForTimeout), 125)
                 print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]

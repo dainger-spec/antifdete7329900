@@ -69,7 +69,7 @@ enum AddressBarTyping {
 
     /// A selected Safari tab whose page is not exposed by the visible view hierarchy (0.1.31).
     /// Hold that state until WebKit has actually rendered each response from the local fixture.
-    static func checkColdTab(in window: NSWindow, field: NSTextField, base: URL) async -> (Bool, String) {
+    static func checkColdTab(in window: NSWindow, field: NSTextField, base: URL, waitForTimeout: Bool) async -> (Bool, String) {
         guard base.scheme == "http", base.host == "127.0.0.1" || base.host == "address.selftest.invalid",
               base.user == nil, base.password == nil else { return (false, "unexpected fixture address") }
         guard let page = SafariChromeHost.frontPage(in: window), let store = ProfileNetworkGuard.session?.dataStore,
@@ -87,18 +87,22 @@ enum AddressBarTyping {
         }
         guard await rendered(base.appendingPathComponent("lumen-cold-start")) else { return (false, "startup document missing") }
         let disconnected = base.appendingPathComponent("lumen-startup-disconnect")
-        let lateDisconnection = disconnected.appending(queryItems: [URLQueryItem(name: "late", value: "1")])
+        let lateDisconnection = disconnected.appending(queryItems: [
+            URLQueryItem(name: waitForTimeout ? "timeout" : "late", value: "1")
+        ])
         let priorRetries = SafariTabs.startupTransportRetries
         guard let reconnecting = SafariChrome.openWindow(address: lateDisconnection),
               let reconnectingWindow = reconnecting.window else {
             return (false, "no Safari window for the interrupted startup connection")
         }
         reconnecting.showWindow(nil)
-        let reconnected = await rendered(lateDisconnection, in: reconnectingWindow, attempts: 170)
+        let reconnected = await rendered(lateDisconnection, in: reconnectingWindow,
+                                         attempts: waitForTimeout ? 780 : 170)
         reconnectingWindow.close()
         guard reconnected, SafariTabs.startupTransportRetries == priorRetries + 1 else {
             return (false, "startup did not render after exactly one transport retry (rendered \(reconnected), retries \(SafariTabs.startupTransportRetries - priorRetries))")
         }
+        if waitForTimeout { return (true, "a startup request that never got response headers recovered after its deadline") }
         let unavailable = disconnected.appending(queryItems: [URLQueryItem(name: "stay", value: "1")])
         let retriesBeforeOutage = SafariTabs.startupTransportRetries
         guard let stayingOffline = SafariChrome.openWindow(address: unavailable),
