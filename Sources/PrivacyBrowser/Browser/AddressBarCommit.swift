@@ -87,10 +87,12 @@ enum AddressBarCommit {
         AddressBarSearchClick.install()
         _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
-                guard let intent = current, !intent.settled || intent.rescued != nil, let editor = note.object as? NSTextView,
-                      let window = intent.window, addressBarEditor(in: window) === editor,
-                      let event = NSApp.currentEvent, event.timestamp > intent.beganUptime,
+                guard let editor = note.object as? NSTextView, let window = editor.window,
+                      addressBarEditor(in: window) === editor, let event = NSApp.currentEvent,
                       [.keyDown, .leftMouseDown, .leftMouseUp].contains(event.type) else { return }
+                SafariTabs.cancelOpeningAddress(in: window)
+                guard let intent = current, intent.window === window, event.timestamp > intent.beganUptime,
+                      !intent.settled || intent.rescued != nil else { return }
                 intent.editedAfterSubmit = true
             }
         }
@@ -147,11 +149,14 @@ enum AddressBarCommit {
             }
             MainActor.assumeIsolated {
                 if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
-                    guard let intent = current, !intent.settled || intent.rescued != nil, intent.window === window,
-                          let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    guard let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    let intent = current
                     let before = editor.string
                     original(window, selector, event)
-                    if editor.string != before || editor.hasMarkedText() { intent.editedAfterSubmit = true }
+                    if editor.string != before || editor.hasMarkedText() {
+                        SafariTabs.cancelOpeningAddress(in: window)
+                        if intent?.window === window { intent?.editedAfterSubmit = true }
+                    }
                     return
                 }
                 AddressBarCommit.dispatchReturn(in: window, modifiers: event.modifierFlags, providers: SafariChrome.searchProviders) { original(window, selector, event) }
@@ -346,6 +351,7 @@ enum AddressBarCommit {
     }
 
     private static func begin(typed: String, in window: NSWindow) -> Intent {
+        SafariTabs.cancelOpeningAddress(in: window)
         let visible = SafariChromeHost.frontPage(in: window)
         let tab = SafariTabs.selectedItem(in: window)
         var page = visible
@@ -586,20 +592,8 @@ enum AddressBarCommit {
                 guard !started(intent), SafariTabs.selectedItem(in: window) === selected else { return }
             }
             // No tab accepted the request. Bypass this window's controllers once.
-            if openRecoveryWindow(url) == nil { failedToLoad(place) }
+            if SafariTabs.openRecoveryWindow(url) == nil { failedToLoad(place) }
         }
-    }
-
-    private static func openRecoveryWindow(_ url: URL) -> NSWindow? {
-        guard OpenTabs.isRestorable(url), ProfileNetworkGuard.session != nil,
-              let controller = SafariChrome.openWindow(address: nil), let window = controller.window,
-              SafariChromeHost.isBrowserWindow(window) else { return nil }
-        controller.showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
-        SafariProfileMarker.mark(window)
-        log.notice("No usable Safari tab. Opening the address in another window of this profile")
-        SafariTabs.startWebPage(url, in: window)
-        return window
     }
 
     private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?, diagnose: Bool = false) -> Bool {

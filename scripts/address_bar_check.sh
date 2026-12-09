@@ -13,6 +13,7 @@
 # TITLE names the notice on the run's page. QUICK=1 types "google" once, in one launch, per engine.
 # The Google check also renders fixture pages in direct and proxied profiles while the selected
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
+# COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
 # The 0.1.46 regression keeps isLoading true on the previous document while
 # WebKit refuses the requested page. A second case refuses both the original
 # and replacement tabs after Return clears the editor. Check rendered content,
@@ -64,11 +65,20 @@ if [[ "${FS_TRACE:-}" == "1" ]]; then
   fi
 fi
 args=(--address-bar-check)
+[[ "${COLD_TAB_ONLY:-}" == "1" ]] && args+=(--cold-tab)
 [[ -n "$ENGINES" ]] && args+=(--engines "$ENGINES")
 [[ "${QUICK:-}" == "1" ]] && args+=(--quick)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
+if [[ "${COLD_TAB_ONLY:-}" == 1 && "$status" == 0 ]]; then
+  for mode in direct proxied; do
+    if ! grep -Fxq "ADDRESS-BAR PASS cold tab, $mode" "$OUT/check.txt"; then
+      echo "ADDRESS-BAR FAIL missing recovery result for $mode"
+      status=1
+    fi
+  done
+fi
 if [[ "$status" == 0 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
   python3 - "$PORT" <<'PY' | tee -a "$OUT/check.txt"
 from collections import Counter
@@ -84,7 +94,8 @@ connection.close()
 expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2,
             "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
             "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
-            "lumen-recovery-window": 2, "lumen-abandoned-address": 0}
+            "lumen-recovery-window": 2, "lumen-refused-window": 2,
+            "lumen-edited-start": 0, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:
         sys.exit(f"ADDRESS-BAR FAIL {path}: expected {count} requests, received {counts['/' + path]}")

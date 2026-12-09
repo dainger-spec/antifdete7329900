@@ -102,7 +102,7 @@ enum AddressBarTyping {
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
             if url.host == base.host,
                item === tab || url.path?.hasPrefix("/lumen-restore-") == true
-                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip", "/lumen-recovery-window"].contains(url.path ?? "") { return }
+                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip", "/lumen-recovery-window", "/lumen-edited-start", "/lumen-refused-window"].contains(url.path ?? "") { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -195,6 +195,10 @@ enum AddressBarTyping {
         weak var refusingView: WKWebView?
         let separate = base.appendingPathComponent("lumen-recovery-window")
         var refusedPages = Set<ObjectIdentifier>()
+        let abandonedStart = base.appendingPathComponent("lumen-edited-start")
+        let refusedStart = base.appendingPathComponent("lumen-refused-window")
+        weak var stalledStartPage: WKWebView?
+        var refusedStartViews = Set<ObjectIdentifier>()
         var startupRefused = Set<ObjectIdentifier>()
         var refused = 0
         var deferred = 0
@@ -207,9 +211,18 @@ enum AddressBarTyping {
                 refusedPages.insert(ObjectIdentifier(view))
                 return nil
             }
+            if request.url == abandonedStart { return nil }
+            if request.url == refusedStart {
+                let id = ObjectIdentifier(view)
+                if refusedStartViews.count < 2 || refusedStartViews.contains(id) {
+                    refusedStartViews.insert(id)
+                    return nil
+                }
+            }
             if request.url == startupRetry {
                 let candidate = ObjectIdentifier(view)
                 if startupRefused.isEmpty || startupRefused.contains(candidate) {
+                    stalledStartPage = view
                     startupRefused.insert(candidate)
                     return nil
                 }
@@ -332,13 +345,56 @@ enum AddressBarTyping {
               keptPage.backForwardList.currentItem?.url == multi, SafariChrome.noticesPresented == notices else {
             return (false, "the recovery window did not preserve the profile and original page")
         }
+        // Typing a replacement before Return must also retire startup retries.
+        guard let editing = SafariChrome.openWindow(address: abandonedStart), let editingWindow = editing.window else {
+            return (false, "missing startup edit window")
+        }
+        defer { editingWindow.close() }
+        editing.showWindow(nil)
+        editingWindow.makeKeyAndOrderFront(nil)
+        guard let field = WindowProbe.addressField(in: editingWindow), editingWindow.makeFirstResponder(field),
+              let editingTab = SafariTabs.selectedItem(in: editingWindow),
+              let input = AddressBarCommit.addressBarEditor(in: editingWindow) else {
+            return (false, "missing startup editor")
+        }
+        input.string = "new"
+        for event in keyEvents("z", in: editingWindow) { editingWindow.sendEvent(event) }
+        guard input.string.contains("z") else { return (false, "startup edit was not delivered") }
+
+        let busyStart: @convention(block) (WKWebView) -> Bool = { view in
+            view === stalledStartPage || originalLoading(view, loading)
+        }
+        let startupOverride = imp_implementationWithBlock(busyStart)
+        method_setImplementation(getter, startupOverride)
+        defer {
+            method_setImplementation(getter, saved)
+            imp_removeBlock(startupOverride)
+        }
         guard let startupController = SafariChrome.openWindow(address: startupRetry),
               let startupWindow = startupController.window else { return (false, "no window for the startup retry fixture") }
         defer { startupWindow.close() }
         startupController.showWindow(nil)
         guard await rendered(startupRetry, in: startupWindow, attempts: 150), !startupRefused.isEmpty,
               SafariChrome.noticesPresented == notices else { return (false, "startup did not recover in a new profile tab") }
-        return (true, "startup, search, typed address and recovery with empty tabs and a stalled previous load rendered. Existing pages survived and the loading cover cleared")
+        guard SafariTabs.selectedItem(in: editingWindow) === editingTab else {
+            return (false, "startup replaced the tab after a newer edit")
+        }
+        guard let broken = SafariChrome.openWindow(address: refusedStart), let brokenWindow = broken.window else {
+            return (false, "missing startup refusal window")
+        }
+        defer { brokenWindow.close() }
+        broken.showWindow(nil)
+        let beforeRetry = Set(NSApp.windows.map(ObjectIdentifier.init))
+        for _ in 0..<200 {
+            if let fresh = NSApp.windows.first(where: { !beforeRetry.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }) {
+                defer { fresh.close() }
+                guard refusedStartViews.count == 2, await rendered(refusedStart, in: fresh),
+                      SafariChrome.noticesPresented == notices else { return (false, "startup recovery window failed") }
+                return (true, "startup and address recovery rendered after stale loading and double refusal. New edits and existing pages survived")
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return (false, "startup did not recover after both tabs refused the request")
     }
 
     private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow,

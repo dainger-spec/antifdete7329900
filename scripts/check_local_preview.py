@@ -40,7 +40,7 @@ def check(app):
         worker.start()
         try:
             result = subprocess.run([binary / "Lumen", "--address-bar-check", "--cold-tab"],
-                                    env=env, stdout=subprocess.PIPE, text=True, timeout=200)
+                                    env=env, stdout=subprocess.PIPE, text=True, timeout=260)
             print(result.stdout, end="")
             result.check_returncode()
             for mode in ("direct", "proxied"):
@@ -53,7 +53,10 @@ def check(app):
             finally:
                 conn.close()
             for path, expected in (("cold-address", 2), ("restore-window", 2),
-                                   ("restore-tab", 2), ("abandoned-address", 0)):
+                                   ("restore-tab", 2), ("replaced-busy-strip", 2),
+                                   ("replaced-empty-tab", 2), ("replaced-startup-tab", 2),
+                                   ("recovery-window", 2), ("refused-window", 2),
+                                   ("edited-start", 0), ("abandoned-address", 0)):
                 actual = counts["/lumen-" + path]
                 if actual != expected:
                     raise SystemExit(f"{path} expected {expected} requests, received {actual}")

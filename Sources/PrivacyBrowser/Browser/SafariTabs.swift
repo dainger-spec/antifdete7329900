@@ -221,10 +221,30 @@ enum SafariTabs {
         return preparePage(in: window)
     }
 
-    static func startWebPage(_ address: URL, in window: NSWindow) {
+    static func openRecoveryWindow(_ url: URL) -> NSWindow? {
+        guard OpenTabs.isRestorable(url), ProfileNetworkGuard.session != nil,
+              let controller = SafariChrome.openWindow(address: nil), let window = controller.window,
+              SafariChromeHost.isBrowserWindow(window) else { return nil }
+        controller.showWindow(nil)
+        window.makeKeyAndOrderFront(nil)
+        SafariProfileMarker.mark(window)
+        log.notice("No usable Safari tab. Opening the address in another window of this profile")
+        startWebPage(url, in: window, allowAnotherWindow: false)
+        return window
+    }
+
+    // A newer startup or address edit supersedes only this window's pending work.
+    private static let openings = NSMapTable<NSWindow, NSObject>.weakToStrongObjects()
+
+    static func cancelOpeningAddress(in window: NSWindow) {
+        openings.removeObject(forKey: window)
+    }
+
+    static func startWebPage(_ address: URL, in window: NSWindow, allowAnotherWindow: Bool = true) {
         let tab = selectedItem(in: window)
         let firstTab = tab.map(ObjectIdentifier.init)
-        let initialIntent = AddressBarCommit.current.map(ObjectIdentifier.init)
+        let token = NSObject()
+        openings.setObject(token, forKey: window)
         let requested = NSHashTable<WKWebView>.weakObjects()
         let display = FirstPageDisplay()
         let firstPage = openingPage(in: window, tab: tab)
@@ -238,13 +258,16 @@ enum SafariTabs {
         }
         if let firstPage { display.attach(to: firstPage) }
         Task { @MainActor [weak window] in
-            defer { display.removeFromSuperview() }
+            defer {
+                display.removeFromSuperview()
+                if let window, openings.object(forKey: window) === token { cancelOpeningAddress(in: window) }
+            }
             var target = firstTab
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, !isLeaving, let window, window.isVisible || window.isMiniaturized else { return }
-                if let latest = AddressBarCommit.current, ObjectIdentifier(latest) != initialIntent, latest.window === window { return }
+                guard openings.object(forKey: window) === token else { return }
                 let selected = selectedItem(in: window)
                 if let selected {
                     let id = ObjectIdentifier(selected)
@@ -261,42 +284,43 @@ enum SafariTabs {
                 }
                 // The address can be visible before the replacement view starts any load.
                 // Follow the tab, but never replay a request in the same web view.
-                if !requested.contains(page), page.isLoading || load(address, in: page) {
+                if page.isLoading {
+                    // An idle start page can report loading indefinitely. Only a
+                    // web destination is evidence that a request is in flight.
+                    if page.url.map(OpenTabs.isRestorable) == true { acceptedRequest = true }
+                    continue
+                }
+                if !requested.contains(page), load(address, in: page) {
                     requested.add(page)
                     acceptedRequest = true
                 }
             }
-            guard !acceptedRequest, !isLeaving, let window, window.isVisible,
-                  emptyTabState(in: window) == .empty else { return }
-            // The address bar can show the requested URL without a WebKit
-            // navigation. Keep the same profile and retry once in a fresh tab.
-            guard canRetryStartup(in: window, initialIntent: initialIntent) else { return }
-            if await openTab(address, in: window, while: { tab in
-                canRetryStartup(in: window, initialIntent: initialIntent)
-                    && (tab == nil || selectedItem(in: window) === tab)
-            }) { return }
+            guard !acceptedRequest, let window else { return }
+            @MainActor func active() -> Bool {
+                !Task.isCancelled && !isLeaving && window.isVisible && window.attachedSheet == nil
+                    && openings.object(forKey: window) === token
+            }
+            guard active() else { return }
+            let original = selectedItem(in: window)
+            guard target == nil || original.map(ObjectIdentifier.init) == target,
+                  ((original as? NSTabViewItem)?.tabView?.numberOfTabViewItems ?? 0) <= 1 else { return }
+            let oldPage = openingPage(in: window, tab: original)
+            @MainActor func stillEmpty() -> Bool {
+                guard let oldPage else { return true }
+                return oldPage.backForwardList.currentItem.map { OpenTabs.isRestorable($0.url) } != true
+                    && !(oldPage.isLoading && oldPage.url.map(OpenTabs.isRestorable) == true)
+            }
+            guard stillEmpty() else { return }
+            var expected = original
+            let result = await openTabResult(address, in: window, while: { tab in
+                if let tab { expected = tab }
+                return active() && stillEmpty() && (tab == nil || selectedItem(in: window) === tab)
+            })
+            guard result == .refused, active(), stillEmpty(), selectedItem(in: window) === expected else { return }
+            // A recovery window gets one attempt of its own. Never open a chain.
+            if allowAnotherWindow, openRecoveryWindow(address) != nil { return }
             log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
         }
-    }
-
-    private static func canRetryStartup(in window: NSWindow, initialIntent: ObjectIdentifier?) -> Bool {
-        guard !isLeaving, window.isVisible, window.attachedSheet == nil else { return false }
-        guard let latest = AddressBarCommit.current, latest.window === window else { return true }
-        return ObjectIdentifier(latest) == initialIntent
-    }
-
-    enum EmptyTabState: String {
-        case empty, multipleTabs, loading, committedPage
-    }
-
-    static func emptyTabState(in window: NSWindow) -> EmptyTabState {
-        let tab = selectedItem(in: window)
-        let strip = (tab as? NSTabViewItem)?.tabView
-        guard (strip?.numberOfTabViewItems ?? 0) <= 1 else { return .multipleTabs }
-        guard let page = openingPage(in: window, tab: tab) else { return .empty }
-        if page.isLoading { return .loading }
-        if let item = page.backForwardList.currentItem, OpenTabs.isRestorable(item.url) { return .committedPage }
-        return .empty
     }
 
     /// Cover only the page area. Safari's controls stay available while the selected
