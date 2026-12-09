@@ -88,8 +88,9 @@ enum AddressBarCheck {
               + "locale \(Locale.current.identifier), the vault in ~/Library/Application Support")
         var failed = 0
         if startupGoogle {
+            let socks = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_SOCKS"] == "1"
             let problems = await check(.google, texts: [], launches: 2, full: false, repository: repository,
-                                       port: port, direct: true, startupGoogle: true)
+                                       port: port, direct: !socks, startupGoogle: true)
             for problem in problems { print("\(tag) FAIL Google at startup: \(problem)") }
             return problems.isEmpty ? 0 : 1
         }
@@ -198,10 +199,17 @@ enum AddressBarCheck {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if startupGoogle {
                 let result = await ask(.googleStartupPage, 35)
-                if result?.found == true {
+                if result?.found != true {
+                    problems.append("launch \(launch): \(result?.detail ?? "no answer from the profile")")
+                } else if direct {
                     print("\(tag) PASS Google rendered automatically at launch \(launch) in Safari")
                 } else {
-                    problems.append("launch \(launch): \(result?.detail ?? "no answer from the profile")")
+                    let contacted = await proxyTargets(port: port, since: previousRequests.count)
+                    if contacted.hosts.contains("www.google.com:443") {
+                        print("\(tag) PASS Google rendered automatically at launch \(launch) in Safari via SOCKS5")
+                    } else {
+                        problems.append("launch \(launch): the proxy saw no tunnel to www.google.com:443")
+                    }
                 }
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 continue
