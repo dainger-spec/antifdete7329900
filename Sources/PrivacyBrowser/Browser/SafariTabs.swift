@@ -188,6 +188,17 @@ enum SafariTabs {
         return page
     }
 
+    static func navigationController(in window: NSWindow) -> NSObject? {
+        guard let tab = selectedItem(in: window) else { return nil }
+        return object(tab, "currentBrowserViewController") as? NSObject
+    }
+
+    static func isNavigationController(_ controller: NSObject, in window: NSWindow) -> Bool {
+        if navigationController(in: window) === controller { return true }
+        guard let owner = window.windowController else { return false }
+        return object(owner, "currentBrowserViewControllerForNavigationPurposes") as? NSObject === controller
+    }
+
     /// On a newly opened tab Safari can already have a content controller while no WKWebView
     /// is in the window hierarchy yet. Let that controller construct its normal profile page.
     static func preparePage(in window: NSWindow) -> WKWebView? {
@@ -241,59 +252,50 @@ enum SafariTabs {
     }
 
     static func startWebPage(_ address: URL, in window: NSWindow, allowAnotherWindow: Bool = true) {
-        let tab = selectedItem(in: window)
-        let firstTab = tab.map(ObjectIdentifier.init)
+        // Some windows are still being constructed. Their first temporary
+        // item is replaced before AppKit attaches the selected tab.
+        let firstTab = window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil
         let token = NSObject()
         openings.setObject(token, forKey: window)
         let requested = NSHashTable<WKWebView>.weakObjects()
         let display = FirstPageDisplay()
-        let firstPage = openingPage(in: window, tab: tab)
-        var acceptedRequest = false
-        if let page = firstPage,
-           (page.isLoading && WebAddress.isSameDocument(page.url, address)) || load(address, in: page) {
-            requested.add(page)
-            acceptedRequest = true
-        } else if let tab {
-            _ = SafariChrome.load(address, in: tab)
-        }
-        if let firstPage { display.attach(to: firstPage) }
         Task { @MainActor [weak window] in
             defer {
                 display.removeFromSuperview()
                 if let window, openings.object(forKey: window) === token { cancelOpeningAddress(in: window) }
             }
+            var acceptedRequest = false
             var target = firstTab
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled, !isLeaving, let window, window.isVisible || window.isMiniaturized else { return }
-                guard openings.object(forKey: window) === token else { return }
+                guard !Task.isCancelled, !isLeaving, let window,
+                      openings.object(forKey: window) === token else { return }
+                // The factory can return a window before Safari attaches the
+                // selected tab. Don't submit a request to a transient view.
+                guard window.isVisible || window.isMiniaturized else {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
                 let selected = selectedItem(in: window)
                 if let selected {
                     let id = ObjectIdentifier(selected)
                     if let target, id != target { return }
                     target = id
-                } else if target != nil {
-                    continue
                 }
-                guard let page = openingPage(in: window, tab: selected) else { continue }
-                display.attach(to: page)
-                if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
-                    if display.hasPainted(page, committed: committed) { return }
-                    continue
+                if (selected != nil || target == nil),
+                   let page = openingPage(in: window, tab: selected),
+                   page.window === window {
+                    display.attach(to: page)
+                    if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
+                        if display.hasPainted(page, committed: committed) { return }
+                    } else if page.isLoading {
+                        if page.url.map(OpenTabs.isRestorable) == true { acceptedRequest = true }
+                    } else if !requested.contains(page), load(address, in: page) {
+                        requested.add(page)
+                        acceptedRequest = true
+                    }
                 }
-                // The address can be visible before the replacement view starts any load.
-                // Follow the tab, but never replay a request in the same web view.
-                if page.isLoading {
-                    // An idle start page can report loading indefinitely. Only a
-                    // web destination is evidence that a request is in flight.
-                    if page.url.map(OpenTabs.isRestorable) == true { acceptedRequest = true }
-                    continue
-                }
-                if !requested.contains(page), load(address, in: page) {
-                    requested.add(page)
-                    acceptedRequest = true
-                }
+                try? await Task.sleep(for: .milliseconds(200))
             }
             guard !acceptedRequest, let window else { return }
             @MainActor func active() -> Bool {

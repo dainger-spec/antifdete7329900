@@ -54,11 +54,14 @@ enum AddressBarCheck {
         }
         let chosen = engines
         let quick = arguments.contains("--quick")
-        Task { @MainActor in exit(await run(chosen, quick: quick, coldTab: arguments.contains("--cold-tab"))) }
+        Task { @MainActor in
+            exit(await run(chosen, quick: quick, coldTab: arguments.contains("--cold-tab"),
+                           startupGoogle: arguments.contains("--startup-google")))
+        }
         application.run()
     }
 
-    private static func run(_ engines: [SearchEngine], quick: Bool, coldTab: Bool) async -> Int32 {
+    private static func run(_ engines: [SearchEngine], quick: Bool, coldTab: Bool, startupGoogle: Bool) async -> Int32 {
         guard !AppEnvironment.isSandboxed else {
             print("\(tag) FAIL the sandboxed build runs no process per profile")
             return 1
@@ -84,6 +87,12 @@ enum AddressBarCheck {
         print("\(tag) INFO macOS \(ProcessInfo.processInfo.operatingSystemVersionString), Safari \(HostSafari.version), "
               + "locale \(Locale.current.identifier), the vault in ~/Library/Application Support")
         var failed = 0
+        if startupGoogle {
+            let problems = await check(.google, texts: [], launches: 2, full: false, repository: repository,
+                                       port: port, direct: true, startupGoogle: true)
+            for problem in problems { print("\(tag) FAIL Google at startup: \(problem)") }
+            return problems.isEmpty ? 0 : 1
+        }
         if coldTab || engines.contains(.google) {
             for direct in [true, false] {
                 let fixture = direct ? "http://127.0.0.1:\(port)" : "http://address.selftest.invalid"
@@ -116,7 +125,7 @@ enum AddressBarCheck {
 
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
                               repository: ProfileRepository, port: Int, coldFixture: String? = nil,
-                              direct: Bool = false) async -> [String] {
+                              direct: Bool = false, startupGoogle: Bool = false) async -> [String] {
         let language = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_LANGUAGE"]
         let firstSearch = engine == .google && language != nil
         let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
@@ -124,7 +133,7 @@ enum AddressBarCheck {
         let startURL: URL?
         if let coldFixture {
             startURL = URL(string: coldFixture + "/lumen-cold-start")
-        } else if firstSearch {
+        } else if firstSearch && !startupGoogle {
             startURL = URL(string: "about:blank")
         } else if engine == .google || engine == .duckDuckGo {
             startURL = nil
@@ -185,8 +194,18 @@ enum AddressBarCheck {
             // The window settles (its first page, its toolbar) before a person would type; a second tab
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if startupGoogle {
+                let result = await ask(.googleStartupPage, 35)
+                if result?.found == true {
+                    print("\(tag) PASS Google rendered automatically at launch \(launch) in Safari")
+                } else {
+                    problems.append("launch \(launch): \(result?.detail ?? "no answer from the profile")")
+                }
+                if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
+                continue
+            }
             if let coldFixture {
-                let check = await ask(.coldTabNavigation(coldFixture), 90)
+                let check = await ask(.coldTabNavigation(coldFixture), 100)
                 print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]

@@ -99,7 +99,10 @@ enum AddressBarTyping {
         typealias Load = @convention(c) (NSObject, Selector, NSURL) -> Void
         let original = method_getImplementation(method)
         let native = unsafeBitCast(original, to: Load.self)
+        let missingNavigation = base.appendingPathComponent("lumen-missing-navigation")
+        var nativeReplays = 0
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
+            if url as URL == missingNavigation { nativeReplays += 1; return }
             if url.host == base.host,
                item === tab || url.path?.hasPrefix("/lumen-restore-") == true
                 || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip", "/lumen-recovery-window", "/lumen-edited-start", "/lumen-refused-window"].contains(url.path ?? "") { return }
@@ -148,6 +151,21 @@ enum AddressBarTyping {
                 return (false, "navigation left the active tab or displayed a notice")
             }
         }
+        // Use the same Safari selector seen in the customer stacks. It
+        // declines the process swap while the original tab stays selected.
+        let registerSwap = NSSelectorFromString("addNavigationNeedingNewProcess:")
+        guard window.makeFirstResponder(field), let editor = AddressBarCommit.addressBarEditor(in: window),
+              let navigationController = SafariTabs.navigationController(in: window),
+              navigationController.responds(to: registerSwap) else { return (false, "missing Safari process-swap fixture") }
+        editor.string = missingNavigation.absoluteString
+        AddressBarCommit.dispatchReturn(in: window, modifiers: [], providers: nil) {
+            _ = navigationController.perform(registerSwap, with: nil)
+        }
+        guard AddressBarCommit.current?.nativeNavigationRefused == true,
+              await rendered(missingNavigation), nativeReplays == 0,
+              SafariChrome.noticesPresented == notices else {
+            return (false, "Safari process-swap refusal replayed the native load or did not recover")
+        }
         let first = base.appendingPathComponent("lumen-restore-window")
         let next = base.appendingPathComponent("lumen-restore-tab")
         guard let controller = SafariChrome.openWindow(address: first), let other = controller.window else {
@@ -159,7 +177,7 @@ enum AddressBarTyping {
         guard await openWithStaleTabIndex(next, in: other), await rendered(next, in: other) else {
             return (false, "additional tab with a stale insertion index did not render its own address")
         }
-        guard await rendered(base.appendingPathComponent("lumen-cold-address")), SafariChrome.noticesPresented == notices else {
+        guard await rendered(missingNavigation), SafariChrome.noticesPresented == notices else {
             return (false, "opening the other window changed the original tab or displayed a notice")
         }
         window.makeKeyAndOrderFront(nil)
@@ -176,7 +194,7 @@ enum AddressBarTyping {
         }
         try? await Task.sleep(for: .seconds(2.8))
         guard let selected = SafariTabs.selectedItem(in: window), selected !== tab, pending.rescued == nil,
-              page.url == base.appendingPathComponent("lumen-cold-address"),
+              page.url == missingNavigation,
               SafariChromeHost.frontPage(in: window)?.url != abandoned, SafariChrome.noticesPresented == notices else {
             return (false, "a pending address survived switching tabs or raised a notice")
         }
@@ -239,11 +257,15 @@ enum AddressBarTyping {
             method_setImplementation(loadMethod, loadImplementation)
             imp_removeBlock(delayedLoad)
         }
-        guard let delayedController = SafariChrome.openWindow(address: slow), let delayedWindow = delayedController.window else {
+        guard let delayedController = SafariChrome.openWindow(address: nil), let delayedWindow = delayedController.window else {
             return (false, "no window for the delayed startup fixture")
         }
-        delayedController.showWindow(nil)
         defer { delayedWindow.close() }
+        delayedWindow.orderOut(nil)
+        SafariTabs.startWebPage(slow, in: delayedWindow)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard deferred == 0 else { return (false, "the startup request ran before its Safari window was shown") }
+        delayedController.showWindow(nil)
         func showsLoadingCover() -> Bool {
             SafariChromeHost.frontPage(in: delayedWindow)?.subviews.contains { $0 is SafariTabs.FirstPageDisplay } == true
         }

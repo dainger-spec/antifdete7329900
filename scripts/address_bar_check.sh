@@ -14,6 +14,8 @@
 # The Google check also renders fixture pages in direct and proxied profiles while the selected
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
 # COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
+# The process-swap fixture submits a missing navigation to the same Safari
+# method as the client stack and verifies that the request is sent once.
 # The 0.1.46 regression keeps isLoading true on the previous document while
 # WebKit refuses the requested page. A second case refuses both the original
 # and replacement tabs after Return clears the editor. Check rendered content,
@@ -95,6 +97,7 @@ expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-t
             "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
             "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
             "lumen-recovery-window": 2, "lumen-refused-window": 2,
+            "lumen-missing-navigation": 2,
             "lumen-edited-start": 0, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:

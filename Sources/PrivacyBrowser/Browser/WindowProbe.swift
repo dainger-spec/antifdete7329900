@@ -68,6 +68,7 @@ enum WindowProbeAction: Codable, Equatable {
     case enterInAddressBar(String, firstCompletion: Bool)
     case addressBarRecovery
     case coldTabNavigation(String)
+    case googleStartupPage
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
     /// where Safari's path getters pointed, as JSON in `detail` (`SafariStores.Report`).
     case safariStores
@@ -376,6 +377,7 @@ enum WindowProbe {
         #if DEBUG
         case .tabLayout, .restoreInput, .checkFocus: break
         #endif
+        case .googleStartupPage: break
         default:
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -647,6 +649,29 @@ enum WindowProbe {
         case .coldTabNavigation(let fixture):
             if let window, let field = addressField(in: window), let base = URL(string: fixture) {
                 (look.found, look.detail) = await AddressBarTyping.checkColdTab(in: window, field: field, base: base)
+            }
+        case .googleStartupPage:
+            look.action = "Google at startup"
+            look.detail = "the initial Safari page did not render"
+            guard let window, SafariChromeHost.isBrowserWindow(window), let store = session?.dataStore else { break }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+            while ContinuousClock.now < deadline {
+                if let page = SafariChromeHost.frontPage(in: window),
+                   page.configuration.websiteDataStore === store {
+                    let committed = page.backForwardList.currentItem?.url
+                    let markup = try? await page.evaluateJavaScript(
+                        "document.readyState !== 'loading' && document.body?.childElementCount > 0") as? Bool
+                    let hasCover = page.subviews.contains { $0 is SafariTabs.FirstPageDisplay }
+                    let hasDialog = window.attachedSheet != nil || NSApp.modalWindow != nil
+                    look.detail = "host=\(committed?.host ?? "none") content=\(markup == true) cover=\(hasCover) dialog=\(hasDialog)"
+                    if let host = committed?.host, committed?.scheme == "https",
+                       (host == "google.com" || host.hasSuffix(".google.com")),
+                       markup == true, !hasCover, !hasDialog {
+                        look.found = true
+                        break
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(200))
             }
         case .safariStores:
             look.action = "Safari's stores"
