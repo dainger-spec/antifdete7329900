@@ -35,14 +35,18 @@ enum TabRestoreCheck {
         }
         let mode = env["LUMEN_TEST_CASE"] ?? "normal"
         let safari = env["PB_SAFARI_CHROME"] != "0"
-        let fresh = ["same-page-close", "loading-close", "short-close", "submitted-close", "native-close"].contains(mode)
+        let upgrade = mode == "upgrade"
+        let writing = upgrade && env["LUMEN_UPGRADE_WRITE"] == "1"
+        let fixture = UUID(uuidString: env["LUMEN_UPGRADE_FIXTURE"] ?? "")
+        guard !upgrade || (fixture != nil && count > 1) else { throw Failure(reason: "Missing upgrade fixture") }
+        let fresh = writing || ["same-page-close", "loading-close", "short-close", "submitted-close", "native-close"].contains(mode)
         let urls = (0..<count).map { number in
             URL(string: "http://127.0.0.1:\(port)/tab/\(mode == "same-page-close" ? 0 : (mode == "duplicates" ? number % 4 : number))")!
         }
         var expected = [OpenTabs.Window(tabs: urls, selected: selected)]
         if mode == "multiple" || ["focus-pair", "checkpoint-pair"].contains(mode) { expected.append(.init(tabs: Array(urls.reversed()), selected: 0)) }
         let seal = try TabSealCheck(env, mode: mode)
-        let root = seal?.root ?? FileManager.default.temporaryDirectory.appendingPathComponent("lumen-tab-check-" + UUID().uuidString)
+        let root = seal?.root ?? FileManager.default.temporaryDirectory.appendingPathComponent("lumen-tab-check-" + (fixture ?? UUID()).uuidString)
         let repository: ProfileRepository
         let id: UUID
         // Seed an old strip even for opt-outs. It must never open, and stopping
@@ -51,7 +55,7 @@ enum TabRestoreCheck {
         let startURL = optOut ? urls[0].deletingLastPathComponent().appendingPathComponent("start") : urls[0]
         BrowsingPreferences.current.restoreTabs = mode != "off"
         let original = OpenTabs(windows: expected)
-        if seal?.reopening == true {
+        if seal?.reopening == true || (upgrade && !writing) {
             if seal?.live == true { expected[0].selected = (selected + 1) % count }
             repository = try ProfileRepository.openedAtUnlock(vault: MasterVault.unlock(in: root, password: "fixture"))
             let profiles = repository.list()
@@ -60,6 +64,20 @@ enum TabRestoreCheck {
                 throw Failure(reason: "Missing fixture or wrong saved strip after manager exit")
             }
             id = fixture.id
+            if upgrade {
+                // Simulate the settings the manager finds on this Mac after an update.
+                // Use the real settings reader and child launch, never the user's defaults.
+                let suite = "pb-upgrade-" + UUID().uuidString
+                let defaults = UserDefaults(suiteName: suite)!
+                defer { defaults.removePersistentDomain(forName: suite) }
+                if env["LUMEN_UPGRADE_DATE"] == "1" {
+                    defaults.set(fixture.createdAt.addingTimeInterval(60), forKey: "PBSettingsTabRestoration")
+                } else {
+                    defaults.set(true, forKey: "PBSettingsTabRestoration")
+                }
+                let settings = AppSettings(defaults: defaults)
+                print("TABS upgrade disk=\(expected[0].tabs.count) switch=\(settings.browsing.restoreTabs)")
+            }
         } else {
             repository = try ProfileRepository(vault: MasterVault.create(in: root, password: "fixture", iterations: 1000))
             id = try repository.create(name: "Lumen · Tabs", configuration: ProfileConfiguration(
@@ -139,7 +157,7 @@ enum TabRestoreCheck {
         func launchAndVerify(_ mode: String) async throws {
             let checkpoint = mode.hasPrefix("checkpoint")
             let adding = fresh && mode != "normal"
-            let closeWindow = mode == "window-close" || adding
+            let closeWindow = mode == "window-close" || (adding && !writing)
             let initial = expected.map { [$0.tabs.count, $0.selected] }.sorted { $0.lexicographicallyPrecedes($1) }
             let start = ProcessInfo.processInfo.systemUptime
             func elapsed() -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
@@ -368,6 +386,10 @@ enum TabRestoreCheck {
         do {
             if let seal, seal.reopening { try await seal.recover(manager, repository, id) }
             try await launchAndVerify(mode)
+            if writing {
+                print("TABS saved upgrade fixture after manager stop")
+                return
+            }
             if fresh || mode == "early" || mode == "window-close" || mode == "interrupt" || mode == "focus-pair" || mode.hasPrefix("checkpoint") {
                 // The child may have exited before its first request reached
                 // loopback. Mark the boundary before starting the next child so

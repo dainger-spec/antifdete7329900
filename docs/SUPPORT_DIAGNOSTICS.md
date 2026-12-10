@@ -74,6 +74,24 @@ profile, navigates a page, changes a proxy or opens a replacement browser window
   exception families, a numeric termination code and selected frame offsets are retained.
   An empty list does not exclude a WebContent crash or an OS kill.
 
+## Only the start page returned
+
+Compare consecutive launches of the same numbered profile on the same Mac.
+`state.json` reports the current effective setting as `restoreTabsForProfile`.
+It can differ from the setting at the time of the incident.
+
+* In the earlier run, check `tabsStopped` and any `tabsWriteFailed`. A successful
+  stop with zero pages requests removal. If `retainedPrevious` is true there was
+  no final replacement. A prior checkpoint may exist. A missing stop event can
+  also mean an interrupted process or an incomplete journal.
+* In the next run, `tabsRead.decision` distinguishes an absent file, a successful
+  read, a disabled switch, a temporary profile and disabled history.
+  `tabsReadFailed` carries numeric errors. The report never contains saved URLs.
+* For multi-tab native restoration, compare the counts with `tabsAssembled`.
+  These are the items created before navigation. A partial construction preserves
+  the previous layout. A single page follows ordinary startup. Check attachment,
+  navigation and frame events separately. An item count cannot confirm rendering.
+
 ## Storage and validation
 
 The manager writes typed launch events in its local vault directory under

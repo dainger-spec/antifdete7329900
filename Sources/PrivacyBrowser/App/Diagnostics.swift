@@ -31,6 +31,7 @@ enum Diagnostics {
             var state: String
             var configuration: ProfileConfiguration?
         }
+        var browsing = BrowsingPreferences()
         var root = AppEnvironment.vaultDirectory
         var profiles: [Profile] = []
         var proxies: [ProxyListEntry] = []
@@ -52,6 +53,7 @@ enum Diagnostics {
             return Snapshot.Profile(id: profile.id, pid: model.manager?.processIdentifier(of: profile.id), number: index + 1, state: state, configuration: try? model.configuration(for: profile.id))
         }
         snapshot.proxies = model.proxyList?.entries ?? []
+        snapshot.browsing = model.settings.browsing
         snapshot.settings = settings(model.settings)
         return snapshot
     }
@@ -152,6 +154,7 @@ enum Diagnostics {
                 entry["settings"] = "could not be read"
                 return entry
             }
+            entry["restoreTabsForProfile"] = snapshot.browsing.keepsSession(for: c)
             entry["connection"] = c.proxy.map { $0.kind.rawValue } ?? (c.checkPrivateRelayAtLaunch ? "privateRelay" : "direct")
             if let proxy = c.proxy {
                 let listed = snapshot.proxies.first { ProxyList.sameConnection($0.proxy, proxy) }
@@ -372,6 +375,9 @@ enum Diagnostics {
 
     Start with summary.txt and manifest.json. Missing data is unknown, never proof of success.
     report.txt and state.json describe this Mac, app checks and numbered profiles at export.
+    tabsRead reports whether a local session existed and how many pages were read.
+    tabsAssembled counts native items before navigation. tabsStopped reports the final write.
+    A retained previous file means no replacement was requested. It may be absent.
     state/launches.json groups observations by run. Match the run, profile number, PID and
     elapsed milliseconds in logs/profile-timeline.jsonl. A locked or removed profile can have
     no number. The journal covers up to 48 hours, less under load. Older builds have no trace.

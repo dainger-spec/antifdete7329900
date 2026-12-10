@@ -5525,13 +5525,16 @@ final class SelfTest {
             NSURLErrorFailingURLStringErrorKey: "https://\(run).example/private",
             NSLocalizedDescriptionKey: run, NSUnderlyingErrorKey: NSError(domain: run, code: 22)])
         trace.record(.provisionalFailure(window: 7, matched: true, error: .init(networkError)), pid: 4242)
+        trace.record(.tabsRead(decision: .read, windows: 2, tabs: 7), pid: 4242)
+        trace.record(.tabsAssembled(windows: 2, tabs: 7, partial: false), pid: 4242)
+        trace.record(.tabsStopped(success: true, retainedPrevious: false, windows: 2, tabs: 6), pid: 4242)
         trace.record(.attachment(window: 7, selected: false, tabs: nil, profilePage: false), pid: 4242)
         trace.record(.attachment(window: 7, selected: true, tabs: 1, profilePage: true), pid: 4242)
         trace.record(.unavailableRequested(origin: .addressNavigation), pid: 4242)
         trace.record(.noticeShown, pid: 4242)
         trace.record(.exited(status: 9, signal: true), pid: 4242)
         let history = await SupportRun.history(root: repository.root)
-        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 8)
+        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 11)
         let journal = SupportRun.directory(repository.root).appendingPathComponent("recent.jsonl")
         let file = try FileHandle(forWritingTo: journal)
         _ = try file.seekToEnd()
@@ -5562,6 +5565,10 @@ final class SelfTest {
         let launchState = try JSONSerialization.jsonObject(with: files["state/launches.json"] ?? Data()) as? SupportReport.Object
         let launches = launchState?["launches"] as? [SupportReport.Object]
         let launch = launches?.first { $0["run"] as? String == trace.id.uuidString }
+        check("diagnostics: distinguish tabs read, assembled and saved without recording addresses",
+              (launch?["tabsRead"] as? SupportReport.Object)?["tabs"] as? Int == 7
+                && (launch?["tabsAssembled"] as? SupportReport.Object)?["partial"] as? Bool == false
+                && (launch?["tabsStopped"] as? SupportReport.Object)?["tabs"] as? Int == 6)
         let first = launch?["firstAttachment"] as? SupportReport.Object
         check("diagnostics: preserve the first missing selection and the source of the shared Safari notice",
               first?["selected"] as? Bool == false && first?["tabs"] == nil
@@ -6081,9 +6088,7 @@ final class SelfTest {
         let fresh = AppSettings(defaults: defaults)
         let defaultStart: Bool = fresh.startup == AppSettings.Startup.profilesWindow
         let defaultFailure: Bool = fresh.proxyFailure == AppSettings.ProxyFailure.launchAndExplain
-        var expectedDefaults = BrowsingPreferences()
-        expectedDefaults.restoreTabsFrom = fresh.browsing.restoreTabsFrom
-        let defaultBrowsing = fresh.browsing == expectedDefaults && fresh.browsing.restoresSession(createdAt: Date())
+        let defaultBrowsing = fresh.browsing == BrowsingPreferences()
         let defaultSearch: Bool = fresh.newProfileSearchEngine == SearchEngine.standard
         let defaultWindow: Bool = fresh.newProfileRandomWindowSize && fresh.newProfileBlocksLocalRequests && fresh.newProfileWebRTCAutomatic
         check("settings: the defaults — the Profiles window after unlocking, quitting asks, new profiles follow the connection, search with the standard engine, get a random window size, block local requests and have WebRTC Automatic, a failing proxy's profile starts and says why, AutoFill on, new tabs next to the current one, closing several tabs asks, 100 %, the Downloads folder, two letters, new profiles restore their tabs",
@@ -6129,16 +6134,18 @@ final class SelfTest {
             let upgraded = AppSettings(defaults: defaults)
             upgraded.browsing.pageZoom = 1
             let saved = AppSettings(defaults: defaults)
-            check("settings: new profiles restore after upgrade, old profiles retain their previous choice (\(previous))",
-                  saved.browsing.restoresSession(createdAt: Date())
-                    && saved.browsing.restoresSession(createdAt: .distantPast) == previous)
-            saved.browsing.restoreTabs = false
+            check("settings: preserve a legacy explicit choice (\(previous))", saved.browsing.restoreTabs == previous)
+            defaults.set(Date(), forKey: "PBSettingsTabRestoration")
+            let migrated = AppSettings(defaults: defaults)
+            check("settings: an enabled date-scoped switch applies to all ordinary profiles",
+                  migrated.browsing.keepsSession(for: ProfileConfiguration())
+                    && defaults.object(forKey: "PBSettingsTabRestoration") as? Bool == true)
+            migrated.browsing.restoreTabs = false
             let disabled = AppSettings(defaults: defaults)
-            check("settings: turning restoration off survives another launch",
-                  !disabled.browsing.restoresSession(createdAt: .distantFuture))
+            check("settings: turning restoration off survives another launch", !disabled.browsing.restoreTabs)
             disabled.browsing.restoreTabs = true
-            check("settings: explicitly enabling restoration includes old profiles",
-                  AppSettings(defaults: defaults).browsing.restoresSession(createdAt: .distantPast))
+            check("settings: explicitly enabling restoration survives another launch",
+                  AppSettings(defaults: defaults).browsing.restoreTabs)
         }
         defaults.set(3.7, forKey: "PBSettingsPageZoom")
         defaults.set(9, forKey: "PBSettingsDockInitials")

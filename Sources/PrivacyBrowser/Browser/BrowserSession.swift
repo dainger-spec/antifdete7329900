@@ -421,16 +421,13 @@ final class BrowserSession {
     private(set) var lastOpenTabs: OpenTabs?
 
     private var tabWriter: OpenTabsAutosave?
-    private var createdAtForTabs: Date?
 
-    func startSavingTabs(createdAt: Date, writer: OpenTabsAutosave) {
-        createdAtForTabs = createdAt
+    func startSavingTabs(writer: OpenTabsAutosave) {
         tabWriter = writer
     }
 
     var keepsTabs: Bool {
-        guard !configuration.ephemeral, configuration.historyEnabled, let createdAtForTabs else { return false }
-        return BrowsingPreferences.current.restoresSession(createdAt: createdAtForTabs)
+        tabWriter != nil && BrowsingPreferences.current.keepsSession(for: configuration)
     }
 
     /// A warm-up has no user windows. Never turn an absent window into an
@@ -447,7 +444,12 @@ final class BrowserSession {
 
     func finishSavingTabs() async -> Bool {
         defer { tabWriter = nil }
-        return await tabWriter?.finish(with: keepsTabs ? lastOpenTabs : OpenTabs(windows: [])) ?? true
+        guard let tabWriter else { return true }
+        let final = keepsTabs ? lastOpenTabs : OpenTabs(windows: [])
+        let success = await tabWriter.finish(with: final)
+        SupportSample.record(.tabsStopped(success: success, retainedPrevious: final == nil,
+                                          windows: final?.windows.count, tabs: final?.pageCount))
+        return success
     }
 
     private func ownWindowTabs() -> OpenTabs? {

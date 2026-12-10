@@ -92,7 +92,8 @@ enum SupportReport {
             session["lastObserved"] = time
             session["lastEvent"] = name
             switch row.event {
-            case .requested, .configuration, .clustering, .transport, .stores, .proxyProbe, .proxyResponse, .webRTCDecision, .webRTCProbe, .exited:
+            case .tabsRead, .tabsReadFailed, .tabsWriteFailed, .tabsStopped, .tabsAssembled,
+                 .requested, .configuration, .clustering, .transport, .stores, .proxyProbe, .proxyResponse, .webRTCDecision, .webRTCProbe, .exited:
                 session[name] = event[name]
             case .childStarted: session["childPID"] = row.pid
             case .nativeWindowReady, .ownWindowReady, .readyWithoutWindow: session["windowStage"] = name

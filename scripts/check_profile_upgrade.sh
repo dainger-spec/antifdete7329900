@@ -1,6 +1,8 @@
 #!/bin/bash
 # Local macOS storage compatibility check. Run from any directory. Optional arguments
 # are trusted release commits. Set LUMEN_UPGRADE_MIB=512 to exercise large archives.
+# Use --modern REF for versions that already write checksummed restore points
+# and understand extended preferences. The default refs predate both features.
 # This does not install, open or replace an application.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -32,6 +34,12 @@ if [ "${LUMEN_UPGRADE_MIB:-0}" != 0 ]; then
     "$tmp/current/.build/debug/Fixture" reopen "$tmp/current/vault"
     echo "PASS working tree -> working tree (large restore point and undo)"
 fi
+operation=upgrade
+if [ "${1:-}" = --modern ]; then
+    shift
+    [ "$#" -gt 0 ] || { echo "--modern needs a release commit" >&2; exit 2; }
+    operation=roundtrip
+fi
 if [ "$#" -eq 0 ]; then set -- 6fabb879 bf96f68b; fi
 for ref in "$@"; do
     commit=$(git rev-parse --verify --end-of-options "$ref^{commit}")
@@ -39,9 +47,12 @@ for ref in "$@"; do
     git archive "$commit" Sources/BrowserCore | tar -xf - -C "$dir"
     build_fixture "$dir"
     "$dir/.build/debug/Fixture" write "$dir/vault"
-    "$tmp/current/.build/debug/Fixture" upgrade "$dir/vault"
+    "$tmp/current/.build/debug/Fixture" "$operation" "$dir/vault"
     "$dir/.build/debug/Fixture" reopen "$dir/vault"
     echo "PASS $commit -> working tree -> $commit (profile data and restore point compatibility)"
+    # A current reader must accept the extended fields. Only legacy readers
+    # are expected to refuse the write below.
+    if [ "$operation" = roundtrip ]; then continue; fi
     "$tmp/current/.build/debug/Fixture" add-local "$dir/vault"
     "$dir/.build/debug/Fixture" legacy-refuse "$dir/vault"
     "$tmp/current/.build/debug/Fixture" check-local "$dir/vault"

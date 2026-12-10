@@ -687,7 +687,11 @@ with its own patch dylib and its `BB_FULLGRAPH_*` switches, and it is the reason
 #### Keeping the first tab on Macs with automatic grouping
 
 Safari 27 decides whether to group tabs using the availability of its topic generator and a
-policy. With grouping available and the normal enabled policy, the old host skipped creating
+policy. In the 27.2 build examined here, the page clustering getter checks a system feature
+flag. The topic generator in SafariShared consults `GenerativeModelsAvailability` for a
+specific use case and compares the returned availability. Machine model and OS version
+alone cannot predict this answer. We did not inspect customers’ intelligence preferences.
+The fix requires no change to them. With grouping available and the normal enabled policy, the old host skipped creating
 Safari's cluster manager but still let Safari sort tabs. During window creation,
 `-[BrowserWindowController _sortTabViewItemsIfNeeded]` asked that missing manager for an
 arrangement. We observed `setTabViewItems:nil` on a controller that already held one item.
@@ -766,6 +770,34 @@ selection, DOM, a small in-memory WebKit image for nonuniform pixels, and the su
 ZIP while the window is open. No pixels are saved. Only the explicit Google startup
 test samples pixels. The check never disables the normal protections. The experiment
 with the old configuration used a separate local build.
+
+#### Running the same checks on different Macs
+
+Run in a logged-in GUI session. Use unsandboxed debug and optimized apps built from
+the same source. Copy the same two bundles to each test Mac to avoid changing both
+the compiler and the runtime. Use a new output directory for each run.
+
+```sh
+python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/startup-results
+python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native --search
+```
+
+The matrix verifies local bundle signatures, records the executable hashes, Mac model,
+OS build and Safari version, and checks native startup directly and through a local
+SOCKS5 relay to Google. The debug runs also inspect the live support archive and the
+previous child's seal and exit. On Safari 27 the check varies the simulated topic
+answer in both directions across reopening the same profile. This exercises a change
+in eligibility without claiming to migrate a Mac account. The other checks use local
+fixtures for typing, navigation refusal, an unresponsive server, switching tabs,
+multiple windows and slow restoration. Review each failure in the private output
+folder. The separate optional `--search` sends the fixed query “swift language” to
+Google and checks for a rendered search document. A redirect to a consent or challenge
+page may fail this stricter check even when the window remains usable.
+
+For release data compatibility, `bash scripts/check_profile_upgrade.sh --modern 63b704f6`
+writes a fixture with the 0.1.48 storage code, restores and undoes a restore with the
+current code, then reopens with the old reader. Use the original no-argument invocation
+as well for older formats without checksummed restore points.
 
 #### Checking the effective grouping decision independently
 

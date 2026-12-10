@@ -81,7 +81,14 @@ still under construction can therefore return to the last complete saved state.
 ## Saving during browsing
 
 With restoration enabled, an ordinary profile that keeps history updates the same
-encrypted local `tabs.bin`. The creation-date rule for older profiles still applies.
+encrypted local `tabs.bin`. The setting applies regardless of profile age.
+Versions 0.1.34 through 0.1.48 could store a date for an enabled switch. A
+profile created before that date opened its start page and its next stop could
+remove its previous tabs. This also affected local session cookies. The manager
+now converts that date to an explicit enabled choice. An explicit current off
+choice stays off. If there is only a legacy boolean, its value is respected.
+Temporary profiles and profiles without history remain excluded. Migration does
+not reconstruct previously removed pages or infer open tabs from history.
 A warm-up window alone cannot supply a snapshot. The list stays on this Mac.
 
 - Lumen samples its own windows after a selection, tab change, navigation or focus
@@ -352,3 +359,25 @@ selection, request order and restored fixture files.
 The independent disk-space check uses small, disposable mounted volumes on macOS.
 Run `LUMEN_TEST_DISK_IMAGE=1 swift test --filter RestoreVolumeTests` to cover a
 failed seal and export, preservation of previous files, retry and import.
+
+## Reproducing an upgrade
+
+Use a local unsandboxed debug app in a logged-in macOS session. The test opens
+five different loopback pages, selects the third, stops the profile through its
+manager, exits and unlocks the same vault in a second process. It verifies the
+encrypted layout before opening, every request, the first visible selection
+and order, and the saved layout after the next stop.
+
+```sh
+python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --count 5 --selected 2 --legacy-date
+```
+
+For a cross-build check, copy only the current debug-only
+`Sources/PrivacyBrowser/App/TabRestoreCheck.swift` into a disposable 0.1.48
+source tree, build that debug app and pass its path with `--previous-app`.
+Omit `--legacy-date` for an explicit enabled choice. The date case deliberately
+supplies a cutoff later than the profile creation time. It reproduces a stored
+policy, without assuming an updater changed the preference on a particular Mac.
+The old reader showed one tab despite five saved pages. The migrated reader
+opened all five on macOS 27.2.1. A support ZIP from 0.1.48 showing only the
+global switch cannot establish whether the cutoff applied on that installation.

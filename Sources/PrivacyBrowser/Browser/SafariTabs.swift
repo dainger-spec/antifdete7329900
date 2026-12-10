@@ -127,7 +127,8 @@ enum SafariTabs {
         let found: Reading
         if let name = addressGetters.first(where: { !distrusted.contains($0) && returnsObject(item, $0) }) {
             found = .address(name)
-        } else if returnsObject(item, "currentWebView") || returnsObject(item, "webView") {
+        } else if returnsObject(item, "currentWebView") || returnsObject(item, "webView")
+                    || returnsObject(item, "currentBrowserViewController") {
             found = .webView
         } else {
             found = .none
@@ -168,7 +169,16 @@ enum SafariTabs {
         for name in ["currentWebView", "webView"] {
             if let page = object(item, name) as? WKWebView { return page }
         }
-        return nil
+        // Safari 26.0 exposes neither getter on BrowserTabViewItem. Its own current
+        // controller owns the page. Do not load a dormant tab just to inspect it,
+        // borrow the front page of another tab, or substitute a stale controller
+        // when a newer Safari explicitly returned nil during a process swap.
+        guard !returnsObject(item, "currentWebView"), !returnsObject(item, "webView"),
+              let controller = object(item, "currentBrowserViewController") as? NSViewController,
+              controller.isViewLoaded,
+              let page = object(controller, "webView") as? WKWebView,
+              page.configuration.websiteDataStore === ProfileNetworkGuard.session?.dataStore else { return nil }
+        return page
     }
 
     /// The window can name its active tab even while AppKit is attaching the tab view.
@@ -848,7 +858,9 @@ enum SafariTabs {
         // exposed a full native strip. Never replace a known strip with it.
         switch read.coverage {
         case .partial: return nil
-        case .legacy where readCompleteStrip: return nil
+        // Without a native selection, a blank foreground view cannot establish
+        // that the user closed every tab. Leave the encrypted snapshot intact.
+        case .legacy where readCompleteStrip || read.windows.isEmpty: return nil
         case .legacy: break
         case .complete: readCompleteStrip = true
         }
@@ -1252,6 +1264,8 @@ enum SafariTabs {
         FirstTabPresentation.mark("assembled")
         #endif
         reopenedInPart = strips.count != windows.count || strips.contains { $0.items.count != $0.saved.tabs.count }
+        SupportSample.record(.tabsAssembled(windows: strips.count, tabs: strips.reduce(0) { $0 + $1.items.count },
+                                              partial: reopenedInPart))
         let resumePreviews = reopenedInPart ? nil : SafariRestorePreviews.skipBlankPreviews(in: strips.map(\.window))
         Task { @MainActor in
             #if DEBUG
@@ -1280,9 +1294,17 @@ enum SafariTabs {
                         pages.append(PendingPage(strip.items[index], strip.saved.tabs[index]))
                     }
                 }
-                // Restore the original front window only while this launch still owns focus.
-                if strips.count > 1, NSApp.keyWindow === strips.last?.window, isOpen(first) {
-                    first.makeKeyAndOrderFront(nil)
+                // Safari 26 can leave the key window unset while ordering the
+                // transparent windows. Restore their relative order before they
+                // become interactive. Never activate over another app or take
+                // the key from a window outside this restore.
+                if strips.count > 1, isOpen(first) {
+                    for (front, back) in zip(strips, strips.dropFirst()) where isOpen(front.window) && isOpen(back.window) {
+                        back.window.order(.below, relativeTo: front.window.windowNumber)
+                    }
+                    if NSApp.isActive, NSApp.keyWindow == nil || strips.contains(where: { $0.window === NSApp.keyWindow }) {
+                        first.makeKey()
+                    }
                 }
             }
             resumePreviews?()

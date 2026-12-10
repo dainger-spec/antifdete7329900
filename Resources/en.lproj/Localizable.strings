@@ -2062,7 +2062,6 @@
 "settings.startup.open.window" = "The Profiles window";
 "settings.startup.open.reopen" = "And the profiles open at quit";
 "settings.startup.restoreTabs" = "Restore tabs";
-"settings.startup.restoreTabs.newProfiles" = "New profiles remember their tabs and signed-in sessions while they are valid. Temporary profiles and profiles without history start fresh.";
 "settings.startup.restoreTabs.detail" = "Reopen the previous tabs and keep signed-in sessions while they are valid. Excludes temporary profiles and profiles without history.";
 "cookies.session.restoreFailed" = "Some sign-in data could not be restored. Affected sites may ask you to sign in again.";
 "cookies.session.accessDenied" = "Lumen cannot access the saved sign-in data for “%@”. Check the permissions on the profile’s files, then open it again.";

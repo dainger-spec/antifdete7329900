@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both device decisions in a GUI session with a debug build and live Google."""
+"""Exercise native startup or simulated device decisions in a GUI session with a debug build and live Google."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def inspect(path, launch):
+def inspect(path, launch, simulated):
     with zipfile.ZipFile(path) as archive:
         require(archive.testzip() is None, "damaged support archive")
         runs = json.loads(archive.read("state/launches.json"))["launches"]
@@ -24,6 +24,11 @@ def inspect(path, launch):
         require(len(runs) == launch, "expected a fresh profile and then exactly one reopen")
         run = runs[0]
         events = [json.loads(line) for line in archive.read("logs/profile-timeline.jsonl").splitlines()]
+        if launch == 2:
+            previous = runs[1]
+            closed = [e["event"] for e in events if e["run"] == previous["run"]]
+            require("sealed" in closed and previous.get("exited") == {"signal": False, "status": 0},
+                    "first child did not seal and exit normally")
         events = [e for e in events if e["run"] == run["run"]]
         losses = [json.loads(line) for line in archive.read("logs/tab-events-30m.jsonl").splitlines()]
     require(not any(e.get("run") == run["run"] and e["event"] == "selectedTabLost" for e in losses),
@@ -31,9 +36,15 @@ def inspect(path, launch):
     names = [e["event"] for e in events]
     require(names.count("nativeWindowReady") == 1 and "ownWindowReady" not in names, "expected native Safari")
     require("frameConfirmed" in names and "firstAttachment" in run, "missing attachment or first frame")
-    require(all(run["clustering"].get(k) for k in
-                ("managerDisabled", "policyDisabled", "sorterDisabled", "availabilityOverride")),
-            "incomplete Safari 27 grouping protection")
+    # Safari 26 can lack the optional grouping methods entirely.
+    policy = run["clustering"]
+    if simulated:
+        require(all(policy.get(k) for k in
+                    ("managerDisabled", "policyDisabled", "sorterDisabled", "availabilityOverride")),
+                "incomplete Safari 27 grouping protection")
+    if policy.get("managerDisabled"):
+        require(any(policy.get(k) for k in ("policyDisabled", "sorterDisabled", "availabilityOverride")),
+                "incompatible manager disabled while all grouping paths remain open")
     bad = set(names) & {"invalidInsertion", "missingNavigation", "exception", "noticeShown",
                         "unavailableRequested", "recoveryRefused", "offProfileStore"}
     require(not bad, f"unexpected events {sorted(bad)}")
@@ -48,7 +59,7 @@ def inspect(path, launch):
     return run["profile"], run["run"]
 
 
-def check(binary, enabled):
+def check(binary, pair, proxy_port, search):
     with tempfile.TemporaryDirectory(prefix="pb-first-") as home, socket.socket() as unused:
         root = Path(home)
         (root / "Library/Application Support").mkdir(parents=True)
@@ -59,24 +70,41 @@ def check(binary, enabled):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LUMEN_", "PB_", "PRIVACYBROWSER_"))}
         env.update(HOME=home, CFFIXED_USER_HOME=home, TMPDIR=str(root / "tmp") + "/",
                    PRIVACYBROWSER_VAULT_DIR=str(root / "vault"), PB_GEO_SERVICES_OFF="1",
-                   PB_SELFTEST_HTTP_PROXY_PORT=str(unused.getsockname()[1]),
-                   LUMEN_TEST_TOPIC_AVAILABLE=str(enabled), LUMEN_SUPPORT_FIXTURE_DIR=home)
+                   PB_SELFTEST_HTTP_PROXY_PORT=str(proxy_port or unused.getsockname()[1]),
+                   PB_ADDRESS_BAR_SOCKS="1" if proxy_port else "0", LUMEN_SUPPORT_FIXTURE_DIR=home)
+        if search:
+            env["LUMEN_TEST_FIRST_SEARCH"] = "1"
+        if pair:
+            env.update(LUMEN_TEST_TOPIC_AVAILABLE=str(pair[0]), LUMEN_TEST_TOPIC_REOPEN=str(pair[1]))
         result = subprocess.run([binary, "--address-bar-check", "--startup-google"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=200)
         output = result.stdout.decode(errors="replace")
-        marker = f"ADDRESS-BAR fixture topic={enabled} nativeGrouping={enabled}"
-        require(output.count(marker) == 2, "device branch was not exercised twice (requires Safari 27 and debug build)")
+        markers = [line.split("ADDRESS-BAR fixture ", 1)[1] for line in output.splitlines()
+                   if "ADDRESS-BAR fixture topic=" in line]
+        expected = [f"topic={v} nativeGrouping={v}" for v in pair or ()]
+        require(markers == expected, f"device decisions {markers}, expected {expected} (simulation needs Safari 27)")
         require(result.returncode == 0, "startup failed " + " ".join(
             line for line in output.splitlines() if line.startswith("ADDRESS-BAR FAIL")))
-        first, second = [inspect(root / f"startup-{i}.zip", i) for i in (1, 2)]
+        require(output.count("PASS Google rendered automatically") == 2, "both launches must render")
+        if search:
+            require("PASS first Google search rendered" in output, "missing first search result")
+        first, second = [inspect(root / f"startup-{i}.zip", i, bool(pair)) for i in (1, 2)]
         require(first[0] == second[0] and first[1] != second[1], "expected two launches of the same profile")
-        print(f"PASS topic={enabled}, nativeGrouping={enabled}, first launch and reopen rendered in one Safari window",
-              flush=True)
+        mode = f"topic={pair[0]} to {pair[1]}" if pair else "native capability"
+        route = "SOCKS5" if proxy_port else "direct"
+        print(f"PASS {mode}, {route}, first launch and reopen rendered in one Safari window"
+              + (", first search rendered" if search else ""), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true", help="Use the real device capability, including on Safari 26")
+    mode.add_argument("--transition", action="store_true", help="Change the simulated Safari 27 capability on reopen")
+    parser.add_argument("--proxy-port", type=int, help="HTTP port of a live-google selftest proxy with SOCKS5 on port + 1")
+    parser.add_argument("--search", action="store_true", help="Also submit the fixed query swift language to Google on first launch")
     args = parser.parse_args()
-    for value in (0, 1):
-        check(args.app.resolve() / "Contents/MacOS/Lumen", value)
+    pairs = [None] if args.native else [(0, 1), (1, 0)] if args.transition else [(0, 0), (1, 1)]
+    for pair in pairs:
+        check(args.app.resolve() / "Contents/MacOS/Lumen", pair, args.proxy_port, args.search)

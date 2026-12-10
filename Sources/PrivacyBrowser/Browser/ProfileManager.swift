@@ -666,7 +666,7 @@ final class ProfileManager: ObservableObject {
                 guard !isShuttingDown else { throw CancellationError() }
             }
             let readable = try await repository.resumeLocalSession(for: id) { saved in
-                guard restored == .archive, storeState.state == .present, self.keepsOpenTabs(stored, of: id),
+                guard restored == .archive, storeState.state == .present, BrowsingPreferences.current.keepsSession(for: stored),
                       let store = session.dataStore else { return }
                 try await LocalSessionCookies.resume(saved, in: store.httpCookieStore)
             }
@@ -696,12 +696,13 @@ final class ProfileManager: ObservableObject {
             Task { @MainActor in await self?.stopReportingErrors(id) }
         }
         // A profile in this process keeps its relay until it stops (`stop`).
-        session.startSavingTabs(createdAt: summary.createdAt, writer: OpenTabsAutosave(
+        session.startSavingTabs(writer: OpenTabsAutosave(
             write: { [repository] tabs in
                 if tabs.windows.isEmpty { try repository.removeOpenTabs(for: id) }
                 else { try repository.saveOpenTabs(tabs, for: id) }
             },
             failed: { [log] error in
+                SupportSample.record(.tabsWriteFailed(.init(error)))
                 log.error("The open tabs of \(id.uuidString, privacy: .public) could not be kept: \(error.logKind, privacy: .public)")
             }
         ))
@@ -1286,20 +1287,20 @@ final class ProfileManager: ObservableObject {
 
     // MARK: Open tabs (Settings → Startup → restore tabs)
 
-    /// A profile that keeps them — not an ephemeral one, nor one that keeps no history: what it
-    /// left open is as much a record of where it went as its history.
-    private func keepsOpenTabs(_ configuration: ProfileConfiguration, of id: UUID) -> Bool {
-        guard !configuration.ephemeral, configuration.historyEnabled,
-              let summary = try? repository.summary(for: id) else { return false }
-        return BrowsingPreferences.current.restoresSession(createdAt: summary.createdAt)
-    }
-
-    /// The tabs a start opens again, when the settings ask and the profile keeps them.
     private func restorableTabs(of id: UUID, _ configuration: ProfileConfiguration) -> OpenTabs? {
-        guard keepsOpenTabs(configuration, of: id) else { return nil }
+        guard BrowsingPreferences.current.keepsSession(for: configuration) else {
+            let reason: SupportEvent.TabDecision = configuration.ephemeral ? .temporary
+                : (!configuration.historyEnabled ? .historyDisabled : .disabled)
+            SupportSample.record(.tabsRead(decision: reason, windows: 0, tabs: 0))
+            return nil
+        }
         do {
-            return try repository.openTabs(for: id)
+            let tabs = try repository.openTabs(for: id)
+            SupportSample.record(.tabsRead(decision: tabs == nil ? .absent : .read,
+                                           windows: tabs?.windows.count ?? 0, tabs: tabs?.pageCount ?? 0))
+            return tabs
         } catch {
+            SupportSample.record(.tabsReadFailed(.init(error)))
             log.error("The open tabs of \(id.uuidString, privacy: .public) could not be read: \(error.logKind, privacy: .public)")
             return nil
         }
@@ -1874,7 +1875,7 @@ final class ProfileManager: ObservableObject {
         // sealed: CFNetwork would write them later, after the archive was made.
         if !ephemeral, let store = session.dataStore {
             let sessionCookies = await store.httpCookieStore.allCookies().filter(\.isSessionOnly)
-            if !sessionCookies.isEmpty, keepsOpenTabs(session.configuration, of: id) {
+            if !sessionCookies.isEmpty, session.keepsTabs {
                 do {
                     try repository.saveSessionCookies(LocalSessionCookies.encode(sessionCookies), for: id)
                 } catch {

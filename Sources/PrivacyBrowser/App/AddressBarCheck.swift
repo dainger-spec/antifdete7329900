@@ -214,6 +214,14 @@ enum AddressBarCheck {
         }
         var problems: [String] = []
         for launch in 1...launches {
+            #if DEBUG
+            // The two launches use separate child processes but the same sealed profile.
+            // Change only the test device capability on reopen, before constructing its environment.
+            if startupGoogle, launch == 2, let next = ProcessInfo.processInfo.environment["LUMEN_TEST_TOPIC_REOPEN"],
+               next == "0" || next == "1" {
+                setenv("LUMEN_TEST_TOPIC_AVAILABLE", next, 1)
+            }
+            #endif
             let previousRequests = await proxyTargets(port: port, since: 0)
             let seen = Seen()
             let manager = ProfileManager(repository: repository)
@@ -256,6 +264,20 @@ enum AddressBarCheck {
                     }
                 }
                 #if DEBUG
+                if launch == 1, result?.found == true, ProcessInfo.processInfo.environment["LUMEN_TEST_FIRST_SEARCH"] == "1" {
+                    // One fixed, nonpersonal query, only when the live check explicitly requests it.
+                    let query = "swift language"
+                    let response = await ask(.enterInAddressBar(query, firstCompletion: false), 60)
+                    let rendered = await ask(.firstGoogleSearch(query), 35)
+                    if let response, response.found,
+                       let entered = try? JSONDecoder().decode(AddressBarTyping.Entered.self, from: Data(response.detail.utf8)),
+                       entered.returnSeen, entered.typing.notices == 0, entered.notices == 0,
+                       entered.caughtByRunLoop == 0, entered.thrown.isEmpty, rendered?.found == true {
+                        print("\(tag) PASS first Google search rendered after automatic startup")
+                    } else {
+                        problems.append("first search failed (\(rendered?.detail ?? "no window reply"))")
+                    }
+                }
                 if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
                     do {
                         let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)

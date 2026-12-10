@@ -446,13 +446,23 @@ enum AddressBarTyping {
     }
 
     static func hasSingleStartupTab(in window: NSWindow, page: WKWebView) -> Bool {
+        startupTabIssue(in: window, page: page) == nil
+    }
+
+    static func startupTabIssue(in window: NSWindow, page: WKWebView) -> String? {
         let visible = NSApp.windows.filter { ($0.isVisible || $0.isMiniaturized) && SafariChromeHost.isBrowserWindow($0) }
-        guard visible.count == 1, visible.first === window, page.window === window,
-              window.attachedSheet == nil, NSApp.modalWindow == nil, SafariChrome.noticesPresented == 0,
-              let item = SafariTabs.selectedItem(in: window) as? NSTabViewItem,
-              let strip = item.tabView, strip.window === window, strip.numberOfTabViewItems == 1,
-              strip.selectedTabViewItem === item else { return false }
-        return SafariTabs.webView(of: item) === page
+        guard visible.count == 1, visible.first === window else { return "native windows=\(visible.count)" }
+        guard page.window === window else { return "page detached" }
+        guard window.attachedSheet == nil, NSApp.modalWindow == nil else { return "modal window" }
+        guard SafariChrome.noticesPresented == 0 else { return "prior notice" }
+        guard let item = SafariTabs.selectedItem(in: window) as? NSTabViewItem else { return "no selected item" }
+        guard let strip = item.tabView else { return "no tab view" }
+        guard strip.window === window else { return "tab view detached" }
+        guard strip.numberOfTabViewItems == 1 else { return "tabs=\(strip.numberOfTabViewItems)" }
+        guard strip.selectedTabViewItem === item else { return "selection mismatch" }
+        guard let selected = SafariTabs.webView(of: item) else { return "selected item has no web view" }
+        guard selected === page else { return "selected and visible pages differ" }
+        return nil
     }
 
     private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow,

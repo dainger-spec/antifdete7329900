@@ -69,6 +69,9 @@ enum WindowProbeAction: Codable, Equatable {
     case addressBarRecovery
     case coldTabNavigation(String, waitForTimeout: Bool)
     case googleStartupPage
+    #if DEBUG
+    case firstGoogleSearch(String)
+    #endif
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
     /// where Safari's path getters pointed, as JSON in `detail` (`SafariStores.Report`).
     case safariStores
@@ -393,7 +396,7 @@ enum WindowProbe {
         }
         switch action {
         #if DEBUG
-        case .tabLayout, .restoreInput, .checkFocus: break
+        case .tabLayout, .restoreInput, .checkFocus, .firstGoogleSearch: break
         #endif
         case .googleStartupPage: break
         default:
@@ -402,6 +405,42 @@ enum WindowProbe {
         }
         switch action {
         #if DEBUG
+        case .firstGoogleSearch(let query):
+            look.action = "First search after startup"
+            look.detail = "no rendered search document"
+            guard let window, let store = session?.dataStore else { break }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+            while ContinuousClock.now < deadline {
+                if let page = SafariChromeHost.frontPage(in: window),
+                   page.configuration.websiteDataStore === store,
+                   let url = page.backForwardList.currentItem?.url {
+                    let matches = url.scheme == "https" && AddressBarIntent.isResultsHost(url.host ?? "", of: .google)
+                        && url.path == "/search"
+                        && URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                            .contains(URLQueryItem(name: "q", value: query)) == true
+                    // Classify redirects without returning the address, query string or page text.
+                    let kind: String
+                    if url.host == "consent.google.com" { kind = "consent" }
+                    else if let host = url.host, host == "google.com" || host.hasSuffix(".google.com") {
+                        if url.path.hasPrefix("/sorry/") { kind = "challenge" }
+                        else if url.path == "/search" { kind = "search" }
+                        else if url.path == "/" { kind = "home" }
+                        else { kind = "other Google page" }
+                    } else { kind = "other destination" }
+                    let content = try? await page.evaluateJavaScript(
+                        "document.readyState !== 'loading' && !!document.body?.innerText.trim()") as? Bool
+                    let painted = await hasPaintedGoogle(page)
+                    look.detail = "destination=\(kind) requested=\(matches) content=\(content == true) painted=\(painted) sheet=\(window.attachedSheet != nil)"
+                    if matches, content == true, painted,
+                       page.backForwardList.currentItem?.url == url, SafariChromeHost.frontPage(in: window) === page,
+                       window.attachedSheet == nil, NSApp.modalWindow == nil,
+                       AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
+                        look.found = true
+                        break
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
         case .clickFixtureClose(let shortRead):
             SafariTabs.shortenFinalReadForCheck = shortRead
             guard let window, let button = window.standardWindowButton(.closeButton), button.isEnabled else { return look }
@@ -693,6 +732,9 @@ enum WindowProbe {
                             break
                         }
                         look.detail = "Google committed but no stable painted page was observed"
+                    } else if let issue = AddressBarTyping.startupTabIssue(in: window, page: page) {
+                        let painted = await hasPaintedGoogle(page)
+                        look.detail += " tab=\(issue) painted=\(painted)"
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(200))

@@ -18,6 +18,11 @@ enum SupportEvent: Codable, Sendable {
     case readyWithoutWindow, firstVisibleWebPageCommitted
     case clustering(availabilityOverride: Bool, managerDisabled: Bool, sorterDisabled: Bool, policyDisabled: Bool?)
     case invalidInsertion(index: Int, tabs: Int)
+    enum TabDecision: String, Codable, Sendable { case disabled, temporary, historyDisabled, absent, read }
+    case tabsRead(decision: TabDecision, windows: Int, tabs: Int)
+    case tabsReadFailed(Failure), tabsWriteFailed(Failure)
+    case tabsStopped(success: Bool, retainedPrevious: Bool, windows: Int?, tabs: Int?)
+    case tabsAssembled(windows: Int, tabs: Int, partial: Bool)
     case opening(window: Int, restored: Bool)
     case attachment(window: Int, selected: Bool, tabs: Int?, profilePage: Bool)
     case submitted(window: Int, accepted: Bool, threw: Bool)
@@ -161,6 +166,9 @@ enum SupportEvent: Codable, Sendable {
         case .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
              .launchFailed, .profileReportedError, .provisionalFailure, .loadStopped, .deadline, .recoveryRefused,
              .homeBusy, .archiveConflict, .launchReturnedWithoutSession, .frameCheckFailed: return true
+        case .tabsReadFailed, .tabsWriteFailed: return true
+        case .tabsStopped(let success, _, _, _): return !success
+        case .tabsAssembled(_, _, let partial): return partial
         case .submitted(_, let accepted, _): return !accepted
         case .stores(_, _, let setAside, let failed): return setAside > 0 || failed > 0
         case .proxyProbe(let verdict): return verdict != .works && verdict != .reachable
