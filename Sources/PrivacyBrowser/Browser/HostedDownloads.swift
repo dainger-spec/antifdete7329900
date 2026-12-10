@@ -117,6 +117,9 @@ final class HostedDownloads: NSObject, WKDownloadDelegate {
                     decide(.download, preferences)
                     return
                 }
+                #if DEBUG
+                if WindowProbe.holdStartPage(asked, resume: { ask(receiver, withUserInfo, webView, asked, preferences, userInfo, decide) }) { return }
+                #endif
                 ask(receiver, withUserInfo, webView, asked, preferences, userInfo, decide)
             }
             class_replaceMethod(delegateClass, withUserInfo, imp_implementationWithBlock(actionPolicy), types)
@@ -131,6 +134,9 @@ final class HostedDownloads: NSObject, WKDownloadDelegate {
                     decide(.download, preferences)
                     return
                 }
+                #if DEBUG
+                if WindowProbe.holdStartPage(asked, resume: { ask(receiver, withPreferences, webView, asked, preferences, decide) }) { return }
+                #endif
                 ask(receiver, withPreferences, webView, asked, preferences, decide)
             }
             class_replaceMethod(delegateClass, withPreferences, imp_implementationWithBlock(actionPolicy), types)
@@ -145,6 +151,9 @@ final class HostedDownloads: NSObject, WKDownloadDelegate {
                     decide(.download)
                     return
                 }
+                #if DEBUG
+                if WindowProbe.holdStartPage(asked, resume: { ask(receiver, plain, webView, asked, decide) }) { return }
+                #endif
                 ask(receiver, plain, webView, asked, decide)
             }
             class_replaceMethod(delegateClass, plain, imp_implementationWithBlock(actionPolicy), types)

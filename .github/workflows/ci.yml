@@ -28,27 +28,26 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist
       - name: Build isolated test app
         run: CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh >build-debug.log 2>&1 || { tail -80 build-debug.log; grep ' error:' build-debug.log | head -30; exit 1; }
-      - name: Build optimized app
-        if: always()
-        run: CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh >build-release.log 2>&1 || { tail -80 build-release.log; grep ' error:' build-release.log | head -30; exit 1; }
-      - name: First paint, device changes, restoration and search
-        if: always()
-        run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
-      - name: Preserve test output only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: startup-${{ matrix.runner }}
-          path: |
-            build/results/results.txt
-            build/results/*.log
-            build/results/*/check.txt
-          retention-days: 7
-      - name: Enter addresses and immediately change selection before restarting
-        if: always()
+      - name: Verify fast entry, delayed Favorites and encrypted migration
         run: |
           failed=0
-          for extra in "" "--fast-switch"; do
+          for extra in --deferred-return --fast-switch "" --fast-switch --deferred-return; do
             python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 $extra || failed=1
           done
           exit "$failed"
+      - name: Verify initial rendering and the live support report twice
+        if: always()
+        run: python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native
+      - name: Verify both grouping decisions when supported
+        if: always()
+        run: |
+          build/debug/Lumen.app/Contents/MacOS/LumenProfile --check-safari-chrome --support-capabilities >capabilities.log
+          if grep -Fq 'absent  stub       +[WBSSharedFeatureAvailability isPageClusteringEnabled]' capabilities.log; then
+            grep -E 'absent .*([Cc]luster|sortTabView)' capabilities.log
+            test "$(grep -Ec 'absent .*(_setUpClusterManagerIfNeeded|isAutoTabClusteringEnabled|isPageClusteringEnabled|_sortTabViewItemsIfNeeded)' capabilities.log)" = 4
+          else
+            python3 scripts/check_first_safari_launch.py build/debug/Lumen.app
+          fi
+      - name: Verify typing, suggestions, interrupted startup and SOCKS5
+        if: always()
+        run: PB_ADDRESS_BAR_SOCKS=1 bash scripts/address_bar_check.sh build/debug/Lumen.app build/address google

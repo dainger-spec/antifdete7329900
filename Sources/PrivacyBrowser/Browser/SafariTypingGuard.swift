@@ -416,12 +416,13 @@ enum SafariTypingGuard {
         wrapped.insert(key)
     }
 
-    private nonisolated static func noteSubmission(_ command: Selector?, editor: AnyObject?, key: String) {
-        guard command == #selector(NSResponder.insertNewline(_:)), Thread.isMainThread else { return }
-        // A failure while sampling must never swallow Safari's command.
+    private nonisolated static func submit(_ command: Selector?, editor: AnyObject?, key: String) -> Bool {
+        guard command == #selector(NSResponder.insertNewline(_:)), Thread.isMainThread else { return false }
+        var handled = false
         if let exception = PBCatchException({
-            MainActor.assumeIsolated { AddressBarCommit.noteFieldSubmission(editor) }
+            MainActor.assumeIsolated { handled = AddressBarCommit.submitFieldCommand(editor) }
         }) { note(exception, in: key) }
+        return handled
     }
 
     private static func wrapCommand(_ method: Method, key: String) {
@@ -430,7 +431,7 @@ enum SafariTypingGuard {
         let selector = method_getName(method)
         let replacement: @convention(block) (AnyObject, AnyObject?, Selector?) -> Bool = { object, textView, command in
             var handled = false
-            SafariTypingGuard.noteSubmission(command, editor: textView, key: key)
+            if SafariTypingGuard.submit(command, editor: textView, key: key) { return true }
             if let exception = PBCatchException({ handled = original(object, selector, textView, command) }) {
                 SafariTypingGuard.note(exception, in: key)
                 return false
@@ -447,7 +448,7 @@ enum SafariTypingGuard {
         let selector = method_getName(method)
         let replacement: @convention(block) (AnyObject, AnyObject?, AnyObject?, Selector?) -> Bool = { object, control, textView, command in
             var handled = false
-            SafariTypingGuard.noteSubmission(command, editor: textView, key: key)
+            if SafariTypingGuard.submit(command, editor: textView, key: key) { return true }
             if let exception = PBCatchException({ handled = original(object, selector, control, textView, command) }) {
                 SafariTypingGuard.note(exception, in: key)
                 return false

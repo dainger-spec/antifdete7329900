@@ -33,7 +33,7 @@ enum SupportEvent: Codable, Sendable {
     case provisionalFailure(window: Int?, matched: Bool, error: Failure)
     case retry(window: Int), offProfileStore, missingNavigation
     case addressSubmitted(window: Int, selected: Bool, page: Bool)
-    case addressStarted, addressRecovery, addressRefused
+    case addressStarted, addressRecovery, addressRefused, newTabAddress
     case exception(kind: ExceptionKind, hint: ExceptionHint, frames: [Frame])
     // Several unrelated failures share the same translated sheet. Record the
     // requesting branch separately from presentation (a sheet may already be up).

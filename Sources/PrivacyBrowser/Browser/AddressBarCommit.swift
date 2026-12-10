@@ -328,19 +328,60 @@ enum AddressBarCommit {
         return found
     }
 
-    /// The field editor can submit directly through its delegate, without a
-    /// Return key event reaching the window. Safari may still report Favorites
-    /// when this tab moves into the background. Remember only an explicit
-    /// current-tab website submission, before the delegate changes selection.
-    /// Leave dispatch, completions and the actual navigation entirely to Safari.
-    static func noteFieldSubmission(_ candidate: AnyObject?) {
-        guard dispatchingReturn == nil, SafariChromeHost.isHosting,
+    #if DEBUG
+    private(set) static var newTabAddresses = 0
+    #endif
+
+    // Safari can defer Return until its completion list is ready. Committing
+    // Favorites cancels that action. Switching first can instead apply it to
+    // the new selection. Send an unambiguous literal address to the original
+    // new tab synchronously, through Safari's own tab loader. Never schedule
+    // another request or change selection later.
+    static func submitFieldCommand(_ candidate: AnyObject?) -> Bool {
+        guard SafariChromeHost.isHosting,
               let editor = candidate as? NSTextView, let window = editor.window,
-              addressBarEditor(in: window) === editor, !editor.hasMarkedText() else { return }
+              addressBarEditor(in: window) === editor, !editor.hasMarkedText() else { return false }
         if let event = NSApp.currentEvent, event.type == .keyDown,
-           !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return }
-        guard let website = AddressBarIntent.website(typed: editor.string) else { return }
-        SafariTabs.submitted(website, in: window)
+           !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+        guard let website = AddressBarIntent.website(typed: editor.string) else { return false }
+        if let intent = dispatchingReturn {
+            guard intent.window === window, intent.submittedWebsite == website else { return false }
+        } else {
+            // A direct field command can bypass the window's key event.
+            SafariTabs.submitted(website, in: window)
+        }
+        guard editor.selectedRange().length == 0, editor.string == website.absoluteString,
+              OpenTabs.isRestorable(website), website.user == nil, website.password == nil,
+              let tab = SafariTabs.selectedItem(in: window) as? NSTabViewItem,
+              tab.tabView?.selectedTabViewItem === tab, tab.tabView?.window === window,
+              let store = ProfileNetworkGuard.session?.dataStore,
+              let page = SafariTabs.existingProfilePage(of: tab, in: store),
+              page.url?.scheme == "favorites", page.backForwardList.backList.isEmpty,
+              page.backForwardList.forwardList.isEmpty,
+              page.backForwardList.currentItem.map({ $0.url.scheme == "favorites" }) ?? true,
+              let field = editor.delegate as? NSTextField, noSelectedCompletion(field, editor),
+              SafariTabs.selectedItem(in: window) === tab, editor.string == website.absoluteString,
+              SafariChrome.load(website, in: tab) else { return false }
+        #if DEBUG
+        newTabAddresses += 1
+        #endif
+        SupportSample.record(.newTabAddress)
+        // The tab has already accepted the action. A focus error must never
+        // pass Return back to Safari for a second submission.
+        if let error = PBCatchException({
+            if window.firstResponder === editor, page.window === window { window.makeFirstResponder(page) }
+        }) { SupportSample.exception(error) }
+        return true
+    }
+
+    // Preserve selected suggestions, searches and unknown Safari versions.
+    private static func noSelectedCompletion(_ field: NSTextField, _ editor: NSTextView) -> Bool {
+        let selector = NSSelectorFromString("anyCompletionListItemIsSelectedForFieldEditor:")
+        guard let method = class_getInstanceMethod(type(of: field), selector),
+              let types = method_getTypeEncoding(method),
+              String(cString: types).filter({ !$0.isNumber }) == "B@:@" else { return false }
+        typealias Selected = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        return !unsafeBitCast(method_getImplementation(method), to: Selected.self)(field, selector, editor)
     }
 
     /// The field editor of Safari's address bar, when it is `window`'s first responder.

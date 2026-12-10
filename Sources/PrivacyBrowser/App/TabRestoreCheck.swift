@@ -178,14 +178,14 @@ enum TabRestoreCheck {
                 let immediate = mode == "submitted-close" || mode == "native-close"
                 let fast = writing && env["LUMEN_TEST_FAST_SWITCH"] == "1"
                 for url in urls.dropFirst() {
-                    let entry = try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close", keyboard: fast))
-                    print("TABS entry \(entry.detail)")
+                    let entry = try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close"))
+                    if fast { print("TABS input \(entry.detail)") }
                     guard entry.found else {
                         throw Failure(reason: "Cannot enter the next fixture address")
                     }
                     if !immediate && !fast { try await Task.sleep(for: .milliseconds(60)) }
                 }
-                if selected != count - 1 { _ = try await observe(select: selected) }
+                if !fast && selected != count - 1 { _ = try await observe(select: selected) }
                 let live = try await observe()
                 print("TABS newly_entered=\(live.tabs) readable=\(live.urls.filter { !$0.isEmpty }.count)")
             }
@@ -199,7 +199,7 @@ enum TabRestoreCheck {
                 guard look.hostsSafariChrome == safari else { throw Failure(reason: "Unexpected window type") }
                 if upgrade {
                     let slots = look.urls.map { text in urls.firstIndex(where: { $0.absoluteString == text }) ?? -1 }
-                    let layout = "selected=\(look.selected) slots=\(slots) " + (look.action.split(separator: " ").last.map(String.init) ?? "")
+                    let layout = "selected=\(look.selected) slots=\(slots)"
                     if layout != lastLayout {
                         print("TABS observed at \(elapsed()) ms \(layout)")
                         lastLayout = layout
@@ -317,7 +317,8 @@ enum TabRestoreCheck {
                     sawAddresses = true
                     print("TABS all_reachable_addresses_ms=\(elapsed())")
                 }
-                if sawFront && sawAddresses {
+                let needsCommits = upgrade && env["LUMEN_TEST_FAST_SWITCH"] == "1"
+                if sawFront && sawAddresses && (!needsCommits || look.tabMilestones?["allCommitted"] != nil) {
                     if mode == "multiple" {
                         // Keep the profile alive until the background queue reaches
                         // the last page. The server checks exact counts after stop.

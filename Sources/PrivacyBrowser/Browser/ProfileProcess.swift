@@ -301,6 +301,9 @@ final class ProfileProcess {
         }
         if parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
             environment["LUMEN_WATCH_FIRST_TABS"] = "1"
+            for key in ["LUMEN_TEST_FAST_SWITCH", "LUMEN_TEST_DEFERRED_RETURN", "LUMEN_TEST_SELECTED", "LUMEN_TEST_COUNT"] {
+                environment[key] = parent[key]
+            }
             environment["LUMEN_TEST_NATIVE_PREVIEWS"] = parent["LUMEN_TEST_NATIVE_PREVIEWS"]
         }
         #endif
