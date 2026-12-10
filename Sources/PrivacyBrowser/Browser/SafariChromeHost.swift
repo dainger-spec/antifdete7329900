@@ -442,6 +442,7 @@ enum SafariChromeHost {
                 // One timing marker per profile process. This lets support order
                 // tab loss and notices relative to the first observed interaction.
                 // Never retain the event, its type, key, location or target.
+                if let window = event.window { SafariTabs.noteWindowInteraction(in: window) }
                 if !sawWindowInteraction, let window = event.window, isBrowserWindow(window) {
                     sawWindowInteraction = true
                     SupportSample.record(.firstWindowInteraction)
