@@ -35,7 +35,14 @@
 #define LWIP_AUTOIP                     0
 #define LWIP_ACD                        0
 #define LWIP_IGMP                       0
-#define LWIP_DNS                        0
+/* The PPTP client negotiates IPv4 and obtains its DNS addresses with IPCP. */
+#define PPP_SUPPORT                     1
+#define PPPOS_SUPPORT                   0
+#define LUMEN_RAW_PPP                   1
+#define PPP_IPV6_SUPPORT                0
+#define PAP_SUPPORT                     1
+#define MPPE_SUPPORT                    1
+#define LWIP_DNS                        1
 #define LWIP_RAW                        0
 #define LWIP_HAVE_LOOPIF                0
 #define LWIP_NETIF_LOOPBACK             0

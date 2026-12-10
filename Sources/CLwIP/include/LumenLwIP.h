@@ -39,6 +39,18 @@ void lumen_net_poll_timers(void);
 /* Milliseconds until a timer is due (at most 1000). */
 uint32_t lumen_net_timer_wait(void);
 
+/* A single PPP link on a transport supplied by the caller. The first callback
+ * writes complete PPP frames without address/control fields. The second says
+ * when IPv4 and DNS have been negotiated, or reports a nonzero PPP error.
+ * PPP start/input/stop and the TCP/UDP API must share one thread. */
+typedef void (*lumen_ppp_status)(void *context, int error, uint16_t mtu,
+                                 const uint8_t *address, const uint8_t *dns);
+enum { LUMEN_PPP_ERR_AUTHENTICATION = 7 };
+int lumen_ppp_start(const char *username, const char *password, int require_mppe,
+                    lumen_net_output output, lumen_ppp_status status, void *context);
+void lumen_ppp_input(const uint8_t *packet, size_t length);
+void lumen_ppp_stop(void);
+
 /* Error codes passed to callbacks, as lwIP's err_t. */
 enum {
     LUMEN_NET_OK = 0,

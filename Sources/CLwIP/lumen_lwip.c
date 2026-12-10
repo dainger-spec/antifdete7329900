@@ -30,6 +30,8 @@ u32_t sys_now(void) {
     return (u32_t)((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u);
 }
 
+u32_t sys_jiffies(void) { return sys_now(); }
+
 uint32_t lumen_lwip_random(void) {
 #if defined(__APPLE__)
     return arc4random();
@@ -340,9 +342,9 @@ void lumen_net_start(lumen_net_output output, void *context, uint16_t mtu) {
         ip4_addr_t none;
         ip4_addr_set_zero(&none);
         netif_add(&interface, &none, &none, &none, NULL, interface_init, ip_input);
-        netif_set_default(&interface);
         started = 1;
     }
+    netif_set_default(&interface);
     /* A second start: whatever the first left open ends here (its callbacks are not called). */
     while (connections) {
         struct lumen_tcp *connection = connections;
@@ -483,11 +485,11 @@ lumen_tcp *lumen_tcp_connect(int family, const uint8_t *address, uint16_t port,
         *error = ERR_ARG;
         return NULL;
     }
-    if (family == 4 && ip4_addr_isany_val(*netif_ip4_addr(&interface))) {
+    if (family == 4 && (netif_default == NULL || ip4_addr_isany_val(*netif_ip4_addr(netif_default)))) {
         *error = ERR_RTE;
         return NULL;
     }
-    if (family == 6 && !ip6_addr_isvalid(netif_ip6_addr_state(&interface, 0))) {
+    if (family == 6 && (netif_default == NULL || !ip6_addr_isvalid(netif_ip6_addr_state(netif_default, 0)))) {
         *error = ERR_RTE;
         return NULL;
     }
