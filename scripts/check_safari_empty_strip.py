@@ -24,7 +24,7 @@ def require(ok, detail):
 def build(root):
     with (root / "source.tar").open("wb") as archive:
         sp.run(["git", "archive", "HEAD", "Package.swift", "Sources", "Resources", "scripts", "Tests"],
-               cwd=HERE, stdout=archive, check=True)
+               cwd=HERE.parent, stdout=archive, check=True)
     sp.run(["tar", "-xf", "source.tar"], cwd=root, check=True)
     sp.run(["patch", "-p1", "-i", root / "scripts/fixtures/safari-empty-strip.patch"], cwd=root, check=True)
     env = dict(os.environ, CONFIG="debug", SANDBOX="0", NE="0", SIGN_IDENTITY="-",
