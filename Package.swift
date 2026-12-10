@@ -109,6 +109,8 @@ var targets: [Target] = [
         dependencies: coreDependencies,
         path: "Sources/OpenVPNLink"
     ),
+    .target(name: "PPTPLink"),
+    .testTarget(name: "PPTPLinkTests", dependencies: ["PPTPLink"]),
     // The OpenVPN tunnel's own side (docs/OPENVPN.md): the authenticated SOCKS5 server on 127.0.0.1
     // that a profile is given, its connections and its resolver through the tunnel, over CLwIP.
     // Platform-independent, tested on Linux and macOS; run by LumenTunnel.
