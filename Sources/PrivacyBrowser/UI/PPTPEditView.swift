@@ -103,7 +103,7 @@ struct PPTPEditView: View {
         if serviceStatus == .requiresApproval {
             Button(L("pptp.approve")) { SystemOpen.openSystemSettingsForExtensions() }
                 .buttonStyle(LumenButtonStyle(kind: .secondary))
-        } else if serviceStatus == .notRegistered {
+        } else if PPTPTunnels.needsRegistration(serviceStatus) {
             Button(L("pptp.enable"), action: register)
                 .buttonStyle(LumenButtonStyle(kind: .secondary))
         } else if serviceStatus != .enabled {

@@ -7,7 +7,7 @@ import ServiceManagement
 extension SettingsFlowCheck {
     static func checkPPTPRegistration() throws {
         guard let service = PPTPTunnels.service else { throw Failure(reason: "Signed PPTP daemon absent") }
-        if service.status == .notRegistered {
+        if PPTPTunnels.needsRegistration(service.status) {
             do { try service.register() }
             catch where service.status == .requiresApproval {}
         }

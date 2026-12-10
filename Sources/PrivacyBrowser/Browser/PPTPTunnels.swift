@@ -30,6 +30,11 @@ final class PPTPTunnels {
 
     static var isAvailable: Bool { !AppEnvironment.isSandboxed && service?.status == .enabled }
 
+    // A valid bundled daemon may report .notFound before its first registration.
+    static func needsRegistration(_ status: SMAppService.Status?) -> Bool {
+        status == .notRegistered || status == .notFound
+    }
+
     private var launches: [UUID: UUID] = [:]
     private var callIDs: [UUID: UInt16] = [:]
     private var nextCallID = UInt16.random(in: 1...UInt16.max)
