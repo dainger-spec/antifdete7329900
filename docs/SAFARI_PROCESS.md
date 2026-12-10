@@ -791,6 +791,14 @@ late loss or extra windows. It never runs the old code against real profiles.
 
 #### Running the same checks on different Macs
 
+Once `.github/workflows/safari-startup.yml` is on the default branch, select
+**Native Safari startup and saved tabs** in Actions and run it on the candidate
+branch. The two jobs record the actual OS and Safari versions, including cases
+where the browser is newer than the OS. Review both jobs and the individual
+results. The workflow is manual, needs no release credentials and publishes
+no app. The artifacts contain test logs from disposable runners for seven days.
+The local 0.1.48 control above is separate and needs the historical commit.
+
 Run in a logged-in GUI session. Use unsandboxed debug and optimized apps built from
 the same source. Copy the same two bundles to each test Mac to avoid changing both
 the compiler and the runtime. Use a new output directory for each run.

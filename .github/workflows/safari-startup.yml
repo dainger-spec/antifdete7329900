@@ -1,0 +1,49 @@
+name: Native Safari startup and saved tabs
+
+# Run on demand against a candidate branch. All profiles are disposable.
+# The first-page checks need access to Google. No signing credentials are used.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, xcode-27]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      SANDBOX: '0'
+      PB_GEO_SERVICES_OFF: '1'
+      BUNDLE_ID: io.lumenbrowser.StartupValidation
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build debug and optimized apps
+        run: |
+          CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh
+          CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh
+      - name: Check first paint, search, interruption and session migration
+        run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
+      - name: Record the runtime, binary hashes and individual outcomes
+        if: always()
+        run: |
+          if test -f build/results/results.txt; then
+            sed 's/^/    /' build/results/results.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # Only test output from the temporary runner. Never collect home directories,
+      # user profiles, support ZIPs or screenshots.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: startup-${{ matrix.runner }}
+          path: |
+            build/results/results.txt
+            build/results/*.log
+          if-no-files-found: warn
+          retention-days: 7
