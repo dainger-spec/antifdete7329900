@@ -35,13 +35,14 @@ enum AddressBarCommit {
         weak var window: NSWindow?
         weak var page: WKWebView?
         let pageURL: URL?
+        let initialItem: WKBackForwardListItem?
         /// A previous search still loading in this tab can roll back to its earlier URL.
         var previousNavigationURLs: Set<URL> = []
         var editedAfterSubmit = false
         var initialTabID: ObjectIdentifier?
-        /// A page started loading in the window since (its address or its loading changed, or
-        /// another page came in front).
+        /// WebKit began loading the submitted navigation.
         var navigationStarted = false
+        var nativeNavigationRefused = false
         /// Where Safari's code threw since Return: "-[Class selector] Name", "the run loop", ...
         var thrownIn: [String] = []
         var providersToCheck: NSObject?
@@ -53,11 +54,12 @@ enum AddressBarCommit {
         var settled = false
         var observations: [NSKeyValueObservation] = []
 
-        init(typed: String, window: NSWindow, page: WKWebView?, pageURL: URL?) {
+        @MainActor init(typed: String, window: NSWindow, page: WKWebView?, pageURL: URL?) {
             self.typed = typed
             self.window = window
             self.page = page
             self.pageURL = pageURL
+            initialItem = page?.backForwardList.currentItem
         }
     }
 
@@ -86,10 +88,12 @@ enum AddressBarCommit {
         AddressBarSearchClick.install()
         _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
-                guard let intent = current, !intent.settled || intent.rescued != nil, let editor = note.object as? NSTextView,
-                      let window = intent.window, addressBarEditor(in: window) === editor,
-                      let event = NSApp.currentEvent, event.timestamp > intent.beganUptime,
+                guard let editor = note.object as? NSTextView, let window = editor.window,
+                      addressBarEditor(in: window) === editor, let event = NSApp.currentEvent,
                       [.keyDown, .leftMouseDown, .leftMouseUp].contains(event.type) else { return }
+                SafariTabs.cancelOpeningAddress(in: window)
+                guard let intent = current, intent.window === window, event.timestamp > intent.beganUptime,
+                      !intent.settled || intent.rescued != nil else { return }
                 intent.editedAfterSubmit = true
             }
         }
@@ -103,8 +107,8 @@ enum AddressBarCommit {
     }
 
     /// Safari may receive no WKNavigation when WebKit has not started a request.
-    /// Skip registering that missing object for a process swap. The Return watcher
-    /// still checks whether a load began and recovers the original intent if needed.
+    /// Skip registering the missing object and record the refusal on the matching submission.
+    /// Recovery can then use the profile's WebKit view without calling the failed Safari loader again.
     private static func guardMissingNavigation() {
         let selector = NSSelectorFromString("addNavigationNeedingNewProcess:")
         guard let controller = NSClassFromString("BrowserViewController"),
@@ -122,11 +126,28 @@ enum AddressBarCommit {
         let replacement: @convention(block) (NSObject, WKNavigation?) -> Void = { object, navigation in
             guard let navigation else {
                 log.notice("Safari requested a process swap without a navigation")
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { noteMissingNavigation(for: object) }
+                }
                 return
             }
             original(object, selector, navigation)
         }
         class_replaceMethod(controller, selector, imp_implementationWithBlock(replacement), encoding)
+    }
+
+    private static func noteMissingNavigation(for controller: NSObject) {
+        SupportSample.record(.missingNavigation)
+        guard let intent = current, let window = intent.window,
+              intent.rescued == nil, !intent.navigationStarted, !intent.editedAfterSubmit,
+              intent.submittedWebsite != nil || intent.confirmedSearch != nil,
+              Date().timeIntervalSince(intent.at) < freshness,
+              SafariTabs.isNavigationController(controller, in: window) else { return }
+        intent.nativeNavigationRefused = true
+        if intent.settled {
+            intent.settled = false
+            settleLater(intent)
+        }
     }
 
     /// `-[NSWindow sendEvent:]`: a Return pressed in an address bar starts an intent, and the event
@@ -146,11 +167,14 @@ enum AddressBarCommit {
             }
             MainActor.assumeIsolated {
                 if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
-                    guard let intent = current, !intent.settled || intent.rescued != nil, intent.window === window,
-                          let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    guard let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    let intent = current
                     let before = editor.string
                     original(window, selector, event)
-                    if editor.string != before || editor.hasMarkedText() { intent.editedAfterSubmit = true }
+                    if editor.string != before || editor.hasMarkedText() {
+                        SafariTabs.cancelOpeningAddress(in: window)
+                        if intent?.window === window { intent?.editedAfterSubmit = true }
+                    }
                     return
                 }
                 AddressBarCommit.dispatchReturn(in: window, modifiers: event.modifierFlags, providers: SafariChrome.searchProviders) { original(window, selector, event) }
@@ -184,6 +208,7 @@ enum AddressBarCommit {
         dispatchingReturn = intent
         defer { dispatchingReturn = previous }
         if let exception = PBCatchException(action) {
+            SupportSample.exception(exception)
             if current === intent {
                 noteThrow("the Return key's event (-[NSWindow sendEvent:]) \(exception.name.rawValue)")
             }
@@ -193,7 +218,7 @@ enum AddressBarCommit {
 
     // MARK: The profile's engine
 
-    /// Current-tab searches routed through the same navigation as a bookmark.
+    /// Confirmed searches handed to the WebKit view in the current Safari tab.
     private(set) static var searchesDone = 0
 
     private static func searchWithTheProfilesEngine() {
@@ -256,15 +281,12 @@ enum AddressBarCommit {
     static func openSearch(_ text: String, in window: NSWindow, eventTimestamp: TimeInterval? = nil) -> Bool {
         guard let url = SafariChrome.addressBarSearchURL(for: text) else { return false }
         confirmSearch(url, text: text, in: window, eventTimestamp: eventTimestamp)
-        // A cold tab may still have only its start-page view in the window. Asking Safari to
-        // navigate before its content controller has a web view can yield a nil navigation.
-        let page = SafariChromeHost.frontPage(in: window) ?? SafariTabs.preparePage(in: window)
+        // This is a confirmed search, with the destination already resolved.
+        // Safari's private loader can request a process swap before it has a
+        // navigation object. Load through the profile's WebKit view instead.
+        // If the view is still attaching, confirmSearch has armed recovery.
         let tab = SafariTabs.selectedItem(in: window)
-        if let tab, SafariChrome.load(url, in: tab) {
-            searchesDone += 1
-            return true
-        }
-        guard let page, page.load(URLRequest(url: url)) != nil else { return false }
+        _ = startProfilePage(url, in: window, tab: tab)
         searchesDone += 1
         return true
     }
@@ -345,6 +367,7 @@ enum AddressBarCommit {
     }
 
     private static func begin(typed: String, in window: NSWindow) -> Intent {
+        SafariTabs.cancelOpeningAddress(in: window)
         let visible = SafariChromeHost.frontPage(in: window)
         let tab = SafariTabs.selectedItem(in: window)
         var page = visible
@@ -353,6 +376,7 @@ enum AddressBarCommit {
         }
         let intent = Intent(typed: typed, window: window, page: page,
                             pageURL: page?.url ?? tab.flatMap { SafariTabs.address(of: $0) })
+        SupportSample.record(.addressSubmitted(window: window.windowNumber, selected: tab != nil, page: page != nil))
         intent.initialTabID = tab.map(ObjectIdentifier.init)
         if let previous = current, previous.window === window, previous.rescued != nil || previous.confirmedSearch != nil, let page = intent.page,
            page === previous.page, page.isLoading || (previous.rescued != nil && Date().timeIntervalSince(previous.at) < freshness) {
@@ -374,9 +398,10 @@ enum AddressBarCommit {
                 })
             }
             intent.observations = [
-                page.observe(\.url, options: [.old, .new]) { _, change in
+                page.observe(\.url, options: [.old, .new]) { page, change in
                     guard let url = change.newValue ?? nil, url != (change.oldValue ?? nil) else { return }
-                    MainActor.assumeIsolated { started(url) }
+                    // Safari publishes provisional addresses even on tabs that cannot load.
+                    MainActor.assumeIsolated { if page.isLoading { started(url) } }
                 },
                 page.observe(\.isLoading, options: [.old, .new]) { page, change in
                     // Cancelling or finishing the previous page is not the start of this request.
@@ -432,30 +457,38 @@ enum AddressBarCommit {
         if let original = intent.initialTabID,
            let selected = SafariTabs.selectedItem(in: window),
            ObjectIdentifier(selected) != original { return true }
-        let front = SafariChromeHost.frontPage(in: window)
-        if let front, front !== intent.page {
-            // Safari can swap an empty web view into the same tab and display
-            // the requested address before its WebKit navigation starts.
-            if front.isLoading, representsNewNavigation(front.url, for: intent) { return true }
-            return representsNewNavigation(front.backForwardList.currentItem?.url, for: intent)
-        }
-        guard let url = front?.url else { return false }
-        return url != intent.pageURL && representsNewNavigation(url, for: intent)
+        return hasNavigation(SafariChromeHost.frontPage(in: window), for: intent)
+            || hasNavigation(intent.page, for: intent)
+    }
+
+    private static func hasNavigation(_ front: WKWebView?, for intent: Intent) -> Bool {
+        guard let front else { return false }
+        if front.isLoading, representsNewNavigation(front.url, for: intent) { return true }
+        // A changed URL alone can be a provisional address. A completed fast
+        // navigation has a history entry, even when we missed its loading edge.
+        guard let item = front.backForwardList.currentItem, item !== intent.initialItem else { return false }
+        if let search = intent.confirmedSearch,
+           WebAddress.isSameDocument(item.initialURL, search) { return true }
+        return representsNewNavigation(item.url, for: intent)
     }
 
     private static func representsNewNavigation(_ url: URL?, for intent: Intent) -> Bool {
         guard let url, OpenTabs.isRestorable(url) else { return false }
-        let requested = intent.confirmedSearch ?? intent.submittedWebsite
-        if WebAddress.isSameDocument(url, requested) { return true }
+        // A different URL can appear while Safari reattaches its old page.
+        // Only this query, or its committed redirect, can complete a confirmed search.
+        if let search = intent.confirmedSearch { return WebAddress.isSameDocument(url, search) }
+        if WebAddress.isSameDocument(url, intent.submittedWebsite) { return true }
         // Showing or reloading the previous document while Safari replaces the
         // page must not consume a Return for a different address or search.
         return !WebAddress.isSameDocument(url, intent.pageURL)
+            && !WebAddress.isSameDocument(url, intent.initialItem?.url)
             && !intent.previousNavigationURLs.contains { WebAddress.isSameDocument($0, url) }
     }
 
     private static func settle(_ intent: Intent, last: Bool) {
         guard current === intent, !intent.settled, intent.rescued == nil else { return }
         if started(intent) {
+            SupportSample.record(.addressStarted)
             intent.settled = true
             intent.observations = []
             if !intent.thrownIn.isEmpty {
@@ -464,9 +497,9 @@ enum AddressBarCommit {
             return
         }
         // A native commit can consume the key without either starting a navigation or throwing.
-        // Give completions their full grace period before recovering a submitted website or search.
+        // Give completions their full grace period unless Safari reported an explicit refusal.
         if intent.thrownIn.isEmpty {
-            guard last else { return }
+            guard last || intent.nativeNavigationRefused else { return }
             intent.settled = true
             // A working search or bookmark already navigated. Only ask the private provider
             // about its template when a plain Return left the tab without any navigation.
@@ -482,8 +515,12 @@ enum AddressBarCommit {
                 // after Return, even when the previous intent has expired. A newer
                 // user edit was already checked above.
                 let restoredAddress = WebAddress.isSameDocument(AddressBarIntent.website(typed: editor.string), intent.pageURL)
+                // Safari can also shorten or clear an explicitly submitted URL.
+                // The destination is already known. Only a real edit or marked
+                // text cancels it. Keep the text comparison for inferred searches.
                 if editor.hasMarkedText() ||
-                    (editor.string != intent.typed && !restoredAddress && intent.previousNavigationURLs.isEmpty) { return }
+                    (intent.confirmedSearch == nil && intent.submittedWebsite == nil && editor.string != intent.typed && !restoredAddress
+                        && intent.previousNavigationURLs.isEmpty) { return }
             }
         }
         intent.settled = true
@@ -492,8 +529,10 @@ enum AddressBarCommit {
 
     /// Loads what the field held at Return in the front tab of its window.
     private static func rescue(_ intent: Intent) {
+        SupportSample.record(.addressRecovery)
         guard let window = intent.window, window.isVisible || window.isMiniaturized else { return }
         let place = intent.thrownIn.first ?? intent.unavailableSearchComponent
+            ?? (intent.nativeNavigationRefused ? "Safari did not create a navigation for its process swap" : nil)
             ?? (intent.confirmedSearch != nil ? "a confirmed search did not start" : "a typed website did not open")
         guard let url = intent.confirmedSearch ?? intent.submittedWebsite ?? AddressBarIntent.destination(typed: intent.typed, engine: SafariChrome.profileSearchEngine) else {
             log.error("Safari's code threw after Return in an empty address bar (\(place, privacy: .public)): nothing to load")
@@ -510,7 +549,8 @@ enum AddressBarCommit {
         }
         if !intent.thrownIn.isEmpty || SafariChromeHost.frontPage(in: window) == nil,
            startProfilePage(url, in: window, tab: tab) { return }
-        if let tab, SafariChrome.load(url, in: tab) {
+        if intent.confirmedSearch == nil, !intent.nativeNavigationRefused,
+           let tab, SafariChrome.load(url, in: tab) {
             // Safari's own tab took it: if it does not start loading, its web view is told directly.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 MainActor.assumeIsolated {
@@ -529,41 +569,71 @@ enum AddressBarCommit {
                 guard !SafariTabs.isLeaving, current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
                 let selected = SafariTabs.selectedItem(in: window)
-                if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID,
-                   startProfilePage(url, in: window, tab: selected) {
-                    return
+                if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID {
+                    if startProfilePage(url, in: window, tab: selected, diagnose: attempt == 24) { return }
+                } else if attempt == 24 {
+                    log.notice("Address recovery: the original tab is no longer attached")
                 }
                 // The start tab may still be attaching its web view.
                 if attempt < 24 {
                     try? await Task.sleep(for: .milliseconds(200))
                 }
             }
-            guard let window = intent.window else { return }
-            // An empty shell can keep accepting address text while its WebKit
-            // view refuses every load. Use one fresh native tab in that window.
-            if !started(intent), intent.pageURL.map(OpenTabs.isRestorable) != true,
-               window.isVisible, window.attachedSheet == nil, SafariTabs.hasEmptyTabStrip(in: window) {
-                log.notice("Retrying the address in a new Safari tab after the empty tab could not navigate")
-                if await SafariTabs.openTab(url, in: window, while: { tab in
-                    current === intent && !intent.editedAfterSubmit && !SafariTabs.isLeaving
+            guard let window = intent.window, window.isVisible, window.attachedSheet == nil,
+                  !started(intent) else { return }
+            // A broken selected tab may have history or neighbouring tabs.
+            // Preserve them all. A stale loading flag on the original document
+            // must not veto recovery after every attempt refused the new request.
+            let selected = SafariTabs.selectedItem(in: window)
+            let page = SafariTabs.openingPage(in: window, tab: selected)
+            guard !hasNavigation(page, for: intent), !started(intent) else { return }
+            if page?.isLoading == true || intent.page?.isLoading == true {
+                log.notice("Safari still reports loading without evidence of the submitted navigation. Retrying separately")
+            }
+            var offeredTab: NSObject?
+            if selected != nil {
+                log.notice("Retrying the address in a new Safari tab after the selected tab refused navigation")
+                let result = await SafariTabs.openTabResult(url, in: window, recovering: true, while: { tab in
+                    if let tab { offeredTab = tab }
+                    return current === intent && !intent.editedAfterSubmit && !intent.navigationStarted && !SafariTabs.isLeaving
+                        && !hasNavigation(page, for: intent) && !hasNavigation(intent.page, for: intent)
                         && window.isVisible && window.attachedSheet == nil
                         && (tab == nil || SafariTabs.selectedItem(in: window) === tab)
-                }) { return }
+                })
+                switch result {
+                case .started, .cancelled: return
+                case .unconfirmed:
+                    log.notice("Safari accepted the replacement request without confirming its destination. Avoiding replay")
+                    failedToLoad(place)
+                    return
+                case .refused: break
+                }
             }
-            guard current === intent, !intent.editedAfterSubmit, !SafariTabs.isLeaving,
+            guard current === intent, !intent.editedAfterSubmit, !intent.navigationStarted, !SafariTabs.isLeaving,
                   window.isVisible, window.attachedSheet == nil else { return }
+            guard !hasNavigation(page, for: intent), !hasNavigation(intent.page, for: intent) else { return }
+            if let offeredTab {
+                guard SafariTabs.selectedItem(in: window) === offeredTab else { return }
+            } else {
+                guard !started(intent), SafariTabs.selectedItem(in: window) === selected else { return }
+            }
             failedToLoad(place)
         }
     }
 
-    private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?) -> Bool {
-        guard let page = SafariTabs.openingPage(in: window, tab: tab) else { return false }
-        return SafariTabs.load(url, in: page)
+    private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?, diagnose: Bool = false) -> Bool {
+        guard let page = SafariTabs.openingPage(in: window, tab: tab) else {
+            if diagnose { log.notice("Address recovery: no web view belonging to this profile was available") }
+            return false
+        }
+        return SafariTabs.load(url, in: page, diagnose: diagnose)
     }
 
     /// Nothing could load what was asked: the window says so, never silence.
     private static func failedToLoad(_ place: String) {
+        SupportSample.record(.addressRefused)
         log.error("Address-bar recovery could not start a load in the selected tab (\(place, privacy: .public))")
+        SupportSample.record(.unavailableRequested(origin: .addressNavigation))
         SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
     }
 }

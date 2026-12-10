@@ -863,7 +863,7 @@ private struct DiagnosticsSettings: View {
         failed = false
         Task {
             do {
-                let data = try await Diagnostics.bundle(Diagnostics.snapshot(model: model))
+                let data = try await Diagnostics.bundle(Diagnostics.snapshot(model: model), manager: model.manager)
                 try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
                 outcome = String(format: L("settings.diagnostics.saved"), url.lastPathComponent)
                 saved = url
@@ -891,8 +891,7 @@ private struct StartupSettings: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            SettingRow(L("settings.startup.restoreTabs"), detail: L(settings.browsing.restoreTabsFrom == nil
-                    ? "settings.startup.restoreTabs.detail" : "settings.startup.restoreTabs.newProfiles"), effect: .profileLaunch) {
+            SettingRow(L("settings.startup.restoreTabs"), detail: L("settings.startup.restoreTabs.detail"), effect: .profileLaunch) {
                 SettingSwitch(isOn: $settings.browsing.restoreTabs, label: L("settings.startup.restoreTabs"))
             }
             SettingRow(L("settings.startup.confirmQuit"), detail: L("settings.startup.confirmQuit.detail"), effect: .now) {

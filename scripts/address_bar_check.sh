@@ -13,6 +13,22 @@
 # TITLE names the notice on the run's page. QUICK=1 types "google" once, in one launch, per engine.
 # The Google check also renders fixture pages in direct and proxied profiles while the selected
 # tab's content is hidden and Safari ignores its usual load request (0.1.31 regression).
+# PB_ADDRESS_BAR_SOCKS=1 uses the SOCKS5 listener for the proxied profiles.
+# COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
+# Combine it with PB_ADDRESS_BAR_STARTUP_TIMEOUT=1 to check a silent connection through the request deadline.
+# On Safari 27, LUMEN_TEST_TAB_CLUSTERING=1 in a debug build models a Mac where
+# automatic grouping is available. The real Safari window must retain its first
+# tab and render the fixture. Require proof that both child processes ran it.
+# Add LUMEN_TEST_NATIVE_TAB_SORT=1 to leave the native sorter active and
+# exercise the app policy independently of the capability and sorter hooks.
+# The process-swap fixture submits a missing navigation to the same Safari
+# method as the client stack and verifies that the request is sent once.
+# The 0.1.46 regression keeps isLoading true on the previous document while
+# WebKit refuses the requested page. A second case refuses both the original
+# and replacement tabs after Return clears the editor. Check rendered content,
+# profile store identity and request counts. A missing alert alone proves nothing.
+# These injected refusals exercise recovery. They cannot identify what made
+# WebKit refuse navigation on a particular Mac.
 # PB_ADDRESS_BAR_LANGUAGE sets the profile's language (e.g. en-GB). In that case Google first
 # searches from a blank tab. PB_ADDRESS_BAR_RESTORED_PROFILE=1 gives the temporary Google
 # profile archived search preferences for Bing and a damaged history file before launch.
@@ -58,12 +74,35 @@ if [[ "${FS_TRACE:-}" == "1" ]]; then
   fi
 fi
 args=(--address-bar-check)
+[[ "${COLD_TAB_ONLY:-}" == "1" ]] && args+=(--cold-tab)
 [[ -n "$ENGINES" ]] && args+=(--engines "$ENGINES")
 [[ "${QUICK:-}" == "1" ]] && args+=(--quick)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
-if [[ "$status" == 0 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
+if [[ "${LUMEN_TEST_NATIVE_TAB_SORT:-}" == 1 ]]; then
+  policies=$(grep -cF "ADDRESS-BAR fixture testing policy with native Safari sorter" "$OUT/stderr.txt")
+  if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" != 1 || "$policies" -lt 2 ]]; then
+    echo "ADDRESS-BAR FAIL native sorter check needs clustering enabled and both debug profiles"
+    status=1
+  fi
+fi
+if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" == 1 ]]; then
+  fixtures=$(grep -cF "ADDRESS-BAR fixture enabled Safari page clustering before host setup" "$OUT/stderr.txt")
+  if [[ "$fixtures" -lt 2 ]] || ! grep -Fxq "ADDRESS-BAR PASS cold tab, proxied" "$OUT/check.txt"; then
+    echo "ADDRESS-BAR FAIL clustering regression needs a debug build and both cold profiles on Safari 27"
+    status=1
+  fi
+fi
+if [[ "${COLD_TAB_ONLY:-}" == 1 && "$status" == 0 ]]; then
+  for mode in direct proxied; do
+    if ! grep -Fxq "ADDRESS-BAR PASS cold tab, $mode" "$OUT/check.txt"; then
+      echo "ADDRESS-BAR FAIL missing recovery result for $mode"
+      status=1
+    fi
+  done
+fi
+if [[ "$status" == 0 && "${PB_ADDRESS_BAR_STARTUP_TIMEOUT:-}" != 1 ]] && grep -q '^ADDRESS-BAR PASS cold tab, proxied' "$OUT/check.txt"; then
   python3 - "$PORT" <<'PY' | tee -a "$OUT/check.txt"
 from collections import Counter
 from http.client import HTTPConnection
@@ -77,7 +116,10 @@ connection.close()
 # One request in each profile (direct and proxied), including the slow response.
 expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2,
             "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
-            "lumen-replaced-startup-tab": 2, "lumen-abandoned-address": 0}
+            "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
+            "lumen-recovery-window": 2, "lumen-refused-window": 2,
+            "lumen-missing-navigation": 2,
+            "lumen-edited-start": 0, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:
         sys.exit(f"ADDRESS-BAR FAIL {path}: expected {count} requests, received {counts['/' + path]}")

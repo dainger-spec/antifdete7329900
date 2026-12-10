@@ -31,6 +31,7 @@ enum ProfileCommand: Codable {
     case stop
     /// Bring the profile's windows forward.
     case activate
+    case supportWindows(UUID)
     case capturePlacement(UUID)
     case restorePlacement(ProjectWindow)
     case lastProxyTiming(ProxyTiming?)
@@ -118,6 +119,7 @@ struct WebRTCLaunchMessage: Codable, Equatable {
 }
 
 enum ProfileEvent: Codable {
+    case support(SupportSample)
     case placement(UUID, ProjectWindow?)
     /// Something the user should see, shown by the manager in its own window.
     case error(String)

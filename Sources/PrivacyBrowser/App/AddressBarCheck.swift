@@ -29,6 +29,50 @@ enum AddressBarCheck {
     private static let tag = "ADDRESS-BAR"
     static let text = "google"
 
+    #if DEBUG
+    /// Test either the device input to Safari's decision or the decision itself.
+    /// Both fixtures run before the normal host policy in a disposable child.
+    static func simulateAvailableTabClusteringIfRequested() {
+        let env = ProcessInfo.processInfo.environment
+        let forceDecision = env["LUMEN_TEST_TAB_CLUSTERING"] == "1"
+        let device = env["LUMEN_TEST_TOPIC_AVAILABLE"]
+        guard forceDecision || device != nil else { return }
+        guard device == nil || (!forceDecision && (device == "0" || device == "1")) else {
+            NSLog("ADDRESS-BAR FAIL conflicting or invalid Safari fixtures")
+            exit(1)
+        }
+        typealias Capability = (receiver: AnyClass, owner: AnyClass, method: Method, types: UnsafePointer<CChar>)
+        func capability(_ name: String, _ key: String) -> Capability {
+            guard let cls = NSClassFromString(name), let owner = object_getClass(cls),
+                  let method = class_getClassMethod(cls, NSSelectorFromString(key)),
+                  let types = method_getTypeEncoding(method),
+                  String(cString: types).filter({ !$0.isNumber }) == "B@:" else {
+                NSLog("ADDRESS-BAR FAIL missing Safari capability for fixture %@", key)
+                exit(1)
+            }
+            return (cls, owner, method, types)
+        }
+        let decision = capability("WBSSharedFeatureAvailability", "isPageClusteringEnabled")
+        let target = forceDecision ? decision : capability("WBSTopicGenerator", "isTopicGeneratorAvailable")
+        let enabled = forceDecision || device == "1"
+        let available: @convention(block) (AnyObject) -> Bool = { _ in enabled }
+        class_replaceMethod(target.owner, method_getName(target.method), imp_implementationWithBlock(available), target.types)
+        if forceDecision {
+            NSLog("ADDRESS-BAR fixture enabled Safari page clustering before host setup")
+        } else {
+            // Leave Safari's decision untouched and verify that this OS exercised the requested branch.
+            typealias Read = @convention(c) (AnyObject, Selector) -> Bool
+            let read = unsafeBitCast(method_getImplementation(decision.method), to: Read.self)
+            let actual = read(decision.receiver, method_getName(decision.method))
+            NSLog("ADDRESS-BAR fixture topic=%d nativeGrouping=%d", enabled ? 1 : 0, actual ? 1 : 0)
+            guard actual == enabled else {
+                NSLog("ADDRESS-BAR FAIL Safari did not select the requested grouping branch")
+                exit(1)
+            }
+        }
+    }
+    #endif
+
     private final class Seen {
         var hostsChrome: Bool?
         var exited: Int32?
@@ -54,11 +98,14 @@ enum AddressBarCheck {
         }
         let chosen = engines
         let quick = arguments.contains("--quick")
-        Task { @MainActor in exit(await run(chosen, quick: quick, coldTab: arguments.contains("--cold-tab"))) }
+        Task { @MainActor in
+            exit(await run(chosen, quick: quick, coldTab: arguments.contains("--cold-tab"),
+                           startupGoogle: arguments.contains("--startup-google")))
+        }
         application.run()
     }
 
-    private static func run(_ engines: [SearchEngine], quick: Bool, coldTab: Bool) async -> Int32 {
+    private static func run(_ engines: [SearchEngine], quick: Bool, coldTab: Bool, startupGoogle: Bool) async -> Int32 {
         guard !AppEnvironment.isSandboxed else {
             print("\(tag) FAIL the sandboxed build runs no process per profile")
             return 1
@@ -84,6 +131,13 @@ enum AddressBarCheck {
         print("\(tag) INFO macOS \(ProcessInfo.processInfo.operatingSystemVersionString), Safari \(HostSafari.version), "
               + "locale \(Locale.current.identifier), the vault in ~/Library/Application Support")
         var failed = 0
+        if startupGoogle {
+            let socks = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_SOCKS"] == "1"
+            let problems = await check(.google, texts: [], launches: 2, full: false, repository: repository,
+                                       port: port, direct: !socks, startupGoogle: true)
+            for problem in problems { print("\(tag) FAIL Google at startup: \(problem)") }
+            return problems.isEmpty ? 0 : 1
+        }
         if coldTab || engines.contains(.google) {
             for direct in [true, false] {
                 let fixture = direct ? "http://127.0.0.1:\(port)" : "http://address.selftest.invalid"
@@ -116,15 +170,17 @@ enum AddressBarCheck {
 
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
                               repository: ProfileRepository, port: Int, coldFixture: String? = nil,
-                              direct: Bool = false) async -> [String] {
+                              direct: Bool = false, startupGoogle: Bool = false) async -> [String] {
         let language = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_LANGUAGE"]
         let firstSearch = engine == .google && language != nil
         let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
         let historyURL = "http://www.google.selftest.invalid/search?q=google"
+        let socks = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_SOCKS"] == "1"
+        let proxy = ProxySettings(kind: socks ? .socks5 : .httpConnect, host: "127.0.0.1", port: socks ? port + 1 : port)
         let startURL: URL?
         if let coldFixture {
             startURL = URL(string: coldFixture + "/lumen-cold-start")
-        } else if firstSearch {
+        } else if firstSearch && !startupGoogle {
             startURL = URL(string: "about:blank")
         } else if engine == .google || engine == .duckDuckGo {
             startURL = nil
@@ -135,7 +191,7 @@ enum AddressBarCheck {
         do {
             profile = try repository.create(name: "Address bar \(engine.name)", configuration: ProfileConfiguration(
                 startURL: startURL,
-                proxy: direct ? nil : ProxySettings(kind: .httpConnect, host: "127.0.0.1", port: port), ephemeral: false,
+                proxy: direct ? nil : proxy, ephemeral: false,
                 matchProxyLocation: false, searchEngine: engine == .google ? nil : engine,
                 localRequests: direct ? .allowed : .protected, languageOverride: language))
             if restored {
@@ -158,6 +214,14 @@ enum AddressBarCheck {
         }
         var problems: [String] = []
         for launch in 1...launches {
+            #if DEBUG
+            // The two launches use separate child processes but the same sealed profile.
+            // Change only the test device capability on reopen, before constructing its environment.
+            if startupGoogle, launch == 2, let next = ProcessInfo.processInfo.environment["LUMEN_TEST_TOPIC_REOPEN"],
+               next == "0" || next == "1" {
+                setenv("LUMEN_TEST_TOPIC_AVAILABLE", next, 1)
+            }
+            #endif
             let previousRequests = await proxyTargets(port: port, since: 0)
             let seen = Seen()
             let manager = ProfileManager(repository: repository)
@@ -185,11 +249,83 @@ enum AddressBarCheck {
             // The window settles (its first page, its toolbar) before a person would type; a second tab
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if let coldFixture {
-                let check = await ask(.coldTabNavigation(coldFixture), 60)
-                print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
+            if startupGoogle {
+                let result = await ask(.googleStartupPage, 35)
+                if result?.found != true {
+                    problems.append("launch \(launch): \(result?.detail ?? "no answer from the profile")")
+                } else if direct {
+                    print("\(tag) PASS Google rendered automatically at launch \(launch) in Safari")
+                } else {
+                    let contacted = await proxyTargets(port: port, since: previousRequests.count)
+                    if contacted.hosts.contains("www.google.com:443") {
+                        print("\(tag) PASS Google rendered automatically at launch \(launch) in Safari via SOCKS5")
+                    } else {
+                        problems.append("launch \(launch): the proxy saw no tunnel to www.google.com:443")
+                    }
+                }
+                #if DEBUG
+                if launch == 1, result?.found == true, ProcessInfo.processInfo.environment["LUMEN_TEST_FIRST_SEARCH"] == "1" {
+                    // One fixed, nonpersonal query, only when the live check explicitly requests it.
+                    let query = "swift language"
+                    let response = await ask(.enterInAddressBar(query, firstCompletion: false), 60)
+                    let rendered = await ask(.firstGoogleSearch(query), 35)
+                    if let response, response.found,
+                       let entered = try? JSONDecoder().decode(AddressBarTyping.Entered.self, from: Data(response.detail.utf8)),
+                       entered.returnSeen, entered.typing.notices == 0, entered.notices == 0,
+                       entered.caughtByRunLoop == 0, entered.thrown.isEmpty, rendered?.found == true {
+                        print("\(tag) PASS first Google search rendered after automatic startup")
+                    } else {
+                        problems.append("first search failed (\(rendered?.detail ?? "no window reply"))")
+                    }
+                }
+                if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
+                    do {
+                        let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)
+                        try zip.write(to: URL(fileURLWithPath: folder).appendingPathComponent("startup-\(launch).zip"), options: .atomic)
+                    } catch { problems.append("could not save the startup support fixture") }
+                }
+                #endif
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
-                return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]
+                continue
+            }
+            if let coldFixture {
+                let waitForTimeout = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_STARTUP_TIMEOUT"] == "1"
+                let check = await ask(.coldTabNavigation(coldFixture, waitForTimeout: waitForTimeout), 125)
+                print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
+                if check?.found != true { problems.append(check?.detail ?? "no answer from profile") }
+                // Collect from the real, still-running process just as Settings does. An
+                // unavailable unified log must not erase the launch and its live window.
+                do {
+                    let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)
+                    let files = StoredZip.entries(of: zip) ?? []
+                    func text(_ path: String) -> String {
+                        String(decoding: files.first { $0.path == path }?.data ?? Data(), as: UTF8.self)
+                    }
+                    let timeline = text("logs/profile-timeline.jsonl")
+                    let windows = text("state/windows.json")
+                    let state = try JSONSerialization.jsonObject(with: Data(windows.utf8)) as? SupportReport.Object
+                    let replies = state?["liveRequests"] as? [SupportReport.Object] ?? []
+                    let samples = state?["recentSamples"] as? [SupportReport.Object] ?? []
+                    let latest = samples.last?["details"] as? SupportReport.Object
+                    if !timeline.contains("\"event\":\"clustering\"") || !timeline.contains("\"event\":\"nativeWindowReady\"")
+                        || !timeline.contains("\"event\":\"frameConfirmed\"") || !timeline.contains("\"event\":\"provisionalFailure\"")
+                        || replies.first?["answered"] as? Bool != true || latest?["nativeCount"] as? Int != 1
+                        || state?["request"] as? String == nil || latest?["request"] as? String != state?["request"] as? String
+                        || replies.first?["run"] as? String != samples.last?["run"] as? String {
+                        problems.append("support export did not correlate the native launch and live window")
+                    }
+                    if timeline.contains(coldFixture) || windows.contains(coldFixture) || timeline.contains(profile.name) {
+                        problems.append("private page or profile name reached the support trace")
+                    }
+                    #if DEBUG
+                    if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
+                        let name = direct ? "direct.zip" : "proxy.zip"
+                        try zip.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name), options: .atomic)
+                    }
+                    #endif
+                } catch { problems.append("support export failed") }
+                if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
+                return problems
             }
             let storesBefore = await ask(.safariStores)
             if restored, launch == 1 {

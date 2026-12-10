@@ -365,6 +365,14 @@ final class ProfileManager: ObservableObject {
         busyProfileIDs.insert(id)
         defer { busyProfileIDs.remove(id) }
 
+        let trace = SupportRun(root: repository.root, profile: id)
+        let tracing = ProfileProcess.isEnabled && !runsInProfileProcess
+        if tracing {
+            let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String).flatMap(Int.init) ?? 0
+            trace.record(.requested(build: build, window: openingWindow))
+        }
+        defer { if tracing && children[id] == nil { trace.record(.launchReturnedWithoutSession) } }
+
         // A process of this profile that an app before this one left running (it crashed or was
         // killed) quits by itself when its channel closes, and seals the profile's data as it goes:
         // a second process on the same home and website data would write under it. Waited for, as
@@ -380,10 +388,15 @@ final class ProfileManager: ObservableObject {
         let summary = try repository.summary(for: id)
         let key = try repository.profileKey(for: id)
         var stored = try repository.loadConfiguration(id, key: key)
+        if tracing {
+            trace.record(.configuration(proxy: stored.proxy?.kind, privateRelay: stored.checkPrivateRelayAtLaunch,
+                                        ephemeral: stored.ephemeral, startPage: stored.effectiveStartURL != nil))
+        }
         if !runsInProfileProcess, !stored.ephemeral {
             do {
                 try await resolveInterruptedWebData(for: id, key: key)
             } catch WebDataStoreVault.VaultError.uncertainRemoval {
+                if tracing { trace.record(.archiveConflict) }
                 log.notice("Archived WebKit data and remaining files differ for profile \(id.uuidString, privacy: .public)")
                 throw WebDataStoreVault.VaultError.uncertainRemoval
             }
@@ -411,6 +424,7 @@ final class ProfileManager: ObservableObject {
             do { try proxy.validate() } catch { throw LaunchError.invalidProxy(host: proxy.host) }
             let (probe, reportsNoUpstream) = launchProbe(startURL: stored.startURL)
             let diagnosis = await probe.run(proxy)
+            if tracing { trace.record(.proxyProbe(diagnosis.verdict)) }
             selectedGateway = diagnosis.gateway
             guard !isShuttingDown, !Task.isCancelled else { return }
 
@@ -422,6 +436,10 @@ final class ProfileManager: ObservableObject {
 
             var result = await lookUpProxyLocation(stored, gateway: selectedGateway, forPreflight: true)
             guard !isShuttingDown, !Task.isCancelled else { return }
+            if tracing {
+                trace.record(.proxyResponse(answered: result.answered, authenticationRequired: result.proxyRequiresCredentials,
+                                            locationKnown: result.location != nil))
+            }
             if result.proxyRequiresCredentials {
                 throw LaunchError.proxyNeedsCredentials(host: proxy.host)
             }
@@ -466,6 +484,7 @@ final class ProfileManager: ObservableObject {
             let resolved = strict || ProxyGateway.canSelect(for: proxy) ? await probe.resolve(proxy) : nil
             if let resolved, strict || resolved.hasGatewayPool {
                 let diagnosis = await resolved.run()
+                if tracing { trace.record(.proxyProbe(diagnosis.verdict)) }
                 selectedGateway = diagnosis.gateway
                 if !diagnosis.isWorking, diagnosis.verdict != .noUpstream || reportsNoUpstream {
                     if strict {
@@ -504,7 +523,7 @@ final class ProfileManager: ObservableObject {
                 }
             }
             guard !isShuttingDown else { return }
-            try await startInOwnProcess(id, summary: summary, stored: stored, forWarmUpOnly: !openingWindow, launchMeasurement: launchMeasurement, gateway: gateway)
+            try await startInOwnProcess(id, summary: summary, stored: stored, trace: trace, forWarmUpOnly: !openingWindow, launchMeasurement: launchMeasurement, gateway: gateway)
             return
         }
         // Refuse a proxy that cannot be applied before decrypting anything: the profile must not
@@ -647,7 +666,7 @@ final class ProfileManager: ObservableObject {
                 guard !isShuttingDown else { throw CancellationError() }
             }
             let readable = try await repository.resumeLocalSession(for: id) { saved in
-                guard restored == .archive, storeState.state == .present, self.keepsOpenTabs(stored, of: id),
+                guard restored == .archive, storeState.state == .present, BrowsingPreferences.current.keepsSession(for: stored),
                       let store = session.dataStore else { return }
                 try await LocalSessionCookies.resume(saved, in: store.httpCookieStore)
             }
@@ -677,12 +696,13 @@ final class ProfileManager: ObservableObject {
             Task { @MainActor in await self?.stopReportingErrors(id) }
         }
         // A profile in this process keeps its relay until it stops (`stop`).
-        session.startSavingTabs(createdAt: summary.createdAt, writer: OpenTabsAutosave(
+        session.startSavingTabs(writer: OpenTabsAutosave(
             write: { [repository] tabs in
                 if tabs.windows.isEmpty { try repository.removeOpenTabs(for: id) }
                 else { try repository.saveOpenTabs(tabs, for: id) }
             },
             failed: { [log] error in
+                SupportSample.record(.tabsWriteFailed(.init(error)))
                 log.error("The open tabs of \(id.uuidString, privacy: .public) could not be kept: \(error.logKind, privacy: .public)")
             }
         ))
@@ -755,7 +775,7 @@ final class ProfileManager: ObservableObject {
     /// so they have to be known before it exists; the child looks the proxy up again and a changed
     /// answer applies at its next launch. For a profile that does not follow its proxy, the user's
     /// own languages, as Safari uses them.
-    private func startInOwnProcess(_ id: UUID, summary: ProfileSummary, stored: ProfileConfiguration,
+    private func startInOwnProcess(_ id: UUID, summary: ProfileSummary, stored: ProfileConfiguration, trace: SupportRun,
                                    forWarmUpOnly: Bool = false, launchMeasurement: ProxyGeoLookup.Result? = nil, gateway: ProxyGateway? = nil) async throws {
         // LumenProfile, never the app's own executable: in a build with the network guard that one
         // carries the app's keychain, which every profile would then share (`ProfileExecutable`).
@@ -776,7 +796,9 @@ final class ProfileManager: ObservableObject {
         // the child builds its window — before the launch inside the child unseals the WebKit data.
         let key = try repository.profileKey(for: id)
         let grant = try repository.grant(for: id)
+        trace.record(.homePreparing)
         let preparation = try await safariHomeVault.prepareForLaunch(profileID: id, key: key)
+        trace.record(.homeReady)
         guard !isShuttingDown else {
             try await safariHomeVault.closeUnstartedHome(preparation, profileID: id, key: key)
             return
@@ -812,7 +834,7 @@ final class ProfileManager: ObservableObject {
                 menusInAppLanguage: stored.menusInAppLanguage,
                 cameraAllowed: cameraAllowed(),
                 systemCameraActive: systemCameraActive,
-                routes: LocalRelays.routes(for: stored.proxy, owner: id), gateway: gateway)
+                routes: LocalRelays.routes(for: stored.proxy, owner: id), gateway: gateway, trace: trace)
         } catch {
             try homeAccess[id]?.reclaimHome(in: repository.directory(for: id))
             try await safariHomeVault.closeUnstartedHome(preparation, profileID: id, key: key)
@@ -824,7 +846,9 @@ final class ProfileManager: ObservableObject {
         child.onEvent = { [weak self, weak child] event in
             guard let self, let child else { return }
             switch event {
+            case .support: break // Consumed by ProfileProcess before dispatch.
             case .error(let message):
+                trace.record(.profileReportedError, pid: child.processIdentifier)
                 self.onError?(message)
             case .requestProxyTiming:
                 guard self.children[id] === child else { break }
@@ -884,6 +908,7 @@ final class ProfileManager: ObservableObject {
             case .showSettings:
                 self.onShowSettings?()
             case .sealing:
+                trace.record(.sealing, pid: child.processIdentifier)
                 // Quitting on its own (⌘Q, its last window closed): encrypting until it exits. A
                 // stop asked for from here has taken the child out of `children` and keeps the
                 // profile busy itself, until after the exit.
@@ -896,9 +921,11 @@ final class ProfileManager: ObservableObject {
             case .proxyLocationFound:
                 self.proxyLocationUnknown.remove(id)
             case .cookiesRecovered(let report):
+                trace.record(.cookiesRestored(count: report.restored), pid: child.processIdentifier)
                 self.log.notice("Profile \(id.uuidString, privacy: .public)'s process put back \(report.restored) cookies its store had lost (\(report.cause.rawValue, privacy: .public)); notice shown: \(report.noticeShown, privacy: .public)")
                 self.onCookiesRecovered?(id, report)
             case .sealed(let report):
+                trace.record(.sealed(forced: report.forced, attempts: report.attempts, pagesClosed: report.pagesClosed), pid: child.processIdentifier)
                 self.log.notice("Profile \(id.uuidString, privacy: .public) sealed its data in \(Int(report.seconds), privacy: .public) s, attempts \(report.attempts, privacy: .public), forced \(report.forced, privacy: .public), pages closed \(report.pagesClosed, privacy: .public), archived \(Int(report.archivePasses ?? -1), privacy: .public) time(s), unchanged at \(Int(report.archivePassesSkipped ?? -1), privacy: .public) more attempt(s)")
                 self.onChildSealed?(id, report)
             case .menuWalk(let line):
@@ -1010,6 +1037,7 @@ final class ProfileManager: ObservableObject {
         if guardState == .ready, WebRTCGate.wantsRelay(policy: policy, proxy: proxy) {
             (udp, exit) = await Self.proxyUDP(proxy, userAgent: userAgent)
         }
+        child.support.record(.webRTCProbe(guardState: guardState, udp: udp), pid: child.processIdentifier)
         var decision = WebRTCGate.decide(policy: policy, proxy: proxy, ownProcess: true, guardState: guardState, udp: udp)
         var relay: WebRTCRelay?
         if decision == .relay {
@@ -1259,20 +1287,20 @@ final class ProfileManager: ObservableObject {
 
     // MARK: Open tabs (Settings → Startup → restore tabs)
 
-    /// A profile that keeps them — not an ephemeral one, nor one that keeps no history: what it
-    /// left open is as much a record of where it went as its history.
-    private func keepsOpenTabs(_ configuration: ProfileConfiguration, of id: UUID) -> Bool {
-        guard !configuration.ephemeral, configuration.historyEnabled,
-              let summary = try? repository.summary(for: id) else { return false }
-        return BrowsingPreferences.current.restoresSession(createdAt: summary.createdAt)
-    }
-
-    /// The tabs a start opens again, when the settings ask and the profile keeps them.
     private func restorableTabs(of id: UUID, _ configuration: ProfileConfiguration) -> OpenTabs? {
-        guard keepsOpenTabs(configuration, of: id) else { return nil }
+        guard BrowsingPreferences.current.keepsSession(for: configuration) else {
+            let reason: SupportEvent.TabDecision = configuration.ephemeral ? .temporary
+                : (!configuration.historyEnabled ? .historyDisabled : .disabled)
+            SupportSample.record(.tabsRead(decision: reason, windows: 0, tabs: 0))
+            return nil
+        }
         do {
-            return try repository.openTabs(for: id)
+            let tabs = try repository.openTabs(for: id)
+            SupportSample.record(.tabsRead(decision: tabs == nil ? .absent : .read,
+                                           windows: tabs?.windows.count ?? 0, tabs: tabs?.pageCount ?? 0))
+            return tabs
         } catch {
+            SupportSample.record(.tabsReadFailed(.init(error)))
             log.error("The open tabs of \(id.uuidString, privacy: .public) could not be read: \(error.logKind, privacy: .public)")
             return nil
         }
@@ -1667,6 +1695,22 @@ final class ProfileManager: ObservableObject {
     }
 
     /// The process a profile runs in, when it runs in one of its own.
+    /// All children share one deadline. A missing reply is evidence too, never a reason
+    /// to block export, open another window or request any page.
+    func sampleSupportWindows() async -> SupportRun.Capture {
+        let targets = children
+        var capture = SupportRun.Capture(targets: Set(targets.keys))
+        let replies = targets.mapValues { $0.requestWindowSample(capture.request) }
+        defer { for child in targets.values { child.finishWindowSample(capture.request) } }
+        let until = ContinuousClock.now.advanced(by: .seconds(2))
+        while !Task.isCancelled, ContinuousClock.now < until,
+              targets.contains(where: { $0.value.isRunning && replies[$0.key]?.row == nil }) {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        capture.answers = replies.compactMapValues { $0.row }
+        return capture
+    }
+
     func processIdentifier(of id: UUID) -> Int32? { children[id]?.processIdentifier }
 
     var onPlacement: ((UUID, UUID, ProjectWindow?) -> Void)?
@@ -1831,7 +1875,7 @@ final class ProfileManager: ObservableObject {
         // sealed: CFNetwork would write them later, after the archive was made.
         if !ephemeral, let store = session.dataStore {
             let sessionCookies = await store.httpCookieStore.allCookies().filter(\.isSessionOnly)
-            if !sessionCookies.isEmpty, keepsOpenTabs(session.configuration, of: id) {
+            if !sessionCookies.isEmpty, session.keepsTabs {
                 do {
                     try repository.saveSessionCookies(LocalSessionCookies.encode(sessionCookies), for: id)
                 } catch {

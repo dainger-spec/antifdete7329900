@@ -725,6 +725,11 @@ def sweep_image() -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+# Disconnect the first startup load before response headers. A subsequent
+# app retry after the short outage reaches exactly the same endpoint.
+STARTUP_OUTAGES = {}
+
+
 def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
     """Answers the (tunnelled or forwarded) HTTP request `request` for `path`."""
     accept_language = next((line.split(":", 1)[1].strip() for line in request.split("\r\n")[1:]
@@ -740,6 +745,18 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                             "cookie": header(request, "Cookie"), "userAgent": header(request, "User-Agent"),
                             "language": accept_language})
         served = list(SERVED)
+    if plain_path == "/lumen-startup-disconnect":
+        with SERVED_LOCK:
+            now = time.monotonic()
+            key = (target, query)
+            first = key not in STARTUP_OUTAGES
+            delay = {"late=1": 10.4, "timeout=1": 120}.get(query, 0)
+            outage_ends = STARTUP_OUTAGES.setdefault(key, now + (60.2 if query == "timeout=1" else delay + 0.6))
+        if query == "stay=1" or now < outage_ends:
+            if first and delay:
+                time.sleep(delay)
+            print(f"[selftest-proxy] dropped startup connection {via}", flush=True)
+            return
     if plain_path == "/pb-geo.json":
         params = {key: values[0] for key, values in parse_qs(query).items()}
         answer_json = json.loads(GEO_ANSWER)
@@ -1072,7 +1089,30 @@ def recv_exact(conn: socket.socket, n: int) -> bytes:
 SOCKS_AUTH = (b"pb-user2", b"pb-pass2")
 
 
-def handle_socks(conn: socket.socket, listener: int = 0, auth: bool = False) -> None:
+def relay_google_tls(conn: socket.socket, host: str, port: int, via: str) -> None:
+    try:
+        upstream = socket.create_connection((host, port), timeout=8)
+    except OSError:
+        conn.sendall(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
+        return
+    with upstream:
+        conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        note(via, "(live Google TLS tunnel)")
+        conn.settimeout(8)
+        peers = {conn: upstream, upstream: conn}
+        while peers:
+            readable, _, _ = select.select(list(peers), [], [], 30)
+            if not readable:
+                return
+            for source in readable:
+                data = source.recv(65536)
+                if data:
+                    peers[source].sendall(data)
+                else:
+                    peers.pop(source).shutdown(socket.SHUT_WR)
+
+
+def handle_socks(conn: socket.socket, listener: int = 0, auth: bool = False, live_google: bool = False) -> None:
     with conn:
         first = conn.recv(2)
         if not first:
@@ -1115,9 +1155,13 @@ def handle_socks(conn: socket.socket, listener: int = 0, auth: bool = False) -> 
         if cmd != 1:
             conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             return
-        conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         via = "socks5-auth" if auth else "socks5"
-        respond_with_page(conn, f"via={via} atyp={atyp} target={host}:{port} listener={listener}")
+        target = f"via={via} atyp={atyp} target={host}:{port} listener={listener}"
+        if live_google and port == 443 and host.lower() in {"www.google.com", "consent.google.com"}:
+            relay_google_tls(conn, host, port, target)
+            return
+        conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        respond_with_page(conn, target)
 
 
 RTC_SCRIPT = r"""
@@ -1492,6 +1536,7 @@ def main() -> None:
     parser.add_argument("--canary", type=int, default=None)
     parser.add_argument("--silent", type=int, default=None)
     parser.add_argument("--socks-udp", type=int, default=None)
+    parser.add_argument("--live-google", action="store_true", help="relay Google HTTPS in the native Safari startup check")
     parser.add_argument("--aia-tag", type=aia_tag, default="")
     args = parser.parse_args()
     make_certificates(args.aia_tag)
@@ -1519,7 +1564,7 @@ def main() -> None:
     if args.socks_udp:
         threading.Thread(target=serve, args=(args.socks_udp, functools.partial(handle_socks_udp, listener=args.socks_udp)),
                          daemon=True).start()
-    serve(args.socks, functools.partial(handle_socks, listener=args.socks))
+    serve(args.socks, functools.partial(handle_socks, listener=args.socks, live_google=args.live_google))
 
 
 if __name__ == "__main__":

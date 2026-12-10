@@ -7,10 +7,8 @@ import OSLog
 /// Settings → Diagnostics: a ZIP for support and a short report to paste into a message — what a
 /// support person asks first, without what is the user's own.
 ///
-/// In the ZIP: the short report (versions, macOS, this Mac's Safari and WebKit, the checks the app
-/// makes of itself), the state (settings, and the profiles by number: running or not, the kind of
-/// connection and what their settings are), the app's log of this run and, where the build can
-/// read the system's log, the last half hour of Lumen's own log subsystems.
+/// The ZIP adds the bounded per-launch journal, live window state, host and network facts,
+/// scoped logs and a manifest of partial or unavailable evidence. See SupportTrace and SupportReport.
 /// Never in it: a profile's name, tags or notes, a proxy's address or credentials, passwords,
 /// cookies, history, addresses visited, request or response bodies. The log keeps the user's data
 /// private as it is written (`privacy: .private`, checked by scripts/check_log_privacy.py), and
@@ -27,10 +25,14 @@ enum Diagnostics {
     /// What the report and the state are made from, gathered once.
     struct Snapshot {
         struct Profile {
+            var id: UUID
+            var pid: Int32?
             var number: Int
             var state: String
             var configuration: ProfileConfiguration?
         }
+        var browsing = BrowsingPreferences()
+        var root = AppEnvironment.vaultDirectory
         var profiles: [Profile] = []
         var proxies: [ProxyListEntry] = []
         var vault: String
@@ -45,11 +47,13 @@ enum Diagnostics {
     static func snapshot(model: AppModel) -> Snapshot {
         let vault = vaultState(model)
         var snapshot = Snapshot(vault: vault, updates: describe(model.updater?.state), networkGuard: describeGuard())
+        snapshot.root = model.repository?.root ?? AppEnvironment.vaultDirectory
         snapshot.profiles = model.profiles.enumerated().map { index, profile in
             let state = model.isBusy(profile.id) ? "starting or encrypting" : model.isRunning(profile.id) ? "running" : "stopped"
-            return Snapshot.Profile(number: index + 1, state: state, configuration: try? model.configuration(for: profile.id))
+            return Snapshot.Profile(id: profile.id, pid: model.manager?.processIdentifier(of: profile.id), number: index + 1, state: state, configuration: try? model.configuration(for: profile.id))
         }
         snapshot.proxies = model.proxyList?.entries ?? []
+        snapshot.browsing = model.settings.browsing
         snapshot.settings = settings(model.settings)
         return snapshot
     }
@@ -57,8 +61,9 @@ enum Diagnostics {
     /// The profiles of `repository` (the self-test's), none running.
     static func snapshot(repository: ProfileRepository) -> Snapshot {
         var snapshot = Snapshot(vault: "unlocked", updates: "not asked", networkGuard: describeGuard())
+        snapshot.root = repository.root
         snapshot.profiles = repository.list().enumerated().map { index, profile in
-            Snapshot.Profile(number: index + 1, state: "stopped", configuration: try? repository.loadConfiguration(profile.id))
+            Snapshot.Profile(id: profile.id, pid: nil, number: index + 1, state: "stopped", configuration: try? repository.loadConfiguration(profile.id))
         }
         return snapshot
     }
@@ -144,19 +149,31 @@ enum Diagnostics {
     static func state(_ snapshot: Snapshot, checks: [Check]) -> Data {
         let profiles: [[String: Any]] = snapshot.profiles.map { profile in
             var entry: [String: Any] = ["number": profile.number, "state": profile.state]
+            entry["pid"] = profile.pid
             guard let c = profile.configuration else {
                 entry["settings"] = "could not be read"
                 return entry
             }
+            entry["restoreTabsForProfile"] = snapshot.browsing.keepsSession(for: c)
             entry["connection"] = c.proxy.map { $0.kind.rawValue } ?? (c.checkPrivateRelayAtLaunch ? "privateRelay" : "direct")
             if let proxy = c.proxy {
                 let listed = snapshot.proxies.first { ProxyList.sameConnection($0.proxy, proxy) }
                 entry["proxyLastCheck"] = listed?.lastCheck.map { $0.isAlive ? "working" : "not working" } ?? "not checked"
+                if let check = listed?.lastCheck {
+                    entry["proxyCheckedAt"] = check.checkedAt.formatted(.iso8601)
+                    entry["proxyVerdict"] = check.diagnosis?.verdict.rawValue
+                    entry["proxyFailure"] = check.failure?.rawValue
+                    entry["proxyTimingMS"] = check.proxyTimingMilliseconds
+                    entry["proxyUDP"] = check.udp?.rawValue
+                }
                 entry["proxyHasCredentials"] = proxy.username != nil
             }
             entry["ephemeral"] = c.ephemeral
             entry["generation"] = c.deviceGeneration.id
-            entry["userAgent"] = c.userAgent == nil ? (c.safariVersion.map { "Safari \($0)" } ?? "this Mac's Safari") : "typed"
+            let version = c.safariVersion.map { value in
+                value.range(of: #"^[0-9]{1,4}(\.[0-9]{1,5}){0,4}$"#, options: .regularExpression) != nil ? "Safari \(value)" : "custom"
+            }
+            entry["userAgent"] = c.userAgent == nil ? (version ?? "this Mac's Safari") : "typed"
             entry["windowSize"] = describe(c.windowSize)
             entry["localRequests"] = c.localRequests.rawValue
             entry["timeZoneAndLanguage"] = c.effectiveLocaleSource.rawValue
@@ -184,9 +201,25 @@ enum Diagnostics {
     nonisolated private static let logReadLock = NSLock()
     nonisolated private static let logPredicate = #"subsystem == "PrivacyBrowser" OR subsystem == "PrivacyBrowser.NetworkGuard""#
 
-    /// A Mac can be configured to record private log arguments. Export only the template of a
-    /// message with a private or unclassified argument, even when the stored message includes it.
-    nonisolated static func logMessage(format: String, rendered: @autoclosure () -> String) -> String {
+    // Some old public messages include bundle paths or interpolated exception text.
+    // Strip the entire line if it contains an address, local path or credential. Keep
+    // system stack frames, but never export free-form exception reasons from OSLog.
+    nonisolated private static let sensitive = try! NSRegularExpression(pattern:
+        #"(?i)(?:/Users/|/private/|/var/folders/|/Volumes/|/home/|~/|[a-z][\w+.-]*://|\b(?:authorization|cookie|password|passwd|set-cookie|token)\s*[:=]|\b(?:lmd_|lms_|LM[KPN]-)\w+|\b[\w.+-]+@[\w.-]+\.[a-z]+|(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]))"#)
+
+    nonisolated static func logMessage(format: String, category: String = "", rendered: @autoclosure () -> String) -> String {
+        if category == "Exception", format.contains("):") || format.contains("in full:") {
+            return "(exception text withheld; see stack and profile timeline)"
+        }
+        let message = publicMessage(format: format, rendered: rendered())
+        guard sensitive.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)) == nil else {
+            return "(message with private data withheld)"
+        }
+        return message
+    }
+
+    /// Even on Macs configured to keep private arguments, only render explicitly public fields.
+    nonisolated private static func publicMessage(format: String, rendered: @autoclosure () -> String) -> String {
         guard !format.isEmpty else { return "(message unavailable)" }
         guard format.contains("%") else { return format }
         let conversions = format.replacingOccurrences(of: "%%", with: "")
@@ -208,8 +241,8 @@ enum Diagnostics {
             for entry in entries {
                 if Task.isCancelled { break }
                 guard let log = entry as? OSLogEntryLog else { continue }
-                let message = logMessage(format: log.formatString, rendered: log.composedMessage)
-                let line = "\(log.date.formatted(.iso8601)) \(level(log.level)) \(log.subsystem) [\(log.category)] \(message)"
+                let message = logMessage(format: log.formatString, category: log.category, rendered: log.composedMessage)
+                let line = "\(log.date.formatted(.iso8601)) pid=\(log.processIdentifier) \(level(log.level)) \(log.subsystem) [\(log.category)] \(message)"
                 if lines.count < limit {
                     lines.append(line)
                 } else {
@@ -219,62 +252,97 @@ enum Diagnostics {
             }
             return (lines[next...] + lines[..<next]).joined(separator: "\n") + "\n"
         } catch {
-            return "This process's log could not be read: \(error.localizedDescription)\n"
+            return "This process's log could not be read (code \((error as NSError).code))\n"
         }
     }
 
     /// The system log also serves Safari and other WebKit apps. Request only Lumen's events,
     /// then serialize the same selected message fields as the current-process log.
-    static func systemLog(minutes: Int) async -> String {
+    static func systemLog(minutes: Int, failures: Bool = false) async -> SupportReport.Payload {
+        let path = failures ? "logs/failures-6h.txt" : "logs/system-last-\(minutes)-minutes.txt"
         guard !AppEnvironment.isSandboxed else {
-            return "The App Sandbox allows the current process's log only. See this-run.txt.\n"
+            return .init(path, text: "System log unavailable in App Sandbox. See this-run.txt.\n", status: "sandbox")
         }
-        let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", logPredicate], timeout: 12)
+        let filter = failures ? "(\(logPredicate)) AND (messageType == error OR messageType == fault)" : logPredicate
+        let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", filter], timeout: 12)
         return await Task.detached(priority: .utility) {
             let lines = raw.split(separator: "\n").compactMap { line -> String? in
                 guard let record = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                       let subsystem = record["subsystem"] as? String, ["PrivacyBrowser", "PrivacyBrowser.NetworkGuard"].contains(subsystem),
                       let format = record["formatString"] as? String else { return nil }
-                let message = logMessage(format: format, rendered: record["eventMessage"] as? String ?? format)
+                let message = logMessage(format: format, category: record["category"] as? String ?? "", rendered: record["eventMessage"] as? String ?? format)
                 let time = record["timestamp"] as? String ?? ""
                 let category = record["category"] as? String ?? ""
-                return "\(time) \(subsystem) [\(category)] \(message)"
+                let pid = record["processID"] as? Int ?? 0
+                let level = record["messageType"] as? String ?? ""
+                return "\(time) pid=\(pid) \(level) \(subsystem) [\(category)] \(message)"
             }
-            var text = lines.isEmpty ? "No recent Lumen log entries available.\n" : lines.joined(separator: "\n") + "\n"
-            if raw.hasSuffix(truncatedOutput) { text += truncatedOutput }
-            return text
+            var text = lines.isEmpty ? "No readable matching Lumen log entries.\n" : lines.joined(separator: "\n") + "\n"
+            var status = lines.isEmpty ? "empty-or-unavailable" : "ok"
+            if raw.hasSuffix(truncatedOutput) { text += truncatedOutput; status = "partial-time-or-size-limit" }
+            if raw.contains("/usr/bin/log ended with") || raw.hasPrefix("/usr/bin/log did not start") { status = "command-failed" }
+            return SupportReport.Payload(path, text: text, status: status)
         }.value
     }
 
     /// `--check-safari-chrome` in a process of its own (it loads Safari's frameworks, which this
     /// one must not): the private pieces Safari's hosted window relies on, present or not.
-    static func safariChromeCheck() async -> String? {
-        // From the profile's executable, as a profile's process runs Safari's code: never with the
-        // app's own keychain (`ProfileExecutable`).
-        guard !AppEnvironment.isSandboxed, let executable = try? ProfileExecutable.url() else { return nil }
-        return await run(executable.path, ["--check-safari-chrome"], timeout: 12)
+    static func safariChromeCheck() async -> SupportReport.Payload {
+        let path = "safari-chrome.txt"
+        guard !AppEnvironment.isSandboxed, let executable = try? ProfileExecutable.url() else {
+            return .init(path, text: "No isolated helper available.\n", status: "unavailable")
+        }
+        let raw = await run(executable.path, ["--check-safari-chrome", "--support-capabilities"], timeout: 12)
+        // The helper also loads system frameworks. Discard their stderr, paths and free-form errors.
+        let lines = raw.split(separator: "\n").filter { line in
+            ["PRESENT ", "absent ", "MISSING ", "INCOMPATIBLE ", "CAPABILITY isolatedPageClustering=",
+             "SAFARI-CHROME OK", "SAFARI-CHROME MISSING"].contains(where: line.hasPrefix)
+        }
+        let passed = lines.contains { $0.hasPrefix("SAFARI-CHROME OK") }
+        let status = raw.hasSuffix(truncatedOutput) ? "partial-time-or-size-limit" : passed ? "ok" : "failed-or-incomplete"
+        return .init(path, text: lines.joined(separator: "\n") + "\n", status: status)
     }
 
     // MARK: The bundle
 
-    /// The ZIP, as saved: the report, the state, the logs.
-    static func bundle(_ snapshot: Snapshot, logMinutes: Int = 30) async throws -> Data {
+    static func bundle(_ snapshot: Snapshot, logMinutes: Int = 30, manager: ProfileManager? = nil) async throws -> Data {
+        let started = Date()
+        let screens = NSScreen.screens.map { ["width": Int($0.frame.width), "height": Int($0.frame.height),
+                                             "scalePercent": Int($0.backingScaleFactor * 100)] }
+        let root = snapshot.root
+        let pids = snapshot.profiles.compactMap(\.pid)
+        let numbers = Dictionary(uniqueKeysWithValues: snapshot.profiles.map { ($0.id, $0.number) })
         async let currentLog = beforeDeadline(.seconds(8)) { appLog() }
         async let recentLog = systemLog(minutes: logMinutes)
-        async let chromeCheck = safariChromeCheck()
-        let checks = await checks(snapshot)
-        let report = shortReport(checks: checks)
-        var entries = [
-            StoredZip.Entry(path: "report.txt", data: Data(report.utf8)),
-            StoredZip.Entry(path: "state.json", data: state(snapshot, checks: checks)),
-            StoredZip.Entry(path: "logs/this-run.txt", data: Data((await currentLog ?? "Current-process log timed out.\n").utf8)),
-            StoredZip.Entry(path: "logs/system-last-\(logMinutes)-minutes.txt", data: Data(await recentLog.utf8)),
+        async let failures = systemLog(minutes: 360, failures: true)
+        async let chrome = safariChromeCheck()
+        async let guardState = GuardDiagnosis.supportCounters()
+        async let checksTask = checks(snapshot)
+        let capture = await manager?.sampleSupportWindows() ?? SupportRun.Capture()
+        let history = await SupportRun.history(root: root)
+        async let frameworkSignals = SupportReport.frameworkFailures(history)
+        async let tabSignals = SupportReport.frameworkFailures(history, tabsOnly: true)
+        let checks = await checksTask
+        let current = await currentLog ?? "Current-process log timed out.\n"
+        let readable = !current.hasPrefix("Current-process log timed out") && !current.hasPrefix("The previous log read")
+            && !current.hasPrefix("This process's log could not")
+        let entries: [SupportReport.Payload] = [
+            .init("report.txt", text: shortReport(checks: checks)),
+            .init("state.json", state(snapshot, checks: checks)),
+            .init("README.txt", text: readme),
+            await chrome, try await guardState,
+            .init("logs/this-run.txt", text: current, status: readable ? "ok" : "unavailable"),
+            await frameworkSignals, await recentLog, await failures
         ]
-        if let chrome = await chromeCheck {
-            entries.append(StoredZip.Entry(path: "safari-chrome.txt", data: Data(chrome.utf8)))
-        }
-        entries.append(StoredZip.Entry(path: "README.txt", data: Data(readme.utf8)))
-        return try await Task.detached(priority: .utility) { [entries] in try StoredZip.archive(entries) }.value
+        let tabs = await tabSignals
+        return try await Task.detached(priority: .utility) {
+            var sections = try SupportReport.timeline(history, numbers: numbers, capture: capture, tabEvents: tabs.data)
+            sections.append(tabs)
+            sections.append(try SupportReport.system(root: root, screens: screens, processes: pids))
+            sections.append(try SupportReport.network())
+            sections.append(try SupportReport.crashes(history: history))
+            return try SupportReport.archive(sections + entries, started: started)
+        }.value
     }
 
     /// Some Apple APIs do not return promptly on cancellation. Let the report finish with the
@@ -305,10 +373,33 @@ enum Diagnostics {
     static let readme = """
     Lumen diagnostics, for support.
 
-    report.txt      the version, macOS, this Mac's Safari and WebKit, and the app's checks of itself
-    state.json      the settings, and the profiles by number: running or not, the kind of connection
-                    and what their settings are
-    logs/           Lumen's events for this run and recent events from its own log subsystems
+    Start with summary.txt and manifest.json. Missing data is unknown, never proof of success.
+    report.txt and state.json describe this Mac, app checks and numbered profiles at export.
+    tabsRead reports whether a local session existed and how many pages were read.
+    tabsAssembled counts native items before navigation. tabsStopped reports the final write.
+    A retained previous file means no replacement was requested. It may be absent.
+    state/launches.json groups observations by run. Match the run, profile number, PID and
+    elapsed milliseconds in logs/profile-timeline.jsonl. A locked or removed profile can have
+    no number. The journal covers up to 48 hours, less under load. Older builds have no trace.
+    state/windows.json includes recent native window samples. A missing reply can mean a busy,
+    exiting or unresponsive process. Samples describe layout and loading, never screen pixels.
+    Identical repeated WebKit refusals are sampled at five-second intervals.
+    A submitted request can still fail. A commit is a document in history. frameConfirmed is a
+    document readiness and animation frame signal, not a guarantee of visible content.
+    safari-chrome.txt checks compatibility in a temporary home. Its clustering capability can
+    differ from a profile's policy. See the clustering event for overrides actually installed.
+    state/system.json and state/network.json describe resources, displays and network settings
+    at export. Cached proxy checks in state.json can predate the launch. Check proxyProbe,
+    provisionalFailure, webRTCProbe and webRTCDecision in the timeline. UDP alone does not
+    prove a WebRTC connection. state/network-guard.json contains aggregate filter counters.
+    state/crashes.json contains selected fields of matching LumenProfile crash reports only.
+    logs/tab-events-30m.jsonl records Safari tab count mismatches and WebKit page closures.
+    A page can close normally. Check the same run and time in the timeline.
+    logs/framework-signals-30m.jsonl contains only timestamps, categories and known error
+    signals from Safari, WebKit and network subsystems in matching profile processes.
+    These can also occur in successful sessions. Apple message bodies are excluded.
+    logs/ also contains Lumen's current log and recent system entries from its own subsystems.
+    Manifest statuses and byte counts describe each payload. Logs may be limited by macOS.
 
     Not in it: profiles' names, tags and notes, proxies' addresses and credentials, passwords,
     cookies, history, addresses visited, request and response bodies. In the logs, what is the

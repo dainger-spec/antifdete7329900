@@ -40,6 +40,7 @@ public struct OpenTabs: Codable, Equatable, Sendable {
 
     var format = 1
     public private(set) var windows: [Window]
+    public var pageCount: Int { windows.reduce(0) { $0 + $1.tabs.count } }
     public var savedAt: Date
 
     /// Filter before allocating space, so empty windows and internal pages

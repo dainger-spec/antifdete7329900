@@ -43,6 +43,21 @@ final class ProfileProcess {
     }
 
     let profileID: UUID
+    let support: SupportRun
+    final class WindowReply { var row: SupportRun.Row? }
+    private var pendingWindowReplies: [UUID: WindowReply] = [:]
+
+    func finishWindowSample(_ request: UUID) { pendingWindowReplies[request] = nil }
+
+    /// Never wait for space in a stalled child's command pipe just to collect a report.
+    func requestWindowSample(_ request: UUID) -> WindowReply {
+        let reply = WindowReply()
+        guard let commands else { return reply }
+        pendingWindowReplies[request] = reply
+        var item = pollfd(fd: commands.fileDescriptor, events: Int16(POLLOUT), revents: 0)
+        if poll(&item, 1, 0) == 1, item.revents & Int16(POLLOUT) != 0 { send(.supportWindows(request)) }
+        return reply
+    }
     /// Running only for a warm-up, without a window, until asked for one (an update's confirmation
     /// lists what a quit would stop).
     private(set) var isForWarmUpOnly: Bool
@@ -61,7 +76,8 @@ final class ProfileProcess {
     /// How the process ended, once it has: its exit status, or the signal that ended it (5, a trap).
     var terminationStatus: Int32? { process.isRunning ? nil : process.terminationStatus }
 
-    private init(profileID: UUID, isForWarmUpOnly: Bool, process: Process) {
+    private init(profileID: UUID, isForWarmUpOnly: Bool, process: Process, support: SupportRun) {
+        self.support = support
         self.profileID = profileID
         self.isForWarmUpOnly = isForWarmUpOnly
         self.process = process
@@ -75,6 +91,9 @@ final class ProfileProcess {
     /// Asks the profile to do something. Nothing happens if it has already gone.
     func send(_ command: ProfileCommand) {
         guard let commands, process.isRunning, let data = ProfileChannel.encode(command) else { return }
+        if case .webRTC(let decision) = command {
+            support.record(.webRTCDecision(relay: decision.relay != nil, silent: decision.silent == true, refusal: decision.refusal), pid: processIdentifier)
+        }
         switch command {
         // A scenario's run, a recording and a WebDriver session have a window the person sees.
         case .activate, .openWindow, .openURL, .showLibrary, .showPasswords, .runScenario, .startRecording, .webDriver:
@@ -108,7 +127,8 @@ final class ProfileProcess {
                       menusInAppLanguage: Bool = false,
                       cameraAllowed: Bool = true,
                       systemCameraActive: Bool = false,
-                      routes: [String: ProxyRoutes.Route] = [:], gateway: ProxyGateway? = nil) throws -> ProfileProcess {
+                      routes: [String: ProxyRoutes.Route] = [:], gateway: ProxyGateway? = nil, trace: SupportRun? = nil) throws -> ProfileProcess {
+        let support = trace ?? SupportRun(root: vaultRoot, profile: profileID)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
 
         let process = Process()
@@ -146,6 +166,8 @@ final class ProfileProcess {
         var routesRecord = try ProxyRoutes.encodeRecord(routes, gateway: gateway)
         defer { ProxyRoutes.erase(&routesRecord) }
         try process.run()
+        let pid = process.processIdentifier
+        support.record(.childStarted, pid: pid)
 
         // The profile's grant first: its key and its entry in the index, not the vault's master
         // key (`ProfileGrant`). Written after the fork so that it exists only in the two
@@ -154,7 +176,7 @@ final class ProfileProcess {
         try? keyPipe.fileHandleForWriting.write(contentsOf: record)
         try? keyPipe.fileHandleForWriting.write(contentsOf: routesRecord)
 
-        let child = ProfileProcess(profileID: profileID, isForWarmUpOnly: forWarmUpOnly, process: process)
+        let child = ProfileProcess(profileID: profileID, isForWarmUpOnly: forWarmUpOnly, process: process, support: support)
         // The same pipe carries the commands after the grant; it stays open until the child exits.
         child.commands = keyPipe.fileHandleForWriting
         let events = eventPipe.fileHandleForReading
@@ -166,14 +188,21 @@ final class ProfileProcess {
                 FileHandle.standardError.write(Data((line + "\n").utf8))
                 return
             }
+            if case .support(let sample) = event {
+                let row = support.receive(sample, pid: pid)
+                if case .windows(let request?, _, _, _) = sample.event {
+                    child?.pendingWindowReplies[request]?.row = row
+                }
+                return
+            }
             child?.onEvent?(event)
         }
         // Called on one of Foundation's queues, not the main one. It holds the object until its
         // exit has been handled, and is then let go with everything else that held it (`didExit`).
-        let pid = process.processIdentifier
         process.terminationHandler = { finished in
             let status = finished.terminationStatus
             let signaled = finished.terminationReason == .uncaughtSignal
+            support.record(.exited(status: status, signal: signaled), pid: pid)
             // Every end of a profile's process in the log, however it ended and whoever notices it
             // after this: an exit nothing else wrote down (the owner's Mac, 2026-10-30) is then
             // still in the log, with its pid.
@@ -263,6 +292,13 @@ final class ProfileProcess {
                                  systemCameraActive: Bool = false) throws -> [String: String] {
         var environment = parent.filter { inheritedEnvironment.contains($0.key) }
         #if DEBUG
+        if vaultRoot.lastPathComponent.hasPrefix("pb-address-bar-") {
+            environment["LUMEN_TEST_TOPIC_AVAILABLE"] = parent["LUMEN_TEST_TOPIC_AVAILABLE"]
+        }
+        if vaultRoot.lastPathComponent.hasPrefix("pb-address-bar-") || parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
+            environment["LUMEN_TEST_TAB_CLUSTERING"] = parent["LUMEN_TEST_TAB_CLUSTERING"]
+            environment["LUMEN_TEST_NATIVE_TAB_SORT"] = parent["LUMEN_TEST_NATIVE_TAB_SORT"]
+        }
         if parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
             environment["LUMEN_WATCH_FIRST_TABS"] = "1"
             environment["LUMEN_TEST_NATIVE_PREVIEWS"] = parent["LUMEN_TEST_NATIVE_PREVIEWS"]

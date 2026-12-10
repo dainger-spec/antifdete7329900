@@ -496,7 +496,10 @@ enum ProfileNetworkGuard {
                 // In Safari's window the profile's downloads are taken at WebKit's own interface
                 // (`HostedDownloads`): a navigation delegate of Safari's hands them over, and a
                 // download Safari gives a delegate of its own gets the profile's.
-                if let given, setter == "setNavigationDelegate:" { HostedDownloads.cover(navigationDelegate: given) }
+                if let given, setter == "setNavigationDelegate:" {
+                    HostedDownloads.cover(navigationDelegate: given)
+                    SafariTabs.observeStartupFailure(on: given)
+                }
                 if let given, setter == "setDelegate:" { delegate = HostedDownloads.delegate(inPlaceOf: given) }
                 if let delegate { answerChallenges(of: delegate, question, takesSubject: takesSubject, policy) }
                 original(receiver, selector, delegate)
@@ -964,6 +967,7 @@ enum ProfileNetworkGuard {
         let profiles = vault + "/profiles"
         let own = profiles + "/" + profileID.uuidString
         let pattern = "^" + regexEscaped(profiles) + "/[^/]+/"
+        rules.append("(deny file-read* file-write* (subpath \"\(vault)/Support.noindex\"))")
         for name in ["account.json", "account-session.bin", "account-key.bin"] {
             rules.append("(deny file-read* file-write* (literal \"\(vault)/\(name)\"))")
         }

@@ -29,12 +29,9 @@ struct BrowsingPreferences: Codable, Equatable {
     /// A profile opens again with the tabs it left open (Settings → Startup); not an ephemeral one,
     /// nor one that keeps no history.
     var restoreTabs = true
-    /// On upgrade, profiles created under the previous default keep their old behaviour.
-    /// Choosing the switch explicitly applies that choice to every profile.
-    var restoreTabsFrom: Date?
 
-    func restoresSession(createdAt: Date) -> Bool {
-        restoreTabs && (restoreTabsFrom.map { createdAt >= $0 } ?? true)
+    func keepsSession(for configuration: ProfileConfiguration) -> Bool {
+        restoreTabs && !configuration.ephemeral && configuration.historyEnabled
     }
 
     static let zoomChoices: [Double] = [0.75, 0.85, 0.9, 1, 1.1, 1.15, 1.25, 1.5, 1.75, 2]
@@ -146,7 +143,6 @@ final class AppSettings: ObservableObject {
         didSet {
             guard browsing != oldValue else { return }
             if browsing.restoreTabs != oldValue.restoreTabs {
-                browsing.restoreTabsFrom = nil
                 defaults.set(browsing.restoreTabs, forKey: Key.tabRestoration)
             }
             store(browsing)
@@ -185,17 +181,16 @@ final class AppSettings: ObservableObject {
         if let initials = defaults.object(forKey: Key.dockInitials) as? Int, (0...3).contains(initials) {
             browsing.dockInitials = initials
         }
-        if let since = defaults.object(forKey: Key.tabRestoration) as? Date {
-            browsing.restoreTabsFrom = since
-        } else if let choice = defaults.object(forKey: Key.tabRestoration) as? Bool {
+        // 0.1.34–48 stored a date for an ON switch scoped to new profiles.
+        // Normalize it once so every eligible profile follows the visible switch,
+        // including when the user goes back to a build that understands dates.
+        let stored = defaults.object(forKey: Key.tabRestoration)
+        if let choice = stored as? Bool {
             browsing.restoreTabs = choice
-        } else if defaults.bool(forKey: Key.legacyRestoreTabs) {
-            defaults.set(true, forKey: Key.tabRestoration)
         } else {
-            // Profile creation dates are stored to the second in the vault.
-            let since = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
-            browsing.restoreTabsFrom = since
-            defaults.set(since, forKey: Key.tabRestoration)
+            let legacy = defaults.object(forKey: Key.legacyRestoreTabs) as? Bool
+            browsing.restoreTabs = stored is Date || (legacy ?? true)
+            defaults.set(browsing.restoreTabs, forKey: Key.tabRestoration)
         }
         self.browsing = browsing
         BrowsingPreferences.current = browsing
