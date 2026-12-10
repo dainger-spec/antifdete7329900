@@ -1,0 +1,68 @@
+--- a/Sources/PrivacyBrowser/App/AddressBarCheck.swift
++++ b/Sources/PrivacyBrowser/App/AddressBarCheck.swift
+@@ -31,2 +31,46 @@
+
++    #if DEBUG
++    /// Test either the device input to Safari's decision or the decision itself.
++    /// Both fixtures run before the normal host policy in a disposable child.
++    static func simulateAvailableTabClusteringIfRequested() {
++        let env = ProcessInfo.processInfo.environment
++        let forceDecision = env["LUMEN_TEST_TAB_CLUSTERING"] == "1"
++        let device = env["LUMEN_TEST_TOPIC_AVAILABLE"]
++        guard forceDecision || device != nil else { return }
++        guard device == nil || (!forceDecision && (device == "0" || device == "1")) else {
++            NSLog("ADDRESS-BAR FAIL conflicting or invalid Safari fixtures")
++            exit(1)
++        }
++        typealias Capability = (receiver: AnyClass, owner: AnyClass, method: Method, types: UnsafePointer<CChar>)
++        func capability(_ name: String, _ key: String) -> Capability {
++            guard let cls = NSClassFromString(name), let owner = object_getClass(cls),
++                  let method = class_getClassMethod(cls, NSSelectorFromString(key)),
++                  let types = method_getTypeEncoding(method),
++                  String(cString: types).filter({ !$0.isNumber }) == "B@:" else {
++                NSLog("ADDRESS-BAR FAIL missing Safari capability for fixture %@", key)
++                exit(1)
++            }
++            return (cls, owner, method, types)
++        }
++        let decision = capability("WBSSharedFeatureAvailability", "isPageClusteringEnabled")
++        let target = forceDecision ? decision : capability("WBSTopicGenerator", "isTopicGeneratorAvailable")
++        let enabled = forceDecision || device == "1"
++        let available: @convention(block) (AnyObject) -> Bool = { _ in enabled }
++        class_replaceMethod(target.owner, method_getName(target.method), imp_implementationWithBlock(available), target.types)
++        if forceDecision {
++            NSLog("ADDRESS-BAR fixture enabled Safari page clustering before host setup")
++        } else {
++            // Leave Safari's decision untouched and verify that this OS exercised the requested branch.
++            typealias Read = @convention(c) (AnyObject, Selector) -> Bool
++            let read = unsafeBitCast(method_getImplementation(decision.method), to: Read.self)
++            let actual = read(decision.receiver, method_getName(decision.method))
++            NSLog("ADDRESS-BAR fixture topic=%d nativeGrouping=%d", enabled ? 1 : 0, actual ? 1 : 0)
++            guard actual == enabled else {
++                NSLog("ADDRESS-BAR FAIL Safari did not select the requested grouping branch")
++                exit(1)
++            }
++        }
++    }
++    #endif
++
+     private final class Seen {
+--- a/Sources/PrivacyBrowser/Browser/ProfileProcess.swift
++++ b/Sources/PrivacyBrowser/Browser/ProfileProcess.swift
+@@ -264,2 +264,3 @@
+         var environment = parent.filter { inheritedEnvironment.contains($0.key) }
++        environment["LUMEN_TEST_TOPIC_AVAILABLE"] = parent["LUMEN_TEST_TOPIC_AVAILABLE"]
+         #if DEBUG
+--- a/Sources/PrivacyBrowser/Browser/SafariChromeHost.swift
++++ b/Sources/PrivacyBrowser/Browser/SafariChromeHost.swift
+@@ -103,2 +103,3 @@
+         }
++        AddressBarCheck.simulateAvailableTabClusteringIfRequested()
+         guard SafariChrome.installApplication() else {
+--- a/Sources/PrivacyBrowser/Browser/WindowProbe.swift
++++ b/Sources/PrivacyBrowser/Browser/WindowProbe.swift
+@@ -654,2 +654,4 @@
+             look.action = "Google at startup"
++            let visible = NSApp.windows.filter { $0.isVisible && SafariChromeHost.isBrowserWindow($0) }
++            NSLog("CONTROL windows=%d selected=%d", visible.count, visible.filter { SafariTabs.selectedItem(in:$0) != nil }.count)
+             look.detail = "the initial Safari page did not render"

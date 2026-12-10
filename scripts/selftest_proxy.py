@@ -751,10 +751,18 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
             key = (target, query)
             first = key not in STARTUP_OUTAGES
             delay = {"late=1": 10.4, "timeout=1": 120}.get(query, 0)
-            outage_ends = STARTUP_OUTAGES.setdefault(key, now + (60.2 if query == "timeout=1" else delay + 0.6))
+            # For a delayed disconnect the outage starts when we actually drop
+            # the socket. On a busy runner sleep can overshoot by more than the
+            # retry interval, letting WebKit reconnect before the app sees a failure.
+            # A silent socket is different: the client times out while we still sleep.
+            end = now + 60.2 if query == "timeout=1" else float("inf") if delay else now + 0.6
+            outage_ends = STARTUP_OUTAGES.setdefault(key, end)
         if query == "stay=1" or now < outage_ends:
             if first and delay:
                 time.sleep(delay)
+                if query == "late=1":
+                    with SERVED_LOCK:
+                        STARTUP_OUTAGES[key] = time.monotonic() + 0.6
             print(f"[selftest-proxy] dropped startup connection {via}", flush=True)
             return
     if plain_path == "/pb-geo.json":

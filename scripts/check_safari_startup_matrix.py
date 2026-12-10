@@ -133,11 +133,26 @@ def main():
             finally:
                 terminate(proxy)
 
-        if int(version.split(".")[0]) >= 27:
+        # Safari 27.2 on macOS 26 ships without the entire grouping feature.
+        # A missing probe or a partially changed API must still fail the test.
+        capability = (out / "compatibility.log").read_text(errors="replace").splitlines()
+        grouping = ("-[BrowserWindowController _setUpClusterManagerIfNeeded]",
+                    "-[AppController isAutoTabClusteringEnabled]",
+                    "+[WBSSharedFeatureAvailability isPageClusteringEnabled]",
+                    "-[BrowserWindowController _sortTabViewItemsIfNeeded]")
+        absent = all(any(line.startswith("absent ") and line.endswith(key) for line in capability)
+                     for key in grouping)
+        if not absent:
             run("device-decisions", check, ["PASS topic=0 to 0", "PASS topic=1 to 1"])
             run("device-change", check + ["--transition"], ["PASS topic=0 to 1", "PASS topic=1 to 0"])
+            # Keep Safari's own sorter active. Its policy alone must preserve the
+            # page on first launch, through search, and after a dropped connection.
+            run("native-sorter", ["bash", HERE / "address_bar_check.sh", debug, out / "sorter", "google"],
+                ["PASS cold tab, direct", "PASS cold tab, proxied"], timeout=900,
+                PB_ADDRESS_BAR_PORT=str(ports()), PB_ADDRESS_BAR_SOCKS="1", COLD_TAB_ONLY="1",
+                LUMEN_TEST_TAB_CLUSTERING="1", LUMEN_TEST_NATIVE_TAB_SORT="1")
         else:
-            note("Safari predates the Safari 27 device fixture. Native checks still required.")
+            note("Not applicable: Safari reports all four grouping methods absent. Native startup checks still required.")
         for case in ("switch", "multiple", "slow-front"):
             run("restore-" + case, [sys.executable, HERE / "check_tab_restore.py", debug, "--case", case,
                 "--count", "12", "--selected", "4"], timeout=360)

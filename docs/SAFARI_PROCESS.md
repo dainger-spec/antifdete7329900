@@ -769,7 +769,25 @@ opens the default page twice per profile. It checks the real foreground page, st
 selection, DOM, a small in-memory WebKit image for nonuniform pixels, and the support
 ZIP while the window is open. No pixels are saved. Only the explicit Google startup
 test samples pixels. The check never disables the normal protections. The experiment
-with the old configuration used a separate local build.
+with the old configuration used a separate local build. On macOS 27.0 the same
+experiment recorded the tab disappearing, an address refusal and the notice, then a
+confirmed frame with the fix in the same profile. The sheet text was independently
+read only on macOS 27.2.1.
+
+For a control against the actual 0.1.48 sources, use a checkout containing commit
+`63b704f6658c6c322fbbb2cf1a12223ee8f88d74` and a Mac that supports both decisions.
+
+```sh
+python3 scripts/check_safari_048_control.py build/grouping/Lumen.app
+```
+
+The script builds an isolated copy of that commit with a test input and a window
+counter. It leaves the old window creation, grouping policy and recovery code intact.
+The control must load Google twice with grouping unavailable. With grouping available,
+both old launches must show a native window without a selected tab and fail to render.
+A network failure alone cannot satisfy that assertion. The current app must then render
+on all four launches. The check looks again after the old attachment timeout to catch
+late loss or extra windows. It never runs the old code against real profiles.
 
 #### Running the same checks on different Macs
 
@@ -785,9 +803,11 @@ python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native --se
 The matrix verifies local bundle signatures, records the executable hashes, Mac model,
 OS build and Safari version, and checks native startup directly and through a local
 SOCKS5 relay to Google. The debug runs also inspect the live support archive and the
-previous child's seal and exit. On Safari 27 the check varies the simulated topic
+previous child's seal and exit. Where grouping exists, the check varies the simulated topic
 answer in both directions across reopening the same profile. This exercises a change
-in eligibility without claiming to migrate a Mac account. The other checks use local
+in eligibility without claiming to migrate a Mac account. Safari 27.2 on macOS 26
+can lack all four grouping methods. Only an explicit absence of all four exempts the
+simulation. Native startup and restoration still run. The other checks use local
 fixtures for typing, navigation refusal, an unresponsive server, switching tabs,
 multiple windows and slow restoration. Review each failure in the private output
 folder. The separate optional `--search` sends the fixed query “swift language” to
