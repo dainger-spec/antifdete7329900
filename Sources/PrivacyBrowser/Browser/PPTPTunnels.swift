@@ -274,7 +274,8 @@ private final class PPTPChild {
             throw PPTPTunnels.Failure.request
         }
         let sandbox = "/usr/bin/sandbox-exec"
-        var argv = [sandbox, "-p", OpenVPNTunnel.confinement, executable.path, "--pptp"].map { strdup($0) } + [nil]
+        let arguments = [sandbox, "-p", OpenVPNTunnel.confinement, executable.path(percentEncoded: false), "--pptp"]
+        var argv = arguments.map { strdup($0) } + [nil]
         var envp = [strdup("LANG=C"), nil]
         defer { for item in argv + envp { free(item) } }
         var pid: pid_t = 0
