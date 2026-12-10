@@ -1,0 +1,3 @@
+• More reliable Safari profiles. Fixed a first-launch issue that could leave a profile window blank, improved address-bar navigation, and fixed saved-tab restoration for existing profiles.
+• OpenVPN for virtual machines. Select an imported OpenVPN connection as the VM’s network exit so its traffic goes through that connection.
+• PPTP support. Add a PPTP connection for a compatible VPN server and use it as the network exit for a browser profile or virtual machine.
