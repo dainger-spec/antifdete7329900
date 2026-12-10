@@ -30,6 +30,12 @@ enum SupportEvent: Codable, Sendable {
     case addressSubmitted(window: Int, selected: Bool, page: Bool)
     case addressStarted, addressRecovery, addressRefused
     case exception(kind: ExceptionKind, hint: ExceptionHint, frames: [Frame])
+    // Several unrelated failures share the same translated sheet. Record the
+    // requesting branch separately from presentation (a sheet may already be up).
+    enum NoticeOrigin: String, Codable, Sendable {
+        case addressNavigation, inspector, menuException, keyException, clickException, otherException
+    }
+    case unavailableRequested(origin: NoticeOrigin)
     case noticeShown, noticeSuppressed
     case launchFailed(Failure), profileReportedError
     case webRTCProbe(guardState: NetworkGuardState, udp: ProxyUDPSupport)
@@ -152,7 +158,7 @@ enum SupportEvent: Codable, Sendable {
 
     var isIncident: Bool {
         switch self {
-        case .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .noticeShown, .addressRefused,
+        case .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
              .launchFailed, .profileReportedError, .provisionalFailure, .loadStopped, .deadline, .recoveryRefused,
              .homeBusy, .archiveConflict, .launchReturnedWithoutSession, .frameCheckFailed: return true
         case .submitted(_, let accepted, _): return !accepted

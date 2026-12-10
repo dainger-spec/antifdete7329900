@@ -96,7 +96,11 @@ enum SupportReport {
                 session[name] = event[name]
             case .childStarted: session["childPID"] = row.pid
             case .nativeWindowReady, .ownWindowReady, .readyWithoutWindow: session["windowStage"] = name
-            case .opening, .attachment, .submitted, .loading, .committed, .frameConfirmed, .deadline, .recoveryRefused,
+            case .unavailableRequested(let origin): session["lastUnavailableOrigin"] = origin.rawValue
+            case .attachment:
+                if session["firstAttachment"] == nil { session["firstAttachment"] = event[name] }
+                session["lastOpeningObservation"] = name
+            case .opening, .submitted, .loading, .committed, .frameConfirmed, .deadline, .recoveryRefused,
                  .loadStopped, .changedTab, .superseded, .retry: session["lastOpeningObservation"] = name
             case .windows(let request, _, _, _):
                 if request == capture.request, capture.answers[row.profile] != nil { currentSamples.append(item) }
@@ -133,7 +137,9 @@ enum SupportReport {
             let stage = session["windowStage"] as? String ?? "window stage unknown"
             let page = session["lastOpeningObservation"] as? String ?? "no opening observation"
             let incident = session["lastIncident"] as? String ?? "none recorded"
-            return "Profile \(profile)  \(id.uuidString)  \(stage)  \(page)  last flagged event = \(incident)"
+            let first = session["firstObserved"] as? String ?? "?"
+            let origin = (session["lastUnavailableOrigin"] as? String).map { "  last unavailable request = " + $0 } ?? ""
+            return "\(first)  Profile \(profile)  \(id.uuidString)  \(stage)  \(page)  last flagged event = \(incident)\(origin)"
         }.joined(separator: "\n")
         let losses = tabEvents.split(separator: 10).compactMap { line -> String? in
             guard let item = try? JSONSerialization.jsonObject(with: Data(line)) as? Object,
@@ -144,17 +150,17 @@ enum SupportReport {
             return "\(at)  profile \(profile)  run \(id.uuidString)  Safari lost the selected tab (tab count \(previous) to 0)."
         }
         let alerts = losses.isEmpty ? "" : """
-        Safari reported an empty tab strip with the selection missing. Compare with the launch timeline.
+        Safari reported a missing selection and an empty tab strip in the runs below. Later launches may have recovered.
         Check logs/tab-events-30m.jsonl for nearby WebKit page closures. A closure alone can be normal.
         \(losses.suffix(12).reversed().joined(separator: "\n"))
 
 
         """
         let header = """
-        \(alerts)Recent launches, newest first
+        Recent launches, newest first (time of first recorded event)
         \(latest)
 
-        Recent observations worth inspecting, newest first (up to 50). A retry, cancellation,
+        \(alerts)Recent observations worth inspecting, newest first (up to 50). A retry, cancellation,
         closed window or an interrupted launch can be intentional. These are clues, not diagnoses.
         Match run and elapsedMS in logs/profile-timeline.jsonl. Check state/launches.json for
         the subsequent result, and state/windows.json for a live reply or a missing sample.

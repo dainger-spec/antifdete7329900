@@ -5525,10 +5525,13 @@ final class SelfTest {
             NSURLErrorFailingURLStringErrorKey: "https://\(run).example/private",
             NSLocalizedDescriptionKey: run, NSUnderlyingErrorKey: NSError(domain: run, code: 22)])
         trace.record(.provisionalFailure(window: 7, matched: true, error: .init(networkError)), pid: 4242)
+        trace.record(.attachment(window: 7, selected: false, tabs: nil, profilePage: false), pid: 4242)
+        trace.record(.attachment(window: 7, selected: true, tabs: 1, profilePage: true), pid: 4242)
+        trace.record(.unavailableRequested(origin: .addressNavigation), pid: 4242)
         trace.record(.noticeShown, pid: 4242)
         trace.record(.exited(status: 9, signal: true), pid: 4242)
         let history = await SupportRun.history(root: repository.root)
-        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 5)
+        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 8)
         let journal = SupportRun.directory(repository.root).appendingPathComponent("recent.jsonl")
         let file = try FileHandle(forWritingTo: journal)
         _ = try file.seekToEnd()
@@ -5556,6 +5559,14 @@ final class SelfTest {
         check("diagnostics: incident, exit signal, run, profile number and numeric network failure survive export",
               timeline.contains(trace.id.uuidString) && timeline.contains("-1001") && timeline.contains("\"signal\":true")
                 && !timeline.contains(profile.id.uuidString) && summary.contains("noticeShown"))
+        let launchState = try JSONSerialization.jsonObject(with: files["state/launches.json"] ?? Data()) as? SupportReport.Object
+        let launches = launchState?["launches"] as? [SupportReport.Object]
+        let launch = launches?.first { $0["run"] as? String == trace.id.uuidString }
+        let first = launch?["firstAttachment"] as? SupportReport.Object
+        check("diagnostics: preserve the first missing selection and the source of the shared Safari notice",
+              first?["selected"] as? Bool == false && first?["tabs"] == nil
+                && launch?["lastUnavailableOrigin"] as? String == "addressNavigation"
+                && summary.contains("last unavailable request = addressNavigation"))
         let future = await SupportRun.history(root: repository.root, now: Date().addingTimeInterval(SupportRun.horizon + 60))
         check("diagnostics: expired events are not exported", future.rows.isEmpty)
         try await supportJournalChecks(history, marker: run)

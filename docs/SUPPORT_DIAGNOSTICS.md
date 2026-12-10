@@ -1,15 +1,16 @@
 # Reading a Lumen support ZIP
 
 In Settings → Diagnostics choose **Collect diagnostics**. When possible collect while the
-affected window is still open. If the user already closed it, collect before trying more
-launches. Ask for the approximate local time of the incident. There is no upload in this
+affected window is still open, ideally within 30 minutes of the incident. If the user
+already closed it, collect before trying more launches. Ask for the approximate local time of the incident. There is no upload in this
 flow. Treat the ZIP as private and share it only with the intended support team.
 
 ## Find the launch
 
-1. Open `summary.txt`. A confirmed loss of the selected tab appears at the top when
-   macOS supplies the corresponding event. Match the time and the launch identifier. Timestamps in the timeline
-   are UTC. Unified log lines carry their own offsets. The profile number is the position
+1. Open `summary.txt`. Read the newest launch first. Losses of the selected tab appear
+   below the launches when macOS supplies the corresponding event. An older loss can
+   remain in the report after a successful reopen. Match the time and the launch identifier.
+   Timestamps in the timeline are UTC. Unified log lines carry their own offsets. The profile number is the position
    in the exported `state.json`, not a number parsed from a user's profile name. A profile
    that is locked or no longer listed can have a null number.
 2. Check `manifest.json` for missing sources and limits. A missing event can mean the event
@@ -39,7 +40,9 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 | provisionalFailure | Check the error domain, code, underlying code, whether it matched the opening request and any later retry or commit. URL error -999 often accompanies a superseded request. |
 | committed followed by deadline | Inspect the frame check, selected tab, visibility, loading progress and WebContent PID. A committed history item can also be an error page. |
 | frameConfirmed | The existing document readiness check saw the expected document through two animation frames. This cannot verify visible pixels or future navigations. |
-| noticeShown | Inspect the preceding exception or addressRefused. The same dialog can have multiple causes. Follow the stack in the timeline and the scoped logs. |
+| firstAttachment in a launch | First observed selection, tab count when known and page attachment. A missing selection may recover. Check subsequent events before diagnosing loss. If the initial observation has no selection, Lumen also samples the window once. |
+| unavailableRequested | The shared “Safari could not complete this action” message was requested. The origin distinguishes refused address navigation, inspector and menu, key, click or other exceptions. No typed text or menu title is recorded. The last request appears in the launch summary. |
+| noticeShown | Lumen presented a notice. Match the preceding request or exception by run and time. Other notices can also reach this path. A request alone does not prove presentation because a notice may already be open. |
 
 `safari-chrome.txt` runs in a temporary home with a closed proxy. Its optional clustering
 answer is a capability observation at export. The launch's clustering event records which

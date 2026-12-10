@@ -331,6 +331,9 @@ enum SafariTabs {
                                        attached: candidate?.window === window)
                 if lastAttachment != state {
                     SupportSample.record(.attachment(window: number, selected: state.selected, tabs: state.tabs, profilePage: state.attached))
+                    // Preserve the empty window even if the user closes it before export.
+                    // A missing selection can also be transient. Sample once, never per poll.
+                    if lastAttachment == nil && !state.selected { SupportSample.windows() }
                     lastAttachment = state
                 }
                 if let page = candidate, page.window === window {

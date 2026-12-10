@@ -1561,6 +1561,14 @@ enum SafariChrome {
             SupportSample.record(.noticeSuppressed)
             log.notice("A caught exception was not announced: \(reason.rawValue, privacy: .public)")
         case .show(let menuItem):
+            let origin: SupportEvent.NoticeOrigin
+            switch cause {
+            case .menuItem: origin = .menuException
+            case .key: origin = .keyException
+            case .click: origin = .clickException
+            case .other: origin = .otherException
+            }
+            SupportSample.record(.unavailableRequested(origin: origin))
             lastMenuItem = nil
             let text = menuItem.map { $0.isEmpty ? L("safari.unavailable.action") : String(format: L("safari.unavailable.item"), $0) }
                 ?? L("safari.unavailable.action")

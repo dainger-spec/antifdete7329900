@@ -633,6 +633,7 @@ enum AddressBarCommit {
     private static func failedToLoad(_ place: String) {
         SupportSample.record(.addressRefused)
         log.error("Address-bar recovery could not start a load in the selected tab (\(place, privacy: .public))")
+        SupportSample.record(.unavailableRequested(origin: .addressNavigation))
         SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
     }
 }

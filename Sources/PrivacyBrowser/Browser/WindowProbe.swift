@@ -162,6 +162,24 @@ struct WindowLook: Codable, Equatable {
 
 @MainActor
 enum WindowProbe {
+    // Only the explicit Google startup test uses this in-memory sample. A committed
+    // URL and a populated DOM can coexist with a white view. Never save or export pixels.
+    private static func hasPaintedGoogle(_ page: WKWebView) async -> Bool {
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = 240
+        guard let image = try? await page.takeSnapshot(configuration: config),
+              let data = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data) else { return false }
+        var levels = Set<Int>()
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                levels.insert(Int((c.redComponent + c.greenComponent + c.blueComponent) * 10))
+                if levels.count > 4 { return true }
+            }
+        }
+        return false
+    }
+
     private static func checkLocalInspector(button: NSButton, settings: NSWindow, session: BrowserSession) async -> Bool {
         guard let page = await SafariChromeHost.openScenarioPage(session: session)?.webView,
               let browser = page.window else { return false }
@@ -668,8 +686,13 @@ enum WindowProbe {
                        (host == "google.com" || host.hasSuffix(".google.com")),
                        markup == true, !hasCover, !hasDialog,
                        AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
-                        look.found = true
-                        break
+                        if await hasPaintedGoogle(page), SafariChromeHost.frontPage(in: window) === page,
+                           window.attachedSheet == nil, NSApp.modalWindow == nil,
+                           AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
+                            look.found = true
+                            break
+                        }
+                        look.detail = "Google committed but no stable painted page was observed"
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(200))

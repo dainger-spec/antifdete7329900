@@ -112,7 +112,9 @@ final class ProfileWebInspector: NSObject, NSMenuItemValidation {
 
     @objc func openInspector() {
         guard let page, let inspector = inspector(for: page), enableInspection(of: page) else { return }
-        if PBCatchException({ _ = inspector.perform(NSSelectorFromString("show")) }) != nil {
+        if let exception = PBCatchException({ _ = inspector.perform(NSSelectorFromString("show")) }) {
+            SupportSample.exception(exception)
+            SupportSample.record(.unavailableRequested(origin: .inspector))
             SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
         }
     }

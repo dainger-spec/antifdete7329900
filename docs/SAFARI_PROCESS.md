@@ -731,6 +731,42 @@ Reopening the same disposable profile with the host fix rendered Google in one w
 without clearing the profile. A useful control is to keep the capability enabled across
 both launches. Changing machines or network routes at the same time obscures the cause.
 
+#### Reproducing a failure immediately after installation
+
+On Safari 27.2, a fresh profile needs no restored tabs or typing to hit the failure.
+In a disposable debug process we varied only the answer to
+`+[WBSTopicGenerator isTopicGeneratorAvailable]` between two fresh homes with the old
+grouping configuration. Safari made its own page clustering decision. The rest of the
+host, including same-window recovery, was identical.
+
+| Device answer | Grouping configuration | First open |
+| --- | --- | --- |
+| Off | Old | Google rendered |
+| On | Old | Safari lost the only tab and WebKit closed the page |
+| Off or on | Current | Google rendered in one native window |
+
+In the failing case Safari reported one tab becoming zero about 1.1 seconds after child
+start. The first attachment sample had no selection. The later attempt to insert a tab
+also failed. Only after the startup observation finished did the test type a search.
+That produced `addressRefused`, `unavailableRequested` with origin `addressNavigation`,
+and `noticeShown`. A second replay matched both text fields in the actual sheet to
+the title and message in the customer screenshot. We reproduced the blank page before input. An alert shown without
+any input could still have another origin. Reopening this same sealed profile with the
+device answer still on and the current grouping configuration rendered Google.
+
+Run the ongoing check with the debug app above and internet access in a GUI session.
+
+```sh
+python3 scripts/check_first_safari_launch.py build/grouping/Lumen.app
+```
+
+This creates two isolated homes, verifies the original Safari decision in each and
+opens the default page twice per profile. It checks the real foreground page, store,
+selection, DOM, a small in-memory WebKit image for nonuniform pixels, and the support
+ZIP while the window is open. No pixels are saved. Only the explicit Google startup
+test samples pixels. The check never disables the normal protections. The experiment
+with the old configuration used a separate local build.
+
 #### Checking the effective grouping decision independently
 
 On Safari 27.2 (26B131), run the same debug check with
@@ -750,8 +786,15 @@ availability and sorter overrides in the ordinary build and keep the exact reque
 counts in the regression check. With both protections restored, the same test recorded
 one request per profile. The policy-only experiment is a way to isolate the first-page
 failure. Its wider request-count check can expose the extra load described here.
+In two further isolation runs with policy protection active, keeping availability
+forced on while disabling the sorter still produced the duplicate. Restoring the
+availability override while allowing the native sorter gave the expected counts.
+This associates the extra request with the availability branch in that fixture.
+The caller of the extra request has not been established.
 
 The eight December support exports reviewed through 0.1.48 span several symptoms.
+Five exports contain the address recovery log immediately preceding the shared alert
+in the corresponding code path. This matches the refused search in the controlled run.
 The 0.1.31 and 0.1.38 logs show a nil object passed to navigation registration. The 0.1.38,
 0.1.39 and 0.1.44 logs include invalid insertion assertions. The 0.1.48 log on Safari 27.0.1
 records eight corrected insertion indices, six missing navigations and one opening deadline
