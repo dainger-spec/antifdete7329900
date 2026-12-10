@@ -1894,7 +1894,7 @@ enum SafariChrome {
     /// view this window creates is Safari's in every respect except whose cookies, storage and
     /// proxy it uses.
     @discardableResult
-    static func openWindow(address: URL?) -> NSWindowController? {
+    static func openWindow(address: URL?, defaultHome: Bool = false) -> NSWindowController? {
         guard isAvailable, let windowClass: AnyObject = NSClassFromString("BrowserWindowController") else { return nil }
         let factory = NSSelectorFromString("openEmptyBrowserWindowController")
         guard windowClass.responds(to: factory) else {
@@ -1916,7 +1916,7 @@ enum SafariChrome {
         controller.window?.isRestorable = false
         if let address, let window = controller.window {
             if SafariChromeHost.isHosting && OpenTabs.isRestorable(address) {
-                SafariTabs.startWebPage(address, in: window)
+                SafariTabs.startWebPage(address, in: window, defaultHome: defaultHome)
             } else {
                 let tab = SafariChromeHost.isHosting ? SafariTabs.selectedItem(in: window) : firstTab(of: windowClass)
                 if tab.map({ load(address, in: $0) }) != true {

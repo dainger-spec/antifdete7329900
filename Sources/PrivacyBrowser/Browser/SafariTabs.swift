@@ -315,7 +315,7 @@ enum SafariTabs {
         openings.removeObject(forKey: window)
     }
 
-    static func startWebPage(_ address: URL, in window: NSWindow,
+    static func startWebPage(_ address: URL, in window: NSWindow, defaultHome: Bool = false,
                              restored: (item: NSTabViewItem, page: WKWebView, navigation: WKNavigation)? = nil) {
         // Some windows are still being constructed. Their first temporary
         // item is replaced before AppKit attaches the selected tab.
@@ -344,6 +344,7 @@ enum SafariTabs {
             var target = firstTab
             var emptySince: (strip: ObjectIdentifier, time: ContinuousClock.Instant)?
             var requestedReplacement = false
+            var submittedHome: SubmittedHome?
             let attachmentDeadline = ContinuousClock.now.advanced(by: .seconds(10))
             var deadline = alreadyStarted ? ContinuousClock.now.advanced(by: .seconds(65)) : attachmentDeadline
             while ContinuousClock.now < deadline {
@@ -367,14 +368,30 @@ enum SafariTabs {
                 }
                 // A missing selection alone is normal during attachment. Only
                 // replace a vanished tab when the controller itself stays empty.
-                // Never replay a submitted load or take over a user's next tab.
+                // The only submitted request we can recreate is our built-in
+                // search home, including a single saved tab at exactly that URL.
                 if requestedReplacement && display.interacted && !acceptedRequest { return }
-                if selected == nil, !acceptedRequest, !sawCommit, !requestedReplacement,
-                   !display.interacted, let strip = repairableEmptyStrip(in: window) {
+                if selected == nil, !sawCommit, !requestedReplacement, !display.interacted,
+                   let strip = repairableEmptyStrip(in: window),
+                   !acceptedRequest || (submittedHome?.detached(from: strip) == true
+                       && !display.transportRetryPending && !display.didRetryTransport) {
                     let now = ContinuousClock.now
                     if let emptySince, emptySince.strip == ObjectIdentifier(strip) {
                         if now - emptySince.time >= .seconds(1) {
                             requestedReplacement = true
+                            if acceptedRequest {
+                                SupportSample.record(.defaultHomeLost(window: number))
+                                // Stop tracking the detached page before cancelling it.
+                                // A late callback must never retry in the replacement.
+                                display.forgetDetachedLoad()
+                                submittedHome?.page?.stopLoading()
+                                submittedHome = nil
+                                guard openings.object(forKey: window) === display, !display.interacted,
+                                      !isLeaving, selectedItem(in: window) == nil,
+                                      repairableEmptyStrip(in: window) === strip else { return }
+                                acceptedRequest = false
+                                sawLoading = false
+                            }
                             SupportSample.record(.emptyStripRecovery(window: number, hadSelection: target != nil, afterReturn: false))
                             target = nil
                             guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
@@ -444,6 +461,9 @@ enum SafariTabs {
                               let navigation = startLoad(address, in: page) {
                         requested.add(page)
                         display.track(navigation, on: page)
+                        if defaultHome, !acceptedRequest, !requestedReplacement {
+                            submittedHome = SubmittedHome(window: window, selected: selected, page: page)
+                        }
                         if !acceptedRequest {
                             // View attachment and the HTTP request have different deadlines.
                             // A pending network response can outlast the window's setup.
@@ -496,6 +516,28 @@ enum SafariTabs {
         }
     }
 
+    // Do not keep a discarded tab alive or touch a page moved to another window.
+    @MainActor
+    private struct SubmittedHome {
+        weak var strip: NSTabViewController?
+        weak var item: NSTabViewItem?
+        weak var page: WKWebView?
+
+        init?(window: NSWindow, selected: NSObject?, page: WKWebView) {
+            guard let owner = window.windowController,
+                  let strip = SafariTabs.object(owner, "tabViewController") as? NSTabViewController,
+                  let item = selected as? NSTabViewItem, strip.tabViewItems.count == 1,
+                  strip.tabViewItems.first === item else { return nil }
+            self.strip = strip
+            self.item = item
+            self.page = page
+        }
+
+        func detached(from controller: NSTabViewController) -> Bool {
+            strip === controller && item?.tabView == nil && page?.window == nil
+        }
+    }
+
     private struct Attachment: Equatable {
         let selected: Bool
         let tabs: Int?
@@ -524,6 +566,12 @@ enum SafariTabs {
         func track(_ navigation: WKNavigation?, on page: WKWebView) {
             self.navigation = navigation
             requestPage = page
+        }
+
+        func forgetDetachedLoad() {
+            navigation = nil
+            requestPage = nil
+            removeFromSuperview()
         }
 
         func matches(_ candidate: WKNavigation?, on page: WKWebView) -> Bool {

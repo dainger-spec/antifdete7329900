@@ -1,9 +1,16 @@
 --- a/Sources/PrivacyBrowser/App/AddressBarCheck.swift
 +++ b/Sources/PrivacyBrowser/App/AddressBarCheck.swift
-@@ -306,4 +306,8 @@
+@@ -208,4 +208,6 @@
+         } else if firstSearch && !startupGoogle {
+             startURL = URL(string: "about:blank")
++        } else if ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"] == "custom" {
++            startURL = SearchEngine.google.homeURL
+         } else if engine == .google || engine == .duckDuckGo {
+             startURL = nil
+@@ -306,4 +308,8 @@
              try? await Task.sleep(nanoseconds: 3_000_000_000)
              if startupGoogle {
-+                if ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"] == "typed" {
++                if ["typed", "custom"].contains(ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"] ?? "") {
 +                    let response = await ask(.enterInAddressBar("https://www.google.com/?hl=en", firstCompletion: false), 45)
 +                    if response?.found != true { problems.append("missing address field") }
 +                }
@@ -27,7 +34,7 @@
 +    private static var removedOnce = false
 +    private static func removeForTest(_ point: String, _ window: NSWindow) {
 +        let mode = ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"]
-+        guard !removedOnce, (mode == "typed" ? "observed" : mode) == point,
++        guard !removedOnce, (mode == "typed" ? "observed" : mode == "custom" ? "submitted" : mode) == point,
 +              let controller = window.windowController,
 +              let strip = object(controller, "tabViewController") as? NSTabViewController,
 +              strip.tabViewItems.count == 1 else { return }
@@ -40,27 +47,33 @@
 +              selectedItem(in: window) == nil ? 0 : 1, error == nil ? 0 : 1)
 +    }
 +
-     static func startWebPage(_ address: URL, in window: NSWindow,
+     static func startWebPage(_ address: URL, in window: NSWindow, defaultHome: Bool = false,
                               restored: (item: NSTabViewItem, page: WKWebView, navigation: WKNavigation)? = nil) {
          // Some windows are still being constructed. Their first temporary
          // item is replaced before AppKit attaches the selected tab.
 +        removeForTest("before", window)
          let firstTab = restored.map { ObjectIdentifier($0.item) }
              ?? (window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil)
-@@ -399,4 +418,8 @@
-                     try? await Task.sleep(for: .milliseconds(200))
+@@ -417,4 +436,8 @@
                      continue
-+                }
+                 }
 +                if !removedOnce, selected != nil {
 +                    removeForTest("observed", window)
 +                    if removedOnce { continue }
-                 }
++                }
                  let candidate = selected != nil || target == nil ? openingPage(in: window, tab: selected) : nil
+                 let state = Attachment(selected: selected != nil, tabs: (selected as? NSTabViewItem)?.tabView?.numberOfTabViewItems,
+@@ -471,4 +494,5 @@
+                         }
+                         acceptedRequest = true
++                        removeForTest("submitted", window)
+                     } else if acceptedRequest, ContinuousClock.now >= attachmentDeadline {
+                         SupportSample.record(.loadStopped(window: number))
 --- a/Sources/PrivacyBrowser/Browser/WindowProbe.swift
 +++ b/Sources/PrivacyBrowser/Browser/WindowProbe.swift
 @@ -972,4 +972,5 @@
                      if let host = committed?.host, committed?.scheme == "https",
                         (host == "google.com" || host.hasSuffix(".google.com")),
-+                       (ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"] != "typed" || committed?.query?.contains("hl=en") == true),
++                       (!["typed", "custom"].contains(ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"] ?? "") || committed?.query?.contains("hl=en") == true),
                         markup == true, !hasCover, !hasDialog,
                         AddressBarTyping.hasSingleStartupTab(in: window, page: page) {

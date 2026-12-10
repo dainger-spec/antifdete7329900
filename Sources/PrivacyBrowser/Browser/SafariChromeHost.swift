@@ -245,7 +245,7 @@ enum SafariChromeHost {
     /// `restoring`: the tabs the profile left open at its last stop (Settings → Startup → Restore
     /// tabs). A single page opens normally. For a saved strip, SafariTabs prepares
     /// the window and selects the previous tab before showing it.
-    static func open(session: BrowserSession, url: URL?, restoring tabs: OpenTabs? = nil) -> Bool {
+    static func open(session: BrowserSession, url: URL?, restoring tabs: OpenTabs? = nil, defaultHome: Bool = false) -> Bool {
         guard isPrepared else { return false }
         watchWindows()
         // Registered before the window exists: Safari builds the first web view while opening it,
@@ -254,7 +254,8 @@ enum SafariChromeHost {
         let kept = tabs?.windows ?? []
         let restoringStrip = kept.count > 1 || (kept.first?.tabs.count ?? 0) > 1
         let address = restoringStrip ? nil : (kept.first?.tabs.first ?? url ?? session.configuration.startURL)
-        let opened = restoringStrip ? openForTabRestore() : SafariChrome.openWindow(address: address)
+        let opened = restoringStrip ? openForTabRestore()
+            : SafariChrome.openWindow(address: address, defaultHome: defaultHome && address == url)
         guard let controller = opened, let window = controller.window,
               isBrowserWindow(window) else {
             log.error("Safari's chrome did not open a window for \(session.profileName, privacy: .private); using ours")

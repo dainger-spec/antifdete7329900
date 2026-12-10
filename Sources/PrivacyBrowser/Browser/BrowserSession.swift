@@ -392,7 +392,8 @@ final class BrowserSession {
         }
         #endif
         let startURL = configuration.effectiveStartURL
-        if SafariChromeHost.open(session: self, url: startURL, restoring: tabs) { return }
+        let defaultHome = configuration.startURL == nil && startURL == SearchEngine.google.homeURL
+        if SafariChromeHost.open(session: self, url: startURL, restoring: tabs, defaultHome: defaultHome) { return }
         guard let tabs, !tabs.windows.isEmpty else {
             openWindow(url: startURL)
             return

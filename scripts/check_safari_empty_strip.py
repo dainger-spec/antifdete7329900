@@ -49,9 +49,16 @@ def inspect(path, mode):
     repairs = [e["details"] for e in events if e["event"] == "emptyStripRecovery"]
     require(len(repairs) == 1, "expected exactly one recovery attempt")
     repair = repairs[0]
-    require(repair["afterReturn"] == (mode == "typed"), "startup interfered with explicit input")
-    if mode != "typed":
-        require(repair["hadSelection"] == (mode == "observed"), "wrong loss point")
+    manual = mode in ("typed", "custom")
+    require(names.count("defaultHomeLost") == int(mode == "submitted"), "unexpected default home replay")
+    if mode in ("submitted", "custom"):
+        require("submitted" in names and names.index("submitted") < names.index("emptyStripRecovery"),
+                "fixture did not lose an already submitted request")
+    if mode == "submitted":
+        require(names.count("submitted") == 2, "expected the initial request and just one replacement")
+    require(repair["afterReturn"] == manual, "startup interfered with explicit input")
+    if not manual:
+        require(repair["hadSelection"] == (mode in ("observed", "submitted")), "wrong loss point")
         require("frameConfirmed" in names, f"no frame after replacement, windowUnoccluded samples {visibility}")
     else:
         require("addressSubmitted" in names and names.index("addressSubmitted") < names.index("emptyStripRecovery"),
@@ -98,5 +105,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pb-empty-source-") as source:
         app = args.built_fixture.resolve() if args.built_fixture else build(Path(source))
-        for case in ("before", "observed", "typed"):
+        for case in ("submitted", "custom", "before", "observed", "typed"):
             exercise(app, case)
