@@ -788,6 +788,41 @@ A network failure alone cannot satisfy that assertion. The current app must then
 on all four launches. The check looks again after the old attachment timeout to catch
 late loss or extra windows. It never runs the old code against real profiles.
 
+#### Different outcomes on the same Mac
+
+On build 26B131 with Safari 27.2, the effective decision also reads the integer
+`TabClusteringPolicy` from the browser defaults when clustering is available.
+Lumen routes those defaults to the profile. A clean profile in this experiment
+had no saved key and read 1. A user need not have changed any preference.
+
+We followed one disposable profile through three launches per row and build.
+Both test builds logged the saved key's presence, the value read, Safari's
+effective decision, selection and visible window count. Only the test process
+received a simulated topic answer. The policy experiment wrote the preference
+in the disposable home between launches and sealed it again. System Safari
+preferences stayed untouched.
+
+| Input across launches on the same physical Mac | 0.1.48 rendered Google | Fixed build rendered Google |
+| --- | --- | --- |
+| Unmodified device answer, direct | yes, yes, yes | yes, yes, yes |
+| Topic off, on, off, default policy, direct | yes, no, yes | yes, yes, yes |
+| Same sequence through a local SOCKS5 tunnel to Google | yes, no, yes | yes, yes, yes |
+| Topic on throughout, saved policy 0, 1, 0, direct | yes, no, yes | yes, yes, yes |
+
+In every failed middle launch the old browser reported automatic grouping on
+and already had a window with no selected tab at the early observation.
+The fixed browser kept the selection with either input. To check both directions
+of change across launches, run `check_first_safari_launch.py` as above with
+`--transition --toolbar`. Add `--proxy-port PORT` for a running
+`selftest_proxy.py --live-google` with HTTP on PORT and SOCKS5 on PORT + 1.
+
+In one 0.1.48 support report, 10.15 seconds elapsed from the first window
+to an invalid insertion, followed by a failed New Tab and a second window.
+The old control exhibited that sequence after 10.21 and 10.17 seconds. The
+ten-second attachment deadline accounts for the similar timing. It identifies
+the recovery path but cannot establish the original cause on that customer's
+machine. The old reports contain no record of the effective grouping decision.
+
 #### The same warning without entering an address
 
 Two customer stacks (0.1.38 and 0.1.44) pass through AppKit button tracking,
@@ -903,11 +938,13 @@ can record a later frame for the same history entry, selected tab and view. It
 never submits another request. The test requires both the original deadline and
 a later confirmation, as well as the rendered document in a single tab.
 
-The eight December support exports reviewed through 0.1.48 span several symptoms.
-Five exports contain the address recovery log immediately preceding the shared alert
-in the corresponding code path. This matches the refused search in the controlled run.
-The 0.1.31 and 0.1.38 logs show a nil object passed to navigation registration. The 0.1.38,
-0.1.39 and 0.1.44 logs include invalid insertion assertions. The 0.1.48 log on Safari 27.0.1
+Of the eight December 6–10 support exports reviewed through 0.1.48, seven
+report the same OS build (26B131) and Safari 27.2. Five of those seven contain
+the address recovery log immediately preceding the shared alert in the corresponding
+code path. This matches the refused search in the controlled run.
+An earlier 0.1.31 export and the 0.1.38 logs show a nil object passed to navigation
+registration. The 0.1.38, 0.1.39 and 0.1.44 logs include invalid insertion assertions.
+The 0.1.48 log on Safari 27.0.1
 records eight corrected insertion indices, six missing navigations and one opening deadline
 with no accepting profile view. These are counts of log lines. The old reports cannot
 establish the grouping decision on any customer's Mac. Use the per-run evidence in
