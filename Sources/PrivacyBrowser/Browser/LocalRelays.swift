@@ -118,8 +118,9 @@ enum LocalRelays {
     static func stop(owner: UUID) {
         if let tunnel = tunnels.removeValue(forKey: owner) {
             ProxyRoutes.shared.remove(id: tunnel.registration)
-            OpenVPNTunnels.shared.stop(profile: owner)
         }
+        // OpenVPN can be resolving or starting before it has a registered route.
+        OpenVPNTunnels.shared.stop(profile: owner)
         XrayRelays.shared.stop(owner: owner)
     }
 

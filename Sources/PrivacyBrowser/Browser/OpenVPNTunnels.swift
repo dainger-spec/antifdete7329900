@@ -167,6 +167,8 @@ final class OpenVPNTunnels {
 
     func isRunning(_ id: UUID) -> Bool { tunnels[id] != nil }
 
+    func isUp(_ id: UUID) -> Bool { tunnels[id]?.state == .up }
+
     /// The tunnel's OpenVPN log, last lines (for the diagnosis; never written anywhere by itself).
     func recentLog(of id: UUID) -> [String] { tunnels[id]?.recentLog ?? [] }
 

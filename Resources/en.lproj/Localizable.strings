@@ -4685,8 +4685,9 @@
 "openvpn.import.username" = "User name";
 "openvpn.import.password" = "Password";
 "openvpn.import.servers.more" = "%1$@ and %2$ld more servers";
-"vm.error.openVPN" = "A machine cannot use an OpenVPN connection";
-"vm.error.openVPN.detail" = "Give it a proxy instead.";
+"vm.error.openVPN" = "Could not connect to OpenVPN";
+"vm.error.openVPNEnded" = "The OpenVPN connection dropped";
+"vm.error.openVPNEnded.detail" = "Start the machine again after checking the VPN connection.";
 
 /* Cookie recovery: snapshots of a profile's cookies, put back when its store lost them (CookieSnapshotKeeper, CookieRecoveryNotice, CookieSnapshotsView; docs/COOKIE_RECOVERY.md) */
 "cookieRecovery.notice" = "%ld cookies restored";

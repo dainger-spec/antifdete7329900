@@ -251,5 +251,8 @@ either (profiles there are not in their own process).
   never a page's); a server that moves to another address mid-session is reached again at the next
   launch.
 - While OpenVPN reconnects (up to 45 s) pages do not load; past that the profile is stopped.
-- Virtual machines are not given OpenVPN connections yet (a link's relay, they are).
-- Virtual machines are not given OpenVPN connections.
+- A virtual machine can select an imported OpenVPN connection as its network exit. Lumen establishes a
+  separate tunnel before starting or waking the machine. The guest uses its authenticated SOCKS5 endpoint,
+  including name resolution. General UDP is enabled only when the existing proxy check can verify it.
+  A failed VPN connection prevents startup. A connected private VPN can start without an exit location. A tunnel that ends closes or saves the machine through the
+  ordinary Stop path. The VM network does not switch to the Mac's connection.

@@ -108,7 +108,7 @@ final class MachineNetwork {
             direct = made
             upstream = made.upstream
         case .proxy:
-            if let proxy = request.proxy, !proxy.tlsToProxy {
+            if let proxy = request.proxy, proxy.localRelay == nil, !proxy.tlsToProxy {
                 switch proxy.kind {
                 case .socks5: upstream = .socks5(host: proxy.host, port: proxy.port, username: proxy.username, password: proxy.password)
                 case .httpConnect: upstream = .httpConnect(host: proxy.host, port: proxy.port, username: proxy.username, password: proxy.password)

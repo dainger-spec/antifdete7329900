@@ -1028,48 +1028,54 @@ final class VMCenter: ObservableObject {
             }
             return
         }
-        // An OpenVPN connection is a profile's (docs/OPENVPN.md): a machine is not given one, and
-        // does not start rather than reach for the VPN server as if it were a proxy.
-        if proxy.isOpenVPN {
-            problems[id] = .keyed("vm.error.openVPN", action: .editProxy)
-            return
-        }
         let attempt = Running(phase: .checkingProxy)
         running[id] = attempt
         startupChecks[attempt.launchID] = Task { [weak self] in
             defer { self?.startupChecks.removeValue(forKey: attempt.launchID) }
             guard self?.checkedProfile(id, attempt: attempt, proxy: proxy) != nil else { return }
             var transport = proxy
-            // A share link's machine goes through a relay of its own for as long as it runs
-            // (`XrayRelays`, docs/TUNNEL.md, "Links"): started first, so the check asks through it.
-            if proxy.kind == .xray {
+            // Resolve a VPN or link to this launch's own local SOCKS5 endpoint.
+            // The helper must never receive the VPN server as its proxy.
+            if proxy.localRelay != nil {
                 do {
-                    let route = try await XrayRelays.shared.start(for: proxy, owner: attempt.launchID) { [weak self] _ in
-                        guard self?.running[id]?.launchID == attempt.launchID else { return }
-                        self?.relayEnded(id)
+                    let route = try await LocalRelays.start(for: proxy, owner: attempt.launchID) { [weak self] _ in
+                        guard let self, self.running[id]?.launchID == attempt.launchID else { return }
+                        self.relayEnded(id, openVPN: proxy.isOpenVPN)
                     }
                     guard self?.running[id]?.launchID == attempt.launchID else {
-                        XrayRelays.shared.stop(owner: attempt.launchID)
+                        LocalRelays.stop(owner: attempt.launchID)
                         return
                     }
                     transport = ProxyRoutes.socks5(route, excludedDomains: proxy.excludedDomains)
                 } catch {
                     guard let self, self.running[id]?.launchID == attempt.launchID else { return }
+                    LocalRelays.stop(owner: attempt.launchID)
                     self.running[id] = nil
-                    self.problems[id] = .keyed("vm.error.relay", action: .editProxy)
+                    if case LocalRelays.Failure.openVPN(let failure) = error {
+                        self.problems[id] = VMProblem(L("vm.error.openVPN"), detail: failure.text, action: .editProxy)
+                    } else {
+                        self.problems[id] = .keyed("vm.error.relay", action: .editProxy)
+                    }
                     return
                 }
             }
             let check = await VMCenter.checkProxy(transport, protocolSelection: proxy.localRelay == nil ? .configuredThenAlternative : .configured)
             guard let self, var profile = self.checkedProfile(id, attempt: attempt, proxy: proxy) else {
-                XrayRelays.shared.stop(owner: attempt.launchID)
+                LocalRelays.stop(owner: attempt.launchID)
                 return
             }
-            self.exits[id] = check
-            guard check.isAlive else {
-                XrayRelays.shared.stop(owner: attempt.launchID)
+            // A private VPN can be healthy while public geolocation hosts are
+            // unreachable. Its authenticated packet tunnel is the startup check.
+            let canLaunch = proxy.isOpenVPN
+                ? OpenVPNTunnels.shared.isUp(attempt.launchID)
+                : check.isAlive
+            self.exits[id] = check.isAlive ? check : nil
+            guard canLaunch else {
+                LocalRelays.stop(owner: attempt.launchID)
                 self.running[id] = nil
-                self.problems[id] = VMCenter.proxyProblem(proxy, check: check)
+                self.problems[id] = proxy.isOpenVPN
+                    ? VMProblem(L("vm.error.openVPN"), detail: OpenVPNTunnels.Failure.lost.text, action: .editProxy)
+                    : VMCenter.proxyProblem(proxy, check: check)
                 return
             }
             let followed = profile.followingProxy(check: check)
@@ -1084,7 +1090,7 @@ final class VMCenter: ObservableObject {
             self.running[id]?.udp = udp
             // The limit again: another machine may have started while the proxy was asked.
             guard self.runningCount < VMRequirements.runningLimit else {
-                XrayRelays.shared.stop(owner: attempt.launchID)
+                LocalRelays.stop(owner: attempt.launchID)
                 self.running[id] = nil
                 self.problems[id] = .keyed("vm.error.limit")
                 return
@@ -1092,7 +1098,7 @@ final class VMCenter: ObservableObject {
             // And the base again: it may have been opened meanwhile, and a machine not made yet
             // would be a copy of a disk the base is writing.
             if self.activity == .guestSetup, !self.library.machine(for: id).isComplete {
-                XrayRelays.shared.stop(owner: attempt.launchID)
+                LocalRelays.stop(owner: attempt.launchID)
                 self.running[id] = nil
                 self.problems[id] = .keyed("vm.error.baseOpen")
                 return
@@ -1168,7 +1174,7 @@ final class VMCenter: ObservableObject {
             try helper.start(request)
             helpers[id] = helper
         } catch {
-            if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
+            if let state = running[id] { LocalRelays.stop(owner: state.launchID) }
             running[id] = nil
             problems[id] = VMProblem(errorText(error))
         }
@@ -1226,17 +1232,18 @@ final class VMCenter: ObservableObject {
         }
     }
 
-    /// A machine's link relay ended and did not start again: the machine stops, and says why. Its
-    /// connections failed meanwhile; none went another way.
-    private func relayEnded(_ id: UUID) {
-        guard running[id] != nil else { return }
-        problems[id] = .keyed("vm.error.relayEnded")
-        forceStop(id)
+    /// The local relay no longer serves the machine. End the run using the same
+    /// shutdown or save path as closing its window.
+    private func relayEnded(_ id: UUID, openVPN: Bool) {
+        guard let state = running[id], state.phase != .stopping else { return }
+        problems[id] = .keyed(openVPN ? "vm.error.openVPNEnded" : "vm.error.relayEnded")
+        running[id]?.restartForTools = false
+        stop(id)
     }
 
     private func ended(_ id: UUID, failure: VMProblem?) {
         let restart = running[id]?.restartForTools == true && failure == nil && !closingLibrary
-        if let state = running[id] { XrayRelays.shared.stop(owner: state.launchID) }
+        if let state = running[id] { LocalRelays.stop(owner: state.launchID) }
         helpers[id] = nil
         let files = library.machine(for: id)
         if let access = try? files.claim() {
@@ -1355,7 +1362,7 @@ final class VMCenter: ObservableObject {
         if state.phase == .checkingProxy {
             running[id] = nil
             startupChecks.removeValue(forKey: state.launchID)?.cancel()
-            XrayRelays.shared.stop(owner: state.launchID)
+            LocalRelays.stop(owner: state.launchID)
             return
         }
         helpers[id]?.stop()
@@ -1660,7 +1667,11 @@ final class VMCenter: ObservableObject {
         var route = L("vm.bar.direct")
         if let proxy = profile.proxy {
             let host = proxy.host.contains(":") ? "[\(proxy.host)]" : proxy.host
-            route = proxy.kind == .xray ? (proxy.shareLink?.scheme.displayName ?? "Xray") + " " + host : host // l10n: not text
+            if proxy.isOpenVPN {
+                route = "OpenVPN " + host // l10n: not text — protocol and host
+            } else {
+                route = proxy.kind == .xray ? (proxy.shareLink?.scheme.displayName ?? "Xray") + " " + host : host // l10n: not text
+            }
         }
         return VMHelperRequest.WindowBar(countryCode: showsCountry ? code : nil, country: country, route: route,
                                          exitIP: profile.proxy == nil ? nil : exit?.exitIP,
