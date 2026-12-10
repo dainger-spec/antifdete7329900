@@ -625,10 +625,9 @@ enum WindowProbe {
                 if let page = SafariChromeHost.frontPage(in: window),
                    page.configuration.websiteDataStore === store,
                    let url = page.backForwardList.currentItem?.url {
-                    let matches = url.scheme == "https" && AddressBarIntent.isResultsHost(url.host ?? "", of: .google)
-                        && url.path == "/search"
-                        && URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-                            .contains(URLQueryItem(name: "q", value: query)) == true
+                    // Safari can encode spaces as "+" or "%20". Use the same
+                    // exact query and endpoint check as address submission.
+                    let matches = AddressBarIntent.matchesGoogleSearch(url, query: query)
                     // Classify redirects without returning the address, query string or page text.
                     let kind: String
                     if url.host == "consent.google.com" { kind = "consent" }

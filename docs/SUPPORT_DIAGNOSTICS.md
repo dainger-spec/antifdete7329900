@@ -36,6 +36,7 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 
 | Observation | Next evidence to inspect |
 | --- | --- |
+| defaultHomeLost | The sole tab disappeared after WebKit accepted the built-in home. Check whether the same window recovered and rendered. |
 | emptyStripRecovery | Lumen attempted to create a tab in the same window after confirming an empty native strip. Check hadSelection, afterReturn, the next submission and the live window. The attempt alone does not prove a rendered page or the cause of the loss. |
 | selectedTabLost | Safari reported a nonempty strip becoming empty and its selection missing. Compare the time with opening, invalidInsertion and any pageClosed events for this run. A normal window close can also close a page. |
 | No child started | Check proxy preflight, authorization, archive conflicts and home preparation. A cancelled launch can stop here too. |
@@ -56,6 +57,24 @@ answer is a capability observation at export. The launch's clustering event reco
 overrides actually installed. Neither establishes what a particular user's unmodified
 Safari would have done earlier. Export never calls the original capability getter in a live
 profile, navigates a page, changes a proxy or opens a replacement browser window.
+
+## First navigation in WebKit
+
+Read `logs/startup-layout-30m.jsonl` by run, page and milliseconds from child
+start. It covers the first 90 seconds of recent launches when macOS retained
+the events. Page numbers are temporary within each run. Multiple documents
+can use one page, and a process swap can change the page. Compare the times
+with the profile timeline and window samples.
+
+* A page created and closed before navigation near `selectedTabLost` suggests
+  tab loss. Normal helper pages also close during startup.
+* A main-frame start followed by failure before commit warrants checking the
+  numeric code and transport events. A later cancellation can follow success.
+* A commit followed by `firstNonEmptyLayout` means WebKit laid out content.
+  Check window visibility separately. Missing events are inconclusive.
+
+The export omits subframe navigations, raw WebKit page identifiers, addresses
+and message text.
 
 ## Network and system evidence
 

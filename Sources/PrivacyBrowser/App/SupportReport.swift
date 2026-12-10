@@ -298,11 +298,42 @@ extension SupportReport {
 }
 
 extension SupportReport {
+    enum FrameworkLog: String {
+        case errors = "framework-signals", tabs = "tab-events", startup = "startup-layout"
+    }
+
+    // Only WebKit's main frame describes the page. A failed subframe can
+    // follow a successful first layout in the same millisecond.
+    private static func startupSignal(format: String, message: String) -> (event: String, page: UInt64)? {
+        let event: String
+        let key: String
+        if format.contains("firing first visually non-empty layout milestone") {
+            event = "firstNonEmptyLayout"
+            key = "pageID="
+        } else {
+            key = "webPageID="
+            if format.contains("webpageproxy::constructor") { event = "created" }
+            else if format.contains("webpageproxy::close:") { event = "closed" }
+            else if format.contains("webpageproxy::didstartprovisionalloadforframe:") { event = "started" }
+            else if format.contains("webpageproxy::didcommitloadforframe:") { event = "committed" }
+            else if format.contains("webpageproxy::didfailprovisionalloadforframe:") { event = "failedBeforeCommit" }
+            else if format.contains("webpageproxy::didfailloadforframe:") { event = "failedAfterCommit" }
+            else { return nil }
+        }
+        if event != "created", event != "closed" {
+            guard let main = message.range(of: "isMainFrame="),
+                  message[main.upperBound...].prefix(while: { $0.isNumber }) == "1" else { return nil }
+        }
+        guard let id = message.range(of: key),
+              let page = UInt64(message[id.upperBound...].prefix(while: { $0.isNumber })), page > 0 else { return nil }
+        return (event, page)
+    }
+
     /// Never copy Apple's free-form messages. Limit the query to recent child PIDs,
     /// then require the executable, time interval and subsystem to match. Keep a small
     /// vocabulary of signals. Framework errors can occur during successful browsing.
-    static func frameworkFailures(_ history: SupportRun.History, tabsOnly: Bool = false) async -> Payload {
-        let path = tabsOnly ? "logs/tab-events-30m.jsonl" : "logs/framework-signals-30m.jsonl"
+    static func frameworkEvents(_ history: SupportRun.History, kind: FrameworkLog = .errors) async -> Payload {
+        let path = "logs/\(kind.rawValue)-30m.jsonl"
         guard !AppEnvironment.isSandboxed else { return Payload(path, Data(), status: "sandbox") }
         var exits: [UUID: Date] = [:]
         var starts: [SupportRun.Row] = []
@@ -320,23 +351,39 @@ extension SupportReport {
         let pids = targets.map { "processID == \($0.pid)" }.joined(separator: " OR ")
         // Keep this query separate. A busy WebKit error stream can exhaust the
         // byte budget, and WebPageProxy::close is normally logged at default level.
-        let filter = tabsOnly ? """
-        (\(pids)) AND ((subsystem == "com.apple.Safari" AND eventMessage CONTAINS "Found mismatched tabs")
-          OR (subsystem == "com.apple.WebKit" AND eventMessage CONTAINS "WebPageProxy::close:"))
-        """ : """
-        (\(pids)) AND (messageType == error OR messageType == fault) AND
-        (subsystem BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.Safari" OR
-         subsystem == "com.apple.CFNetwork" OR subsystem == "com.apple.network")
-        """
+        let filter: String
+        switch kind {
+        case .startup:
+            filter = """
+            (\(pids)) AND subsystem == "com.apple.WebKit" AND
+            (eventMessage CONTAINS "WebPageProxy::constructor" OR eventMessage CONTAINS "WebPageProxy::close:" OR
+             eventMessage CONTAINS "first visually non-empty layout milestone" OR
+             eventMessage CONTAINS "WebPageProxy::didStartProvisionalLoadForFrame:" OR
+             eventMessage CONTAINS "WebPageProxy::didCommitLoadForFrame:" OR
+             eventMessage CONTAINS "WebPageProxy::didFailProvisionalLoadForFrame:" OR
+             eventMessage CONTAINS "WebPageProxy::didFailLoadForFrame:")
+            """
+        case .tabs:
+            filter = """
+            (\(pids)) AND ((subsystem == "com.apple.Safari" AND eventMessage CONTAINS "Found mismatched tabs")
+              OR (subsystem == "com.apple.WebKit" AND eventMessage CONTAINS "WebPageProxy::close:"))
+            """
+        case .errors:
+            filter = """
+            (\(pids)) AND (messageType == error OR messageType == fault) AND
+            (subsystem BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.Safari" OR
+             subsystem == "com.apple.CFNetwork" OR subsystem == "com.apple.network")
+            """
+        }
         let raw = await Diagnostics.run("/usr/bin/log", ["show", "--last", "30m", "--style", "ndjson", "--predicate", filter], timeout: 10)
-        let lines = frameworkLines(raw, starts: Array(targets), exits: exits, tabsOnly: tabsOnly)
+        let lines = frameworkLines(raw, starts: Array(targets), exits: exits, kind: kind)
         var status = lines.isEmpty ? "empty-or-unavailable" : "ok"
         if targets.count < recent.count || raw.contains("Diagnostic output incomplete") { status = "partial-time-or-size-limit" }
         if raw.contains("/usr/bin/log ended with") || raw.hasPrefix("/usr/bin/log did not start") { status = "command-failed" }
         return Payload(path, lines, status: status)
     }
 
-    static func frameworkLines(_ raw: String, starts: [SupportRun.Row], exits: [UUID: Date], tabsOnly: Bool = false) -> Data {
+    static func frameworkLines(_ raw: String, starts: [SupportRun.Row], exits: [UUID: Date], kind: FrameworkLog = .errors) -> Data {
         let date = DateFormatter() // l10n: not text — macOS log show
         date.locale = Locale(identifier: "en_US_POSIX")
         date.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
@@ -346,6 +393,7 @@ extension SupportReport {
                               "ResourceLoadStatistics", "Bindings", "Connection", "DNS", "TLS", "Default"])
         let hints = ["crash", "terminate", "unresponsive", "timeout", "timed out", "provisional", "navigation",
                      "sandbox", "denied", "certificate", "connection refused", "invalidated", "disconnect", "out of memory"]
+        var pages: [UUID: [UInt64: Int]] = [:]
         var lines = Data()
         for line in raw.split(separator: "\n") {
             guard let r = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
@@ -365,7 +413,21 @@ extension SupportReport {
                                 "msFromChildStart": Int(time.timeIntervalSince(start.at) * 1000),
                                 "subsystem": family, "category": categories.contains(category) ? category : "other",
                                 "fault": r["messageType"] as? String == "Fault", "signals": hints.filter(format.contains)]
-            if tabsOnly {
+            if kind == .startup {
+                guard subsystem == "com.apple.WebKit", time.timeIntervalSince(start.at) <= 90,
+                      let message = r["eventMessage"] as? String,
+                      let signal = startupSignal(format: format, message: message) else { continue }
+                // Correlate events only within one launch. Never export Apple's
+                // page number, the URL, error text or any other free-form field.
+                let ordinal = pages[start.run]?[signal.page] ?? ((pages[start.run]?.count ?? 0) + 1)
+                pages[start.run, default: [:]][signal.page] = ordinal
+                item["page"] = ordinal
+                item["event"] = signal.event
+                if signal.event.hasPrefix("failed"), let field = message.range(of: ", code="),
+                   let code = Int32(message[field.upperBound...].prefix(while: { $0 == "-" || $0.isNumber })) {
+                    item["code"] = code
+                }
+            } else if kind == .tabs {
                 if family == "com.apple.WebKit", format.contains("webpageproxy::close:") {
                     item["event"] = "pageClosed"
                 } else if family == "com.apple.Safari", format.hasPrefix("found mismatched tabs when updating tab view items"),

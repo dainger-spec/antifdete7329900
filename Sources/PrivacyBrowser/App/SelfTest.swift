@@ -5558,7 +5558,7 @@ final class SelfTest {
               "\(paths.sorted())")
         let required: Set<String> = ["manifest.json", "summary.txt", "state/launches.json", "state/windows.json",
                                      "state/network.json", "state/network-guard.json", "state/system.json", "state/crashes.json",
-                                     "logs/profile-timeline.jsonl", "logs/tab-events-30m.jsonl", "logs/framework-signals-30m.jsonl", "logs/failures-6h.txt", "safari-chrome.txt"]
+                                     "logs/profile-timeline.jsonl", "logs/tab-events-30m.jsonl", "logs/startup-layout-30m.jsonl", "logs/framework-signals-30m.jsonl", "logs/failures-6h.txt", "safari-chrome.txt"]
         let files = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0.data) })
         let manifest = try JSONSerialization.jsonObject(with: files["manifest.json"] ?? Data()) as? [String: Any]
         let listed = manifest?["entries"] as? [[String: Any]] ?? []
@@ -5701,6 +5701,28 @@ final class SelfTest {
         }.joined(separator: "\n")
         let start = SupportRun.Row(profile: child.profile, run: child.run, pid: child.pid,
                                    at: Date(timeIntervalSince1970: 1796905200), elapsedMS: 0, event: .childStarted)
+        let layoutMessages = try [
+            ("WebPageProxy::constructor", "webPageID=876543, PID=4242", "15:20:02"),
+            ("WebPageProxy::didStartProvisionalLoadForFrame:", "webPageID=876543, isMainFrame=1", "15:20:03"),
+            ("WebPageProxy::didCommitLoadForFrame:", "webPageID=876543, isMainFrame=1", "15:20:04"),
+            ("Firing first visually non-empty layout milestone", "pageID=876543, isMainFrame=1]", "15:20:05"),
+            ("WebPageProxy::didFailProvisionalLoadForFrame:", "webPageID=876543, isMainFrame=0", "15:20:05"),
+            ("WebPageProxy::didFailProvisionalLoadForFrame:", "webPageID=999999, isMainFrame=1, code=-999, ", "15:20:06"),
+            ("WebPageProxy::close:", "webPageID=876543, PID=4242", "15:20:07"),
+            ("WebPageProxy::didFailLoadForFrame:", "webPageID=876543, isMainFrame=1", "15:22:00")
+        ].map { format, message, clock in
+            String(decoding: try SupportReport.json(["processImagePath": "/LumenProfile", "processID": 4242,
+                "timestamp": "2026-12-10 \(clock).123456+0300", "subsystem": "com.apple.WebKit",
+                "formatString": format, "eventMessage": message + ", private=" + marker], compact: true), as: UTF8.self)
+        }.joined(separator: "\n")
+        let layouts = SupportReport.frameworkLines(layoutMessages, starts: [start], exits: [:], kind: .startup)
+        let rows = try layouts.split(separator: 10).map { try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        let layoutText = String(decoding: layouts, as: UTF8.self)
+        check("diagnostics: correlate first main-frame layout, exclude subframes, late events and raw page identifiers",
+              rows.compactMap { $0?["page"] as? Int } == [1, 1, 1, 1, 2, 1]
+                && rows.compactMap { $0?["code"] as? Int } == [-999]
+                && rows.compactMap { $0?["event"] as? String } == ["created", "started", "committed", "firstNonEmptyLayout", "failedBeforeCommit", "closed"]
+                && !layoutText.contains(marker) && !layoutText.contains("876543"))
         let tabMessages = try ["1, new tab count: 0, selected item missing: YES",
                                "2, new tab count: 1, selected item missing: NO", marker].map { suffix in
             String(decoding: try SupportReport.json(["processImagePath": "/LumenProfile", "processID": 4242,
@@ -5708,7 +5730,7 @@ final class SelfTest {
                 "formatString": "Found mismatched tabs when updating tab view items in tab group with UUID: %{public}@",
                 "eventMessage": marker + ", with previous tab count: " + suffix], compact: true), as: UTF8.self)
         }.joined(separator: "\n")
-        let tabLines = SupportReport.frameworkLines(tabMessages, starts: [start], exits: [:], tabsOnly: true)
+        let tabLines = SupportReport.frameworkLines(tabMessages, starts: [start], exits: [:], kind: .tabs)
         let tabText = String(decoding: tabLines, as: UTF8.self)
         let tabReport = try SupportReport.timeline(history, numbers: [child.profile: 1], capture: .init(), tabEvents: tabLines)
         let tabSummary = String(decoding: tabReport.first?.data ?? Data(), as: UTF8.self)

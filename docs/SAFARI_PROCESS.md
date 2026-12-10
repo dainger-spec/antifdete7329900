@@ -836,10 +836,26 @@ a customer's window.
 
 During initial attachment, require the same native controller to report zero
 items for a second, no selection or visible page, no competing window or sheet,
-no observed interaction and no accepted navigation. Ask Safari once for a tab
-in that window. Resume the normal profile store, navigation and frame checks.
-An unknown tab count, a slow connection or a transient missing selection
-does not satisfy this condition. Never replay an accepted request here.
+and no observed interaction. Before a request is accepted, ask Safari once
+for a tab in that window. Resume the normal profile store, navigation and
+frame checks. An unknown tab count, a slow connection or a transient
+missing selection does not satisfy this condition.
+
+A separate regression test removes the only tab immediately after WebKit
+accepts the built-in Google home request. The earlier loop stopped repairing
+as soon as the request was accepted. Both launches stayed empty in this test.
+The discarded item no longer had a usable attached page.
+
+For that exact built-in home only, remember weak references to the original
+controller, sole item and page. Permit one replacement if the same controller
+stays empty, the original item and page are detached, no commit was observed
+and no transport retry is pending or spent. Forget the detached navigation
+before stopping it. Check ownership again after cancellation. This also covers
+a single saved tab at exactly the default home. A configured start address,
+search, other saved URL or explicit navigation has no such permission.
+The support event `defaultHomeLost` records this branch. Look for a subsequent
+submission and frame in the same window. The injected loss tests the recovery
+boundary. Older customer reports cannot establish whether loss followed a request.
 
 After interaction the automatic path stands down. An explicit address submitted
 from a window with no original tab or page can use the existing same-window
@@ -849,8 +865,9 @@ navigation supersedes this request.
 Run `python3 scripts/check_safari_empty_strip.py` from a committed checkout in
 a logged-in GUI session with access to Google. It applies the destructive fixture
 only to a temporary source copy, uses disposable homes and checks the support
-archive while the window is visible. It exercises both loss points and an explicit
-address distinct from the startup URL. The latter models the interaction marker
+archive while the window is visible. It exercises loss before selection, after
+selection and after submission. It also checks an explicitly configured Google
+home and an explicit address distinct from the startup URL. The latter models the interaction marker
 before typing through the address field. Each case must render twice in one
 native window with one profile tab and no warning.
 
@@ -989,7 +1006,7 @@ with no accepting profile view. These are counts of log lines. The old reports c
 establish the grouping decision on any customer's Mac. Use the per-run evidence in
 [the support ZIP](SUPPORT_DIAGNOSTICS.md) for that distinction.
 
-#### Comparing with BlackBird 3.0.8
+#### Comparing with BlackBird 3.0.8 and 3.0.9
 
 Two Safari sessions launched on this Mac each ran in a separate BlackBird process with
 Safari, SafariShared and WebKit mapped. The supplied bootstrap log records network admission
@@ -1007,6 +1024,21 @@ native tab loader for an explicit address on a fresh Favorites page when no
 completion is selected. Its restore queue tracks window and tab identity so a
 background window can continue without taking keyboard focus. The `focus-pair`
 fixture switches windows while the queue is still running and checks the editor.
+
+In a live 3.0.9 session the bootstrap log recorded proxy preflight,
+storage preparation, a windowless phase, cookie preparation and network
+admission. In the system log one WebKit page survived from construction through
+main-frame commit and first non-empty layout. An additional provisional failure
+with code -999 followed successful layout. A failure count alone would misclassify
+this launch. The interval between window creation and navigation cannot establish
+an intentional delay. Lumen support exports now correlate these stages per page.
+
+In the 0.1.48 control with grouping available, the first browser page closed
+357 ms after construction. Safari logged a missing selection before that close.
+There was no WebKit load request for that page. Three more pages subsequently
+closed. With availability off, the original page reached a non-empty layout.
+This is a controlled device decision on one Mac. It does not identify every
+customer's failure or establish comparative failure rates.
 
 In a disposable Lumen home, making SafariTabs.db inaccessible after store preparation
 produced Safari's tab collection setup error. Google still rendered on both launches.

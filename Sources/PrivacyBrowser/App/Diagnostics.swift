@@ -375,8 +375,9 @@ enum Diagnostics {
         async let checksTask = checks(snapshot)
         let capture = await manager?.sampleSupportWindows() ?? SupportRun.Capture()
         let history = await SupportRun.history(root: root)
-        async let frameworkSignals = SupportReport.frameworkFailures(history)
-        async let tabSignals = SupportReport.frameworkFailures(history, tabsOnly: true)
+        async let frameworkSignals = SupportReport.frameworkEvents(history)
+        async let tabSignals = SupportReport.frameworkEvents(history, kind: .tabs)
+        async let layoutSignals = SupportReport.frameworkEvents(history, kind: .startup)
         let checks = await checksTask
         let recent = await recentLog
         let current = recent.supplement(await primary)
@@ -385,7 +386,7 @@ enum Diagnostics {
             .init("state.json", state(snapshot, checks: checks)),
             .init("README.txt", text: readme),
             await chrome, try await guardState,
-            current, await frameworkSignals, recent.system, await failures.system
+            current, await frameworkSignals, await layoutSignals, recent.system, await failures.system
         ]
         let tabs = await tabSignals
         return try await Task.detached(priority: .utility) {
@@ -446,6 +447,9 @@ enum Diagnostics {
     provisionalFailure, webRTCProbe and webRTCDecision in the timeline. UDP alone does not
     prove a WebRTC connection. state/network-guard.json contains aggregate filter counters.
     state/crashes.json contains selected fields of matching LumenProfile crash reports only.
+    logs/startup-layout-30m.jsonl groups WebKit main-frame starts, commits, failures and
+    first non-empty layouts by launch and temporary page number for the first 90 seconds.
+    A layout does not guarantee visibility. Missing OS log entries are inconclusive.
     logs/tab-events-30m.jsonl records Safari tab count mismatches and WebKit page closures.
     A page can close normally. Check the same run and time in the timeline.
     logs/framework-signals-30m.jsonl contains only timestamps, categories and known error

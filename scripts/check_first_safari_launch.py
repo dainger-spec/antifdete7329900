@@ -24,6 +24,17 @@ def inspect(path, launch, simulated, toolbar):
         require(len(runs) == launch, "expected a fresh profile and then exactly one reopen")
         run = runs[0]
         events = [json.loads(line) for line in archive.read("logs/profile-timeline.jsonl").splitlines()]
+        layouts = [json.loads(line) for line in archive.read("logs/startup-layout-30m.jsonl").splitlines()]
+        pages = {}
+        for entry in layouts:
+            require(isinstance(entry.get("page"), int) and entry["page"] > 0, "missing temporary page number")
+            require(not ({"eventMessage", "formatString", "webPageID", "pageID", "url"} & entry.keys()),
+                    "raw WebKit fields in support report")
+            if entry["run"] == run["run"]:
+                pages.setdefault(entry["page"], []).append(entry["event"])
+        # Unified logging may be unavailable or incomplete on this Mac.
+        # Keep the live DOM, pixels and window checks mandatory either way.
+        print("WebKit startup events", list(pages.values())[:8], flush=True)
         expected_read = (dict(decision="absent", windows=0, tabs=0) if launch == 1
                          else dict(decision="read", windows=1, tabs=1))
         require(run.get("tabsRead") == expected_read, "unexpected saved session at startup")
@@ -54,7 +65,7 @@ def inspect(path, launch, simulated, toolbar):
         require(any(policy.get(k) for k in ("policyDisabled", "sorterDisabled", "availabilityOverride")),
                 "incompatible manager disabled while all grouping paths remain open")
     bad = set(names) & {"invalidInsertion", "missingNavigation", "exception", "noticeShown",
-                        "unavailableRequested", "recoveryRefused", "offProfileStore"}
+                        "unavailableRequested", "recoveryRefused", "offProfileStore", "defaultHomeLost"}
     require(not bad, f"unexpected events {sorted(bad)}")
     require(len(windows["liveRequests"]) == 1 and windows["liveRequests"][0]["answered"], "no live reply")
     require(all(s["nativeCount"] <= 1 for s in samples), "extra native windows")
