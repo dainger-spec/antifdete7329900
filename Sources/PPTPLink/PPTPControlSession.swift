@@ -1,27 +1,32 @@
 /// Drives the single outgoing call to a PPTP server. The caller owns TCP I/O,
 /// times out the initial negotiation, and closes the link if the peer stops answering.
-struct PPTPControlSession {
-    enum State: Equatable {
+package struct PPTPControlSession {
+    package enum State: Equatable {
         case starting
         case calling
         case connected(peer: UInt16, receiveWindow: UInt16)
         case ended
     }
 
-    enum Failure: Error, Equatable {
+    package enum Failure: Error, Equatable {
         case unexpectedMessage
         case incompatibleVersion
         case serverRefused(result: UInt8, error: UInt8)
         case wrongCall
     }
 
-    let localCallID: UInt16
-    let receiveWindow: UInt16
-    private(set) var state: State = .starting
+    package let localCallID: UInt16
+    package let receiveWindow: UInt16
+    package private(set) var state: State = .starting
 
-    var initialMessage: PPTPWire.Control { .start() }
+    package init(localCallID: UInt16, receiveWindow: UInt16) {
+        self.localCallID = localCallID
+        self.receiveWindow = receiveWindow
+    }
 
-    mutating func receive(_ message: PPTPWire.Control) throws -> [PPTPWire.Control] {
+    package var initialMessage: PPTPWire.Control { .start() }
+
+    package mutating func receive(_ message: PPTPWire.Control) throws -> [PPTPWire.Control] {
         guard state != .ended else { throw Failure.unexpectedMessage }
         let body = message.body
         switch message.type {
@@ -70,7 +75,7 @@ struct PPTPControlSession {
         }
     }
 
-    func closingMessages() -> [PPTPWire.Control] {
+    package func closingMessages() -> [PPTPWire.Control] {
         guard state != .ended else { return [] }
         let stop = PPTPWire.Control(type: 3, body: [1, 0, 0, 0])
         guard case .connected = state else { return [stop] }

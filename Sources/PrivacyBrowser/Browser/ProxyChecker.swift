@@ -71,7 +71,7 @@ enum ProxyChecker {
             // did not start is a proxy that does not answer — a link's says its relay did not start.
             let needsCredentials = (error as? LocalRelays.Failure)?.isCredentials == true
             var result = ProxyCheckResult.dead(needsCredentials ? .needsCredentials : .noAnswer, at: time)
-            if relay == .xray { result.diagnosis = ProxyDiagnosis(verdict: .relayNotStarted) }
+            if relay == .xray || (relay == .pptp && !needsCredentials) { result.diagnosis = ProxyDiagnosis(verdict: .relayNotStarted) }
             return result
         }
         let result = await checkThrough(proxy, latencySamples: latencySamples, triesUDP: triesUDP, protocolSelection: protocolSelection)
@@ -95,9 +95,8 @@ enum ProxyChecker {
             diagnosis.connectTimes = nil
             diagnosis.socksGreetingTimes = nil
         }
-        // What answered a link's check is its relay, as SOCKS5: the type found is the link's own, so
-        // that nothing takes the relay's for it (the list's entry, the field's reading).
-        if proxy.kind == .xray, !diagnosis.kinds.isEmpty { diagnosis.kinds = [.xray] }
+        // Use the configured protocol for relays that answered as SOCKS5.
+        if proxy.localRelay != nil, !diagnosis.kinds.isEmpty { diagnosis.kinds = [proxy.kind] }
         guard diagnosis.isWorking else {
             var result = ProxyCheckResult.dead(diagnosis.verdict == .credentialsNeeded ? .needsCredentials : .noAnswer, at: time)
             result.diagnosis = diagnosis

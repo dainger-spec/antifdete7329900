@@ -273,6 +273,7 @@ struct ProxyReport {
         switch kind {
         case .socks5: return "SOCKS5" // l10n: not text
         case .httpConnect: return tls ? "HTTPS" : "HTTP" // l10n: not text
+        case .pptp: return "PPTP" // l10n: not text — protocol
         case .xray: return "Xray" // l10n: not text
         }
     }

@@ -150,7 +150,6 @@ extern void set_mppe_enc_types(int, int);
 #define MS_CHAP2_AUTHENTICATEE 0
 #define MS_CHAP2_AUTHENTICATOR 1
 
-static void	ascii2unicode (const char[], int, u_char[]);
 static void	NTPasswordHash (u_char *, int, u_char[MD4_SIGNATURE_SIZE]);
 static void	ChallengeResponse (const u_char *, const u_char *, u_char[24]);
 static void	ChallengeHash (const u_char[16], const u_char *, const char *, u_char[8]);
@@ -561,12 +560,42 @@ static void ChallengeHash(const u_char PeerChallenge[16], const u_char *rchallen
  * is assumed by all M$ CHAP RFCs.  (Unicode byte ordering
  * is machine-dependent.)
  */
-static void ascii2unicode(const char ascii[], int ascii_len, u_char unicode[]) {
-    int i;
-
-    BZERO(unicode, ascii_len * 2);
-    for (i = 0; i < ascii_len; i++)
-	unicode[i * 2] = (u_char) ascii[i];
+/* Browser passwords cross this adapter as UTF-8. MS-CHAP hashes UTF-16LE. */
+static int utf8_to_utf16le(const char input[], int length, u_char output[]) {
+    int count = 0;
+    for (int i = 0; i < length;) {
+        unsigned code = (u_char)input[i++];
+        unsigned continuation = 0, minimum = 0;
+        if (code >= 0xc2 && code <= 0xdf) {
+            code &= 0x1f; continuation = 1; minimum = 0x80;
+        } else if (code >= 0xe0 && code <= 0xef) {
+            code &= 0x0f; continuation = 2; minimum = 0x800;
+        } else if (code >= 0xf0 && code <= 0xf4) {
+            code &= 0x07; continuation = 3; minimum = 0x10000;
+        } else if (code >= 0x80) {
+            code = 0xfffd;
+        }
+        while (continuation) {
+            if (i >= length || ((u_char)input[i] & 0xc0) != 0x80) {
+                code = 0xfffd;
+                break;
+            }
+            code = (code << 6) | ((u_char)input[i++] & 0x3f);
+            continuation--;
+        }
+        if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+            code = 0xfffd;
+        }
+        if (code > 0xffff) {
+            unsigned high = 0xd800 | ((code - 0x10000) >> 10);
+            output[count++] = (u_char)high;
+            output[count++] = (u_char)(high >> 8);
+            code = 0xdc00 | ((code - 0x10000) & 0x3ff);
+        }
+        output[count++] = (u_char)code;
+        output[count++] = (u_char)(code >> 8);
+    }
+    return count;
 }
 
 static void NTPasswordHash(u_char *secret, int secret_len, u_char hash[MD4_SIGNATURE_SIZE]) {
@@ -585,8 +614,8 @@ static void ChapMS_NT(const u_char *rchallenge, const char *secret, int secret_l
     u_char	PasswordHash[MD4_SIGNATURE_SIZE];
 
     /* Hash the Unicode version of the secret (== password). */
-    ascii2unicode(secret, secret_len, unicodePassword);
-    NTPasswordHash(unicodePassword, secret_len * 2, PasswordHash);
+    int unicodeLength = utf8_to_utf16le(secret, secret_len, unicodePassword);
+    NTPasswordHash(unicodePassword, unicodeLength, PasswordHash);
 
     ChallengeResponse(rchallenge, PasswordHash, NTResponse);
 }
@@ -600,8 +629,8 @@ static void ChapMS2_NT(const u_char *rchallenge, const u_char PeerChallenge[16],
     ChallengeHash(PeerChallenge, rchallenge, username, Challenge);
 
     /* Hash the Unicode version of the secret (== password). */
-    ascii2unicode(secret, secret_len, unicodePassword);
-    NTPasswordHash(unicodePassword, secret_len * 2, PasswordHash);
+    int unicodeLength = utf8_to_utf16le(secret, secret_len, unicodePassword);
+    NTPasswordHash(unicodePassword, unicodeLength, PasswordHash);
 
     ChallengeResponse(Challenge, PasswordHash, NTResponse);
 }
@@ -697,8 +726,8 @@ static void GenerateAuthenticatorResponsePlain(
     u_char	PasswordHashHash[MD4_SIGNATURE_SIZE];
 
     /* Hash (x2) the Unicode version of the secret (== password). */
-    ascii2unicode(secret, secret_len, unicodePassword);
-    NTPasswordHash(unicodePassword, secret_len * 2, PasswordHash);
+    int unicodeLength = utf8_to_utf16le(secret, secret_len, unicodePassword);
+    NTPasswordHash(unicodePassword, unicodeLength, PasswordHash);
     NTPasswordHash(PasswordHash, sizeof(PasswordHash),
 		   PasswordHashHash);
 
@@ -719,8 +748,8 @@ static void Set_Start_Key(ppp_pcb *pcb, const u_char *rchallenge, const char *se
     u_char	Digest[SHA1_SIGNATURE_SIZE];	/* >= MPPE_MAX_KEY_LEN */
 
     /* Hash (x2) the Unicode version of the secret (== password). */
-    ascii2unicode(secret, secret_len, unicodePassword);
-    NTPasswordHash(unicodePassword, secret_len * 2, PasswordHash);
+    int unicodeLength = utf8_to_utf16le(secret, secret_len, unicodePassword);
+    NTPasswordHash(unicodePassword, unicodeLength, PasswordHash);
     NTPasswordHash(PasswordHash, sizeof(PasswordHash), PasswordHashHash);
 
     lwip_sha1_init(&sha1Context);
@@ -781,8 +810,8 @@ static void SetMasterKeys(ppp_pcb *pcb, const char *secret, int secret_len, u_ch
 	  0x6b, 0x65, 0x79, 0x2e };
 
     /* Hash (x2) the Unicode version of the secret (== password). */
-    ascii2unicode(secret, secret_len, unicodePassword);
-    NTPasswordHash(unicodePassword, secret_len * 2, PasswordHash);
+    int unicodeLength = utf8_to_utf16le(secret, secret_len, unicodePassword);
+    NTPasswordHash(unicodePassword, unicodeLength, PasswordHash);
     NTPasswordHash(PasswordHash, sizeof(PasswordHash), PasswordHashHash);
 
     lwip_sha1_init(&sha1Context);

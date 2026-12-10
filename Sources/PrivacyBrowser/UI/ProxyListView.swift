@@ -121,6 +121,8 @@ struct ProxyListPanel: View {
         .sheet(item: $editing) { entry in
             if entry.proxy.isOpenVPN {
                 OpenVPNImportView(proxies: proxies, entry: entry)
+            } else if entry.proxy.kind == .pptp {
+                PPTPEditView(proxies: proxies, entry: entry)
             } else {
                 ProxyEditView(proxies: proxies, entry: entry, profileCount: profileCount(entry))
             }

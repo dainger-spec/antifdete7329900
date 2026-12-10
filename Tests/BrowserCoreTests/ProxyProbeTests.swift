@@ -96,9 +96,14 @@ final class ProxyProbeTests: XCTestCase {
     func testTodaysCaseAPortThatTakesTheConnectionAndSaysNothingIsSilent() throws {
         let server = try FakeProxyServer(.silent)
         defer { server.stop() }
-        // A share link's proxy is never probed at its address: only through its relay (XrayLinkProxyTests).
-        for kind in ProxySettings.Kind.allCases where kind != .xray {
-            let diagnosis = probe.runNow(proxy(kind, server, user: "u", password: "p"))
+        for kind in ProxySettings.Kind.allCases {
+            let settings = proxy(kind, server, user: "u", password: "p")
+            let diagnosis = probe.runNow(settings)
+            if settings.localRelay != nil {
+                XCTAssertEqual(diagnosis.verdict, .relayNotStarted, "\(kind)")
+                XCTAssertNil(diagnosis.connectedAddress)
+                continue
+            }
             XCTAssertEqual(diagnosis.verdict, .silent, "\(kind)")
             XCTAssertEqual(diagnosis.failedStep, 3)
             XCTAssertEqual(diagnosis.connectedAddress, "127.0.0.1")

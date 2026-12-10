@@ -82,6 +82,7 @@ NE="${NE:-0}"
 CAM="${CAM:-0}"
 VM="${VM:-0}"
 OVPN="${OVPN:-0}"
+PPTP="${PPTP:-$OVPN}"
 XRAY="${XRAY:-0}"
 EXTENSION_ID="${EXTENSION_ID:-$BUNDLE_ID.PacketTunnel}"
 if [[ "$NE" == "1" ]]; then
@@ -433,6 +434,35 @@ if [[ "$OVPN" == "1" || "$OVPN" == "check" ]]; then
   fi
 fi
 
+# The privileged helper carries GRE only. The PPP session and SOCKS listener
+# live in the same unprivileged executable as the OpenVPN tunnel stack.
+PPTP_HELPER=""
+if [[ "$PPTP" == "1" || "$PPTP" == "check" ]]; then
+  swift build -c "$CONFIG" --product LumenPPTPGRE
+  if [[ "$PPTP" == "1" ]]; then
+    [[ "$SANDBOX" != "1" ]] || { echo "error: PPTP=1 needs SANDBOX=0" >&2; exit 1; }
+    if [[ ! -x "$APP/Contents/MacOS/LumenTunnel" ]]; then
+      swift build -c "$CONFIG" --product LumenTunnel
+      copy_swift_executable "$BIN_DIR/LumenTunnel" "$APP/Contents/MacOS/LumenTunnel"
+      OVPN_PROGRAMS+=("$APP/Contents/MacOS/LumenTunnel")
+    fi
+    PPTP_HELPER="$APP/Contents/MacOS/LumenPPTPGRE"
+    copy_swift_executable "$BIN_DIR/LumenPPTPGRE" "$PPTP_HELPER"
+    PPTP_LABEL="$BUNDLE_ID.PPTPGRE"
+    PPTP_PLIST="$APP/Contents/Library/LaunchDaemons/$PPTP_LABEL.plist"
+    mkdir -p "$(dirname "$PPTP_PLIST")" "$APP/Contents/Resources/ThirdParty/PPTP"
+    /usr/bin/plutil -create xml1 "$PPTP_PLIST"
+    /usr/bin/plutil -insert Label -string "$PPTP_LABEL" "$PPTP_PLIST"
+    /usr/bin/plutil -insert BundleProgram -string "Contents/MacOS/LumenPPTPGRE" "$PPTP_PLIST"
+    /usr/bin/plutil -insert ProgramArguments -json '["LumenPPTPGRE"]' "$PPTP_PLIST"
+    /usr/bin/plutil -insert ProgramArguments.1 -string "$BUNDLE_ID" "$PPTP_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :MachServices dict" -c "Add :MachServices:$PPTP_LABEL bool true" "$PPTP_PLIST"
+    /usr/bin/plutil -lint "$PPTP_PLIST"
+    cp Sources/CLwIP/lwip/COPYING "$APP/Contents/Resources/ThirdParty/PPTP/lwIP-COPYING.txt"
+    cp Resources/PPTP-lwIP-NOTICES.txt "$APP/Contents/Resources/ThirdParty/PPTP/"
+  fi
+fi
+
 # The relay of links (docs/TUNNEL.md, "Links"): Xray-core from its pinned source, the same bytes
 # scripts/xray.lock records for each architecture this app is built for (a universal app gets a
 # universal relay), whoever built it.
@@ -525,6 +555,9 @@ for program in ${OVPN_PROGRAMS[@]+"${OVPN_PROGRAMS[@]}"}; do
   codesign --force --options runtime "$TIMESTAMP" --identifier "$BUNDLE_ID.$(basename "$program")" \
     --sign "$SIGN_IDENTITY" "$program"
 done
+if [[ -n "$PPTP_HELPER" ]]; then
+  codesign --force --options runtime "$TIMESTAMP" --identifier "$PPTP_LABEL" --sign "$SIGN_IDENTITY" "$PPTP_HELPER"
+fi
 codesign --force --options runtime "$TIMESTAMP" \
   --entitlements "$ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" "$APP"

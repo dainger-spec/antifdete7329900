@@ -18,6 +18,10 @@ if CommandLine.arguments.dropFirst().first == "--version" {
     exit(0)
 }
 
+if CommandLine.arguments.dropFirst().first == "--pptp" {
+    exit(PPTPProgram.run())
+}
+
 func say(_ line: String) {
     fputs("LumenTunnel: \(line)\n", stderr)
 }

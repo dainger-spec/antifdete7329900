@@ -4885,3 +4885,35 @@
 "vm.templates.changed" = "The list changed. Reopen templates to continue.";
 "profiles.filtered" = "Showing %1$ld of %2$ld";
 "profiles.filteredRunning" = "Showing %1$ld of %2$ld · %3$ld running";
+
+/* PPTP connections */
+"proxies.addChoice.pptp" = "PPTP";
+"proxies.addChoice.pptp.detail" = "Enter a VPN server, username and password.";
+"pptp.add.title" = "Add PPTP connection";
+"pptp.edit.title" = "Edit PPTP connection";
+"pptp.subtitle" = "PPTP is a legacy VPN protocol. Its protection is limited, even with MPPE enabled.";
+"pptp.host" = "Server";
+"pptp.port" = "Port";
+"pptp.encryption" = "Require MPPE encryption";
+"pptp.unencrypted" = "With this off, the server can receive your password and traffic without encryption.";
+"pptp.enable" = "Enable PPTP helper";
+"pptp.approve" = "Approve helper in System Settings";
+"pptp.test" = "Test connection";
+"pptp.testing" = "Connecting…";
+"pptp.test.passed" = "The VPN server accepted the connection.";
+"pptp.failure.notInBuild" = "This build cannot run PPTP connections.";
+"pptp.failure.permission" = "Enable the PPTP helper and approve it in System Settings.";
+"pptp.failure.serverNotFound" = "No IPv4 address was found for the VPN server.";
+"pptp.failure.gre" = "The PPTP data channel could not be opened. Check the helper and whether your network allows GRE.";
+"pptp.failure.control" = "Could not communicate with the PPTP server. Check the server and TCP port.";
+"pptp.failure.refused" = "The PPTP server refused the call.";
+"pptp.failure.timedOut" = "The PPTP server did not complete the connection in time. Check that your network allows GRE.";
+"pptp.failure.authentication" = "The PPTP server refused authentication.";
+"pptp.failure.negotiation" = "The server did not agree on the PPP connection settings. Check the encryption setting with your provider.";
+"pptp.failure.request" = "Could not start the PPTP connection. Check the server and credentials.";
+"pptp.failure.closed" = "The PPTP connection ended.";
+"launch.error.pptp" = "Could not start “%1$@” through PPTP. %2$@";
+"launch.pptpLost" = "“%1$@” stopped when the PPTP connection dropped. %2$@";
+"vm.error.pptp" = "Could not connect to PPTP";
+"vm.error.pptpEnded" = "The PPTP connection dropped";
+"vm.error.pptpEnded.detail" = "Start the machine again after checking the VPN connection.";

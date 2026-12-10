@@ -31,6 +31,7 @@ public final class TunnelServer {
         case parentGone
         case packetSocketClosed(Int32)
         case listenerFailed(Int32)
+        case pptpEnded(String)
         /// The app's end of the lifeline closed: the app is gone.
         case lifelineCut
 
@@ -41,6 +42,7 @@ public final class TunnelServer {
             case .parentGone: return "OpenVPN is gone"
             case .packetSocketClosed(let code): return "OpenVPN's packet socket closed (\(code))"
             case .listenerFailed(let code): return "the listening socket failed (\(code))"
+            case .pptpEnded(let reason): return reason
             }
         }
     }
@@ -72,6 +74,7 @@ public final class TunnelServer {
     private var wakeWrite: Int32 = -1
     private var stopRequested = false
     private let parent: pid_t
+    private let pptp: PPTPTransport?
     private var started = false
     private var buffer = [UInt8](repeating: 0, count: 65_536)
 
@@ -79,8 +82,13 @@ public final class TunnelServer {
     /// stops `run`.
     public var wakeDescriptor: Int32 { wakeWrite }
 
-    public init(settings: TunnelSettings, tuning: Tuning = Tuning(), watchParent: Bool = true) {
+    public convenience init(settings: TunnelSettings, tuning: Tuning = Tuning(), watchParent: Bool = true) {
+        self.init(settings: settings, tuning: tuning, watchParent: watchParent, pptp: nil)
+    }
+
+    init(settings: TunnelSettings, tuning: Tuning = Tuning(), watchParent: Bool = true, pptp: PPTPTransport?) {
         self.settings = settings
+        self.pptp = pptp
         self.tuning = tuning
         self.parent = watchParent ? TunnelSystem.parentProcess : 0
         var ends: [Int32] = [0, 0]
@@ -123,9 +131,11 @@ public final class TunnelServer {
         // Bursts the far side of the pair has not read yet stay here rather than being dropped.
         TunnelSystem.setBuffer(settings.packetSocket, SO_RCVBUF, bytes: 1 << 20)
         TunnelSystem.setBuffer(settings.packetSocket, SO_SNDBUF, bytes: 1 << 20)
-        lumen_net_start(packetOutput, Unmanaged.passUnretained(self).toOpaque(), UInt16(clamping: settings.mtu))
-        lumen_net_set_ipv4(settings.ipv4?.bytes ?? [0, 0, 0, 0])
-        lumen_net_set_ipv6(settings.ipv6?.bytes ?? [UInt8](repeating: 0, count: 16))
+        if pptp == nil {
+            lumen_net_start(packetOutput, Unmanaged.passUnretained(self).toOpaque(), UInt16(clamping: settings.mtu))
+            lumen_net_set_ipv4(settings.ipv4?.bytes ?? [0, 0, 0, 0])
+            lumen_net_set_ipv6(settings.ipv6?.bytes ?? [UInt8](repeating: 0, count: 16))
+        }
         resolver = TunnelResolver(servers: settings.dnsServers, families: families, tuning: tuning.resolver,
                                   later: { [unowned self] work in self.deferred.append(work) })
     }
@@ -148,9 +158,10 @@ public final class TunnelServer {
         let now = TunnelSystem.now
         var entries: [pollfd] = []
         entries.append(pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0))
-        entries.append(pollfd(fd: settings.packetSocket, events: Int16(POLLIN), revents: 0))
+        entries.append(pollfd(fd: settings.packetSocket, events: pptp?.greEvents ?? Int16(POLLIN), revents: 0))
         entries.append(pollfd(fd: settings.listeningSocket, events: clients.count < tuning.maximumClients ? Int16(POLLIN) : 0, revents: 0))
         entries.append(pollfd(fd: settings.lifeline ?? -1, events: Int16(POLLIN), revents: 0))
+        if let pptp { entries.append(pollfd(fd: pptp.control, events: pptp.controlEvents, revents: 0)) }
         let fixed = entries.count
         var order: [Int32] = []
         for (descriptor, client) in clients {
@@ -178,12 +189,15 @@ public final class TunnelServer {
             if read(lifeline, &byte, 1) <= 0 { return .lifelineCut }
         }
         let packetEvents = entries[1].revents
-        if packetEvents & Int16(POLLIN) != 0 {
+        if let pptp {
+            pptp.step(control: entries[4].revents, gre: packetEvents)
+            if let failure = pptp.failure { return .pptpEnded(failure.rawValue) }
+        } else if packetEvents & Int16(POLLIN) != 0 {
             if let ending = readPackets() { return ending }
         } else if packetEvents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
             return .packetSocketClosed(0)
         }
-        lumen_net_poll_timers()
+        if pptp == nil { lumen_net_poll_timers() }
         runDeferred()
         resolver.tick(now: TunnelSystem.now)
         runDeferred()

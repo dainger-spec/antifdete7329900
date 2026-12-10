@@ -56,7 +56,7 @@ public enum WebRTCProtectionNotice: String, Equatable, Sendable, CaseIterable {
 
     /// A profile that would carry WebRTC through its proxy if the guard worked.
     public static func wants(proxyKind: ProxySettings.Kind?, webRTC: WebRTCPolicy) -> Bool {
-        (proxyKind == .socks5 || proxyKind == .xray) && webRTC != .disabled
+        proxyKind?.carriesUDP == true && webRTC != .disabled
     }
 }
 

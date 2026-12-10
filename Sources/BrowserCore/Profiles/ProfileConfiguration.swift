@@ -429,7 +429,9 @@ public struct ProfileConfiguration: Codable, Equatable, Sendable {
     /// refuses the whole file as a newer version's rather than take it for damaged, start the profile
     /// without it, or write it back. 1 otherwise, written as before (no key).
     /// Format 3 keeps older clients from silently opening tabs without the requested check.
+    /// Format 4 prevents an older version from opening or rewriting a PPTP configuration.
     public var format: Int {
+        if proxy?.kind == .pptp { return 4 }
         if checkPrivateRelayAtLaunch { return 3 }
         return proxy?.localRelay != nil ? 2 : 1
     }
@@ -587,6 +589,9 @@ public struct ProxySettings: Codable, Equatable, Sendable {
         /// that relay as through a SOCKS5 proxy on 127.0.0.1 (`ProxyRoutes`, docs/TUNNEL.md, "Links").
         /// `host` and `port` are the link's server, for showing and comparing.
         case xray
+        case pptp
+
+        var carriesUDP: Bool { self != .httpConnect }
     }
 
     public var kind: Kind
@@ -603,6 +608,8 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     /// port — and `username`/`password` its auth-user-pass. Nil for every other proxy, and not
     /// written then: a version without it reads the settings as before.
     public var openVPN: OpenVPNSettings?
+    /// Set only when the user explicitly permits a PPTP connection without MPPE.
+    public var pptpAllowsUnencrypted: Bool?
     /// `.xray` only: the share link as it was pasted (`ShareLink`). It holds the server's secret — a
     /// user id or a password — so it is kept as `password` is: in the encrypted settings and proxy
     /// list, never logged, and given to the relay alone.
@@ -610,7 +617,7 @@ public struct ProxySettings: Codable, Equatable, Sendable {
 
     public init(kind: Kind, host: String, port: Int, username: String? = nil, password: String? = nil,
                 tlsToProxy: Bool = false, excludedDomains: [String] = [], openVPN: OpenVPNSettings? = nil,
-                link: String? = nil) {
+                link: String? = nil, pptpAllowsUnencrypted: Bool? = nil) {
         self.kind = kind
         self.host = host
         self.port = port
@@ -620,6 +627,7 @@ public struct ProxySettings: Codable, Equatable, Sendable {
         self.excludedDomains = excludedDomains
         self.openVPN = openVPN
         self.link = link
+        self.pptpAllowsUnencrypted = pptpAllowsUnencrypted
     }
 
     /// The endpoint alone, for display without a proxy's login or password.
@@ -640,9 +648,8 @@ public struct ProxySettings: Codable, Equatable, Sendable {
         return try? ShareLink.parse(link)
     }
 
-    /// A proxy that can carry UDP (SOCKS5's UDP ASSOCIATE): a SOCKS5 proxy, and a share link's, whose
-    /// relay is one (`XrayConfig`). The launch still asks whether it does (`ProxyUDPCheck`).
-    public var carriesUDP: Bool { kind == .socks5 || kind == .xray }
+    /// Whether the protocol or its local relay can carry UDP. The launch still tests the connection.
+    public var carriesUDP: Bool { kind.carriesUDP }
 
     /// What may be shown and logged of the proxy: "VLESS host:port" for a link — never its secret —
     /// and "host:port" for the others.
@@ -658,6 +665,7 @@ public struct ProxySettings: Codable, Equatable, Sendable {
         case xray
         /// An OpenVPN connection's (`openVPN`): OpenVPN and its tun program, loopback only.
         case openVPN
+        case pptp
     }
 
     /// The relay a launch starts for this proxy before anything asks it, or nil for a proxy reached
@@ -667,6 +675,7 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     /// (`ProfileConfiguration.format`, docs/UPDATES.md R4).
     public var localRelay: LocalRelay? {
         if kind == .xray { return .xray }
+        if kind == .pptp { return .pptp }
         return openVPN != nil ? .openVPN : nil
     }
 
@@ -677,11 +686,21 @@ public struct ProxySettings: Codable, Equatable, Sendable {
             throw CoreError.invalidConfiguration("proxy host must be a bare host name or IP address, not “\(host)”")
         }
         guard (1...65535).contains(port) else { throw CoreError.invalidConfiguration("proxy port out of range") }
-        if tlsToProxy && kind == .socks5 {
+        if tlsToProxy && kind != .httpConnect {
             throw CoreError.invalidConfiguration("TLS to proxy is only supported for HTTP CONNECT proxies")
         }
         if (username == nil) != (password == nil) {
             throw CoreError.invalidConfiguration("proxy username and password must both be set or both empty")
+        }
+        if kind == .pptp {
+            guard let username, let password,
+                  (1...255).contains(username.utf8.count), (1...255).contains(password.utf8.count),
+                  !username.utf8.contains(0), !password.utf8.contains(0), !Self.isIPv6(host),
+                  openVPN == nil, link == nil, excludedDomains.isEmpty else {
+                throw CoreError.invalidConfiguration("PPTP requires an IPv4 host and a user name and password")
+            }
+        } else if pptpAllowsUnencrypted != nil {
+            throw CoreError.invalidConfiguration("the PPTP encryption setting requires a PPTP connection")
         }
         try validateOpenVPN()
         guard kind == .xray else {

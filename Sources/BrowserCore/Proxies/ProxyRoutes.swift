@@ -52,6 +52,10 @@ public final class ProxyRoutes: @unchecked Sendable {
             guard let openVPN = proxy.openVPN else { return nil }
             let identity = [openVPN.configuration, proxy.username ?? "", proxy.password ?? ""].joined(separator: "\u{0}")
             return "openvpn:" + SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        case .pptp?:
+            let identity = [proxy.host.lowercased(), String(proxy.port), proxy.username ?? "", proxy.password ?? "",
+                            proxy.pptpAllowsUnencrypted == true ? "plain" : "mppe"].joined(separator: "\u{0}")
+            return "pptp:" + SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         case nil:
             return nil
         }

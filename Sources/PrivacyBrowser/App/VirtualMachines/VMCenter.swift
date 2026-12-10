@@ -1040,7 +1040,7 @@ final class VMCenter: ObservableObject {
                 do {
                     let route = try await LocalRelays.start(for: proxy, owner: attempt.launchID) { [weak self] _ in
                         guard let self, self.running[id]?.launchID == attempt.launchID else { return }
-                        self.relayEnded(id, openVPN: proxy.isOpenVPN)
+                        self.relayEnded(id, relay: proxy.localRelay)
                     }
                     guard self?.running[id]?.launchID == attempt.launchID else {
                         LocalRelays.stop(owner: attempt.launchID)
@@ -1053,6 +1053,8 @@ final class VMCenter: ObservableObject {
                     self.running[id] = nil
                     if case LocalRelays.Failure.openVPN(let failure) = error {
                         self.problems[id] = VMProblem(L("vm.error.openVPN"), detail: failure.text, action: .editProxy)
+                    } else if case LocalRelays.Failure.pptp(let failure) = error {
+                        self.problems[id] = VMProblem(L("vm.error.pptp"), detail: failure.text, action: .editProxy)
                     } else {
                         self.problems[id] = .keyed("vm.error.relay", action: .editProxy)
                     }
@@ -1066,16 +1068,21 @@ final class VMCenter: ObservableObject {
             }
             // A private VPN can be healthy while public geolocation hosts are
             // unreachable. Its authenticated packet tunnel is the startup check.
-            let canLaunch = proxy.isOpenVPN
-                ? OpenVPNTunnels.shared.isUp(attempt.launchID)
-                : check.isAlive
+            let canLaunch: Bool
+            switch proxy.localRelay {
+            case .openVPN: canLaunch = OpenVPNTunnels.shared.isUp(attempt.launchID)
+            case .pptp: canLaunch = PPTPTunnels.shared.isUp(attempt.launchID)
+            default: canLaunch = check.isAlive
+            }
             self.exits[id] = check.isAlive ? check : nil
             guard canLaunch else {
                 LocalRelays.stop(owner: attempt.launchID)
                 self.running[id] = nil
-                self.problems[id] = proxy.isOpenVPN
-                    ? VMProblem(L("vm.error.openVPN"), detail: OpenVPNTunnels.Failure.lost.text, action: .editProxy)
-                    : VMCenter.proxyProblem(proxy, check: check)
+                switch proxy.localRelay {
+                case .openVPN: self.problems[id] = .keyed("vm.error.openVPNEnded", action: .editProxy)
+                case .pptp: self.problems[id] = .keyed("vm.error.pptpEnded", action: .editProxy)
+                default: self.problems[id] = VMCenter.proxyProblem(proxy, check: check)
+                }
                 return
             }
             let followed = profile.followingProxy(check: check)
@@ -1234,9 +1241,13 @@ final class VMCenter: ObservableObject {
 
     /// The local relay no longer serves the machine. End the run using the same
     /// shutdown or save path as closing its window.
-    private func relayEnded(_ id: UUID, openVPN: Bool) {
+    private func relayEnded(_ id: UUID, relay: ProxySettings.LocalRelay?) {
         guard let state = running[id], state.phase != .stopping else { return }
-        problems[id] = .keyed(openVPN ? "vm.error.openVPNEnded" : "vm.error.relayEnded")
+        switch relay {
+        case .openVPN: problems[id] = .keyed("vm.error.openVPNEnded")
+        case .pptp: problems[id] = .keyed("vm.error.pptpEnded")
+        default: problems[id] = .keyed("vm.error.relayEnded")
+        }
         running[id]?.restartForTools = false
         stop(id)
     }
@@ -1669,6 +1680,8 @@ final class VMCenter: ObservableObject {
             let host = proxy.host.contains(":") ? "[\(proxy.host)]" : proxy.host
             if proxy.isOpenVPN {
                 route = "OpenVPN " + host // l10n: not text — protocol and host
+            } else if proxy.kind == .pptp {
+                route = "PPTP " + host // l10n: not text — protocol and host
             } else {
                 route = proxy.kind == .xray ? (proxy.shareLink?.scheme.displayName ?? "Xray") + " " + host : host // l10n: not text
             }

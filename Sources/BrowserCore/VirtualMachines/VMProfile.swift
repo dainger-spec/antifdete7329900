@@ -582,7 +582,7 @@ public enum VMAccent: String, CaseIterable, Sendable {
 public struct VMProfiles: Codable, Equatable, Sendable {
     /// More than a disk holds.
     public static let maximumProfiles = 200
-    static let supportedFormat = 1
+    static let supportedFormat = 2
 
     public private(set) var profiles: [VMProfile]
 
@@ -663,7 +663,9 @@ public struct VMProfiles: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(Self.supportedFormat, forKey: .format)
+        // A version without PPTP would silently skip a machine with that network exit.
+        let format = profiles.contains { $0.proxy?.kind == .pptp } ? 2 : 1
+        try c.encode(format, forKey: .format)
         try c.encode(profiles, forKey: .profiles)
     }
 

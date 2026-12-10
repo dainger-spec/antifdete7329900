@@ -50,6 +50,7 @@ public struct ProxyLocation: Codable, Equatable, Sendable {
 
     public static func endpoint(of proxy: ProxySettings) -> String {
         let address = "\(proxy.kind.rawValue)://\(proxy.host):\(proxy.port)"
+        if proxy.kind == .pptp, let key = ProxyRoutes.key(of: proxy) { return address + "#" + key }
         // A link's account on its server (its id or password), never the relay it is reached through
         // at a launch: the same link is the same place at every launch.
         if proxy.kind == .xray {

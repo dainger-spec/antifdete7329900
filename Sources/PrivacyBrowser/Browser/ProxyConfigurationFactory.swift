@@ -51,7 +51,7 @@ enum ProxyConfigurationFactory {
                                                tlsOptions: settings.tlsToProxy ? NWProtocolTLS.Options() : nil)
         case .socks5:
             configuration = ProxyConfiguration(socksv5Proxy: endpoint)
-        case .xray:
+        case .xray, .pptp:
             // Taken to its relay above.
             return [deadProxy]
         }

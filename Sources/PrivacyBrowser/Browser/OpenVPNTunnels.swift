@@ -189,7 +189,7 @@ final class OpenVPNTunnels {
         }
     }
 
-    nonisolated private static func lookUp(_ host: String) -> TunnelAddress? {
+    nonisolated static func lookUp(_ host: String) -> TunnelAddress? {
         if let literal = TunnelAddress(host) { return literal }
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
@@ -555,7 +555,7 @@ final class OpenVPNTunnel {
 }
 
 /// Lines from a pipe, handed to the main actor.
-private final class LineReader: @unchecked Sendable {
+final class LineReader: @unchecked Sendable {
     private let handle: FileHandle
     private var pending = Data()
 

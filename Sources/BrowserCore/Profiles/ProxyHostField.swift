@@ -16,6 +16,7 @@ public struct ProxyHostField: Equatable, Sendable {
     public var kind: ProxySettings.Kind?
     /// `https://` means TLS to the proxy, `http://` means none.
     public var tlsToProxy: Bool?
+    public var pptpAllowsUnencrypted: Bool?
 
     public init(host: String, port: Int? = nil, username: String? = nil, password: String? = nil,
                 kind: ProxySettings.Kind? = nil, tlsToProxy: Bool? = nil) {
@@ -96,6 +97,8 @@ public struct ProxyHostField: Equatable, Sendable {
         if let separator = text.range(of: "://") {
             switch text[..<separator.lowerBound].lowercased() {
             case "socks5", "socks5h", "socks": field.kind = .socks5
+            case "pptp": field.kind = .pptp
+            case "pptp+plain": field.kind = .pptp; field.pptpAllowsUnencrypted = true
             case "http": field.kind = .httpConnect; field.tlsToProxy = false
             case "https": field.kind = .httpConnect; field.tlsToProxy = true
             case let scheme: return fail(.unsupportedScheme(scheme))

@@ -197,7 +197,7 @@ told apart in the list by a fingerprint of the configuration, and so is where ea
   their licenses in the same folder.
 - **lwIP** (BSD-3-Clause): in LumenTunnel; its license in the same folder
   (`lwIP-COPYING.txt`) and in `Sources/CLwIP/lwip/COPYING`.
-- PPTP is not supported: it is insecure.
+- PPTP has a separate [setup and connection path](PPTP.md).
 
 What remains for a release: publishing the source tarballs next to each release's download
 (release.sh does not upload them yet), which makes the written offer unnecessary.

@@ -202,7 +202,11 @@ public enum ProxyListImport {
         if proxy.kind == .xray { return proxy.link ?? "" }
         var line = ""
         if kindKnown {
-            line += proxy.kind == .socks5 ? "socks5://" : (proxy.tlsToProxy ? "https://" : "http://")
+            switch proxy.kind {
+            case .pptp: line += proxy.pptpAllowsUnencrypted == true ? "pptp+plain://" : "pptp://"
+            case .socks5: line += "socks5://"
+            default: line += proxy.tlsToProxy ? "https://" : "http://"
+            }
         }
         if let user = proxy.username, !user.isEmpty {
             line += ProxyList.userInfo(user) + ":" + ProxyList.userInfo(proxy.password ?? "") + "@"
@@ -291,12 +295,15 @@ public enum ProxyListImport {
         case .success(let read): field = read
         case .failure(let failure): return .failure(ReasonError(reason: .unreadable(failure.problem)))
         }
-        guard let port = field.port else { return .failure(ReasonError(reason: .missingPort)) }
         // A placeholder while the type is unknown: SOCKS5, the type most proxy lists hand out.
         let kind = field.kind ?? defaultKind ?? .socks5
+        guard let port = field.port ?? (kind == .pptp ? 1723 : nil) else {
+            return .failure(ReasonError(reason: .missingPort))
+        }
         let proxy = ProxySettings(kind: kind, host: field.host, port: port,
                                   username: field.username, password: field.username == nil ? nil : (field.password ?? ""),
-                                  tlsToProxy: kind == .httpConnect && field.tlsToProxy == true)
+                                  tlsToProxy: kind == .httpConnect && field.tlsToProxy == true,
+                                  pptpAllowsUnencrypted: field.pptpAllowsUnencrypted)
         // What ProxyHostField accepted always validates; checked anyway, as a profile would be.
         guard (try? proxy.validate()) != nil else {
             return .failure(ReasonError(reason: .unreadable(.invalidHost(field.host))))

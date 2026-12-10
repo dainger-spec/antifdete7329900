@@ -1,10 +1,7 @@
 import XCTest
 @testable import BrowserCore
 
-/// The two kinds of proxy a relay of the app's carries — a share link's (Xray) and an OpenVPN
-/// connection — as one: which relay a proxy needs (`ProxySettings.localRelay`), how its route is
-/// known and handed over (`ProxyRoutes`), and the one format rule that keeps both from 0.1.17 and
-/// earlier while every other profile stays readable there (docs/UPDATES.md §4).
+/// Relay selection, per-connection routes, and compatibility with earlier formats.
 final class LocalRelayTests: XCTestCase {
     private func link() throws -> ProxySettings { try ProxySettings(shareLink: XrayLinkProxyTests.reality) }
 
@@ -75,7 +72,7 @@ final class LocalRelayTests: XCTestCase {
             XCTAssertThrowsError(try DocumentFormat.check(data, supported: 3, what: "proxies.bin"))
             XCTAssertNoThrow(try DocumentFormat.check(data, supported: ProxyList.supportedFormat, what: "proxies.bin"))
         }
-        XCTAssertEqual(ProxyList.supportedFormat, 4, "one bump for the two")
+        XCTAssertGreaterThanOrEqual(ProxyList.supportedFormat, 4)
     }
 
     /// A profile export (`.pbprofile`): 4 for either, 2 (3 with a one-time code) otherwise.
@@ -91,6 +88,48 @@ final class LocalRelayTests: XCTestCase {
             XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 4)
         }
         XCTAssertGreaterThanOrEqual(ProfileTransfer.format, 4)
+    }
+
+    func testPPTPRoundTripsAndProtectsDocumentsWhenDowngrading() throws {
+        let proxy = ProxySettings(kind: .pptp, host: "vpn.example.net", port: 1723,
+                                  username: "alice", password: "test-password", pptpAllowsUnencrypted: true)
+        try proxy.validate()
+        XCTAssertEqual(proxy.localRelay, .pptp)
+        var configuration = ProfileConfiguration()
+        configuration.proxy = proxy
+        let config = try JSONCoding.encoder.encode(configuration)
+        XCTAssertThrowsError(try DocumentFormat.check(config, supported: 3, what: "config.bin"))
+        XCTAssertEqual(try ProfileRepository.decodeConfiguration(config).proxy, proxy)
+        let list = ProxyList(entries: [ProxyListEntry(proxy: proxy)])
+        let proxies = try JSONCoding.encoder.encode(list)
+        XCTAssertThrowsError(try DocumentFormat.check(proxies, supported: 4, what: "proxies.bin"))
+        XCTAssertEqual(try JSONCoding.decoder.decode(ProxyList.self, from: proxies).entries.first?.proxy, proxy)
+        let vm = VMProfile(name: "PPTP", proxy: proxy)
+        let machines = try JSONCoding.encoder.encode(VMProfiles(profiles: [vm]))
+        XCTAssertThrowsError(try DocumentFormat.check(machines, supported: 1, what: "vms.bin"))
+        XCTAssertEqual(try JSONCoding.decoder.decode(VMProfiles.self, from: machines).profiles.first?.proxy, proxy)
+        let ordinaryMachines = try JSONCoding.encoder.encode(VMProfiles(profiles: [.init(name: "Direct")]))
+        XCTAssertEqual(DocumentFormat.declared(in: ordinaryMachines), 1)
+        let documents = ProfileTransfer.Documents(passwords: [], history: nil, bookmarks: nil, warmUpPlan: nil)
+        XCTAssertEqual(ProfileTransfer.exportFormat(configuration: configuration, documents: documents), 6)
+    }
+
+    func testPPTPReachesOnlyItsAuthenticatedLocalRoute() throws {
+        let routes = ProxyRoutes()
+        let proxy = ProxySettings(kind: .pptp, host: "vpn.example.net", port: 1723,
+                                  username: "alice", password: "test-password")
+        var plain = proxy
+        plain.pptpAllowsUnencrypted = true
+        let key = try XCTUnwrap(ProxyRoutes.key(of: proxy))
+        XCTAssertNotEqual(ProxyRoutes.key(of: plain), key)
+        XCTAssertNil(routes.connectable(proxy))
+        let route = ProxyRoutes.Route(port: 43210, username: "generated", password: "test-secret")
+        let id = UUID()
+        routes.add(route, for: key, id: id)
+        XCTAssertEqual(routes.connectable(proxy), ProxyRoutes.socks5(route))
+        XCTAssertNil(routes.connectable(plain))
+        routes.remove(id: id)
+        XCTAssertNil(routes.connectable(proxy))
     }
 
     // MARK: Routes

@@ -420,11 +420,13 @@ final class ProxyListTests: XCTestCase {
         XCTAssertEqual(list.entries.first?.label, "kept")
         XCTAssertNil(list.entries.first?.lastCheck)
 
-        try SecureFile.write(AEAD.seal(Data(#"{"format": 5, "entries": []}"#.utf8), key: ProxyList.file(for: vault).key,
+        let supported = ProxyList.supportedFormat
+        let newer = Data(#"{"format": \#(supported + 1), "entries": []}"#.utf8)
+        try SecureFile.write(AEAD.seal(newer, key: ProxyList.file(for: vault).key,
                                        aad: "proxy-list:v1:\(vault.vaultID.uuidString)"),
                              to: root.appendingPathComponent("proxies.bin"))
         XCTAssertThrowsError(try ProxyList.load(from: vault)) { error in
-            XCTAssertEqual(error as? CoreError, .newerFormat(what: "proxies.bin", found: 5, supported: 4))
+            XCTAssertEqual(error as? CoreError, .newerFormat(what: "proxies.bin", found: supported + 1, supported: supported))
         }
     }
 

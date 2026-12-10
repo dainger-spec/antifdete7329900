@@ -116,7 +116,7 @@ var targets: [Target] = [
     // Platform-independent, tested on Linux and macOS; run by LumenTunnel.
     .target(
         name: "OpenVPNStack",
-        dependencies: ["CLwIP", "OpenVPNLink"],
+        dependencies: ["CLwIP", "OpenVPNLink", "PPTPLink"],
         path: "Sources/OpenVPNStack"
     ),
     .testTarget(
@@ -170,12 +170,14 @@ products.append(.executable(name: "vmnet-interop", targets: ["vmnet-interop"]))
 #endif
 
 #if os(macOS)
+products.append(.executable(name: "LumenPPTPGRE", targets: ["LumenPPTPGRE"]))
 targets.append(contentsOf: [
     .target(
         name: "TunnelTransport",
         dependencies: ["TunnelCore"],
         path: "Sources/TunnelTransport"
     ),
+    .executableTarget(name: "LumenPPTPGRE", dependencies: ["PPTPLink"]),
     .executableTarget(
         name: "NetworkGuardExtension",
         dependencies: ["NetworkGuardCore"],
@@ -213,7 +215,7 @@ targets.append(contentsOf: [
     .executableTarget(
         name: "PrivacyBrowser",
         dependencies: ["BrowserCore", "TunnelCore", "TunnelTransport", "NetworkGuardCore", "ObjCExceptions", "CameraRendering",
-                       "MachineCover", "ProjectWindows", "OpenVPNLink", "UpdateProgress"],
+                       "MachineCover", "ProjectWindows", "OpenVPNLink", "PPTPLink", "UpdateProgress"],
         path: "Sources/PrivacyBrowser"
     ),
     // The update's progress window (docs/UPDATES.md §7): the app shows it while it downloads and

@@ -32,6 +32,7 @@ enum LocalRelays {
         case xrayDidNotStart
         /// An OpenVPN connection's tunnel did not come up: OpenVPN's own reason.
         case openVPN(OpenVPNTunnels.Failure)
+        case pptp(PPTPTunnels.Failure)
 
         /// What a launch refused for it says (`ProfileManager.LaunchError`).
         func launchError(name: String) -> ProfileManager.LaunchError {
@@ -39,13 +40,17 @@ enum LocalRelays {
             case .xrayNotInBuild: return .relayNotInBuild(name: name)
             case .xrayDidNotStart: return .relayDidNotStart(name: name)
             case .openVPN(let failure): return .openVPN(name: name, reason: failure.text)
+            case .pptp(let failure): return .pptp(name: name, reason: failure.text)
             }
         }
 
         /// A failure the person can mend with the login: the check says "needs credentials".
         var isCredentials: Bool {
-            guard case .openVPN(let failure) = self else { return false }
-            return failure == .credentialsNeeded || failure == .authenticationFailed
+            switch self {
+            case .openVPN(let failure): return failure == .credentialsNeeded || failure == .authenticationFailed
+            case .pptp(let failure): return failure == .authentication
+            default: return false
+            }
         }
     }
 
@@ -64,6 +69,7 @@ enum LocalRelays {
         switch relay {
         case .xray: return XrayRelays.isAvailable
         case .openVPN: return OpenVPNTunnels.shared.isAvailable
+        case .pptp: return PPTPTunnels.isAvailable
         }
     }
 
@@ -107,6 +113,27 @@ enum LocalRelays {
             tunnels[owner] = tunnel
             ProxyRoutes.shared.add(route, for: key, id: tunnel.registration)
             return route
+        case .pptp?:
+            let route: ProxyRoutes.Route
+            do {
+                route = try await PPTPTunnels.shared.start(owner: owner, proxy: proxy) { failure in
+                    guard let tunnel = tunnels.removeValue(forKey: owner) else { return }
+                    ProxyRoutes.shared.remove(id: tunnel.registration)
+                    tunnel.onLost?(failure.text)
+                }
+            } catch let failure as PPTPTunnels.Failure {
+                throw Failure.pptp(failure)
+            }
+            guard let key = ProxyRoutes.key(of: proxy) else {
+                PPTPTunnels.shared.stop(owner)
+                throw Failure.pptp(.request)
+            }
+            let tunnel = Tunnel(registration: UUID(), route: route, onLost: { reason in
+                onLost?(String(format: L("launch.pptpLost"), name, reason))
+            })
+            tunnels[owner] = tunnel
+            ProxyRoutes.shared.add(route, for: key, id: tunnel.registration)
+            return route
         case nil:
             // Never asked for a proxy reached as it is; refused all the same.
             throw Failure.xrayDidNotStart
@@ -121,6 +148,7 @@ enum LocalRelays {
         }
         // OpenVPN can be resolving or starting before it has a registered route.
         OpenVPNTunnels.shared.stop(profile: owner)
+        PPTPTunnels.shared.stop(owner)
         XrayRelays.shared.stop(owner: owner)
     }
 
@@ -128,6 +156,7 @@ enum LocalRelays {
     static func stopAll() {
         for owner in Array(tunnels.keys) { stop(owner: owner) }
         OpenVPNTunnels.shared.stopAll()
+        PPTPTunnels.shared.stopAll()
         XrayRelays.shared.stopAll()
     }
 
@@ -140,7 +169,8 @@ enum LocalRelays {
     /// `owner`'s own relay's route while it runs — not another profile's on the same proxy
     /// (`ProxyRoutes` keeps the newest for whoever asks by the proxy).
     static func route(owner: UUID) -> ProxyRoutes.Route? {
-        if let tunnel = tunnels[owner], OpenVPNTunnels.shared.isRunning(owner) { return tunnel.route }
+        if let tunnel = tunnels[owner],
+           OpenVPNTunnels.shared.isRunning(owner) || PPTPTunnels.shared.isUp(owner) { return tunnel.route }
         return XrayRelays.shared.route(owner: owner)
     }
 

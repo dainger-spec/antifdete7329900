@@ -1,14 +1,14 @@
 /// The PPTP control stream and Enhanced GRE packet formats in RFC 2637.
-enum PPTPWire {
-    enum Invalid: Error, Equatable { case controlHeader, controlLength, additionalData }
+package enum PPTPWire {
+    package enum Invalid: Error, Equatable { case controlHeader, controlLength, additionalData }
 
-    struct Control: Equatable {
-        static let headerLength = 12
-        static let maximumLength = 168
-        let type: UInt16
-        let body: [UInt8]
+    package struct Control: Equatable {
+        package static let headerLength = 12
+        package static let maximumLength = 168
+        package let type: UInt16
+        package let body: [UInt8]
 
-        var bytes: [UInt8] {
+        package var bytes: [UInt8] {
             var frame: [UInt8] = []
             frame.put(UInt16(Self.headerLength + body.count))
             frame.put(UInt16(1))
@@ -19,7 +19,7 @@ enum PPTPWire {
             return frame
         }
 
-        static func start() -> Control {
+        package static func start() -> Control {
             var body: [UInt8] = []
             body.put(UInt16(0x0100)) // PPTP 1.0
             body.put(UInt16(0))
@@ -32,7 +32,7 @@ enum PPTPWire {
             return Control(type: 1, body: body)
         }
 
-        static func outgoingCall(id: UInt16, receiveWindow: UInt16) -> Control {
+        package static func outgoingCall(id: UInt16, receiveWindow: UInt16) -> Control {
             var body: [UInt8] = []
             body.put(id)
             body.put(id) // call serial number
@@ -45,7 +45,7 @@ enum PPTPWire {
             return Control(type: 7, body: body)
         }
 
-        static func setLinkInfo(peer: UInt16) -> Control {
+        package static func setLinkInfo(peer: UInt16) -> Control {
             var body: [UInt8] = []
             body.put(peer)
             body.put(UInt16(0))
@@ -54,17 +54,19 @@ enum PPTPWire {
             return Control(type: 15, body: body)
         }
 
-        static func echo(id: UInt32) -> Control {
+        package static func echo(id: UInt32) -> Control {
             var body: [UInt8] = []
             body.put(id)
             return Control(type: 5, body: body)
         }
     }
 
-    struct ControlStream {
+    package struct ControlStream {
+        package init() {}
+
         private var pending: [UInt8] = []
 
-        mutating func read(_ bytes: [UInt8]) throws -> [Control] {
+        package mutating func read(_ bytes: [UInt8]) throws -> [Control] {
             // Callers read TCP into a bounded buffer. Bound the accumulator too.
             guard bytes.count <= 65_536 else { throw Invalid.additionalData }
             pending.append(contentsOf: bytes)
@@ -87,13 +89,13 @@ enum PPTPWire {
         }
     }
 
-    struct GRE: Equatable {
-        let callID: UInt16
-        let sequence: UInt32?
-        let acknowledgement: UInt32?
-        let payload: [UInt8]
+    package struct GRE: Equatable {
+        package let callID: UInt16
+        package let sequence: UInt32?
+        package let acknowledgement: UInt32?
+        package let payload: [UInt8]
 
-        init?(callID: UInt16, sequence: UInt32?, acknowledgement: UInt32?, payload: [UInt8]) {
+        package init?(callID: UInt16, sequence: UInt32?, acknowledgement: UInt32?, payload: [UInt8]) {
             guard payload.count <= Int(UInt16.max),
                   payload.isEmpty == (sequence == nil),
                   sequence != nil || acknowledgement != nil else { return nil }
@@ -103,7 +105,7 @@ enum PPTPWire {
             self.payload = payload
         }
 
-        init?(_ packet: [UInt8]) {
+        package init?(_ packet: [UInt8]) {
             guard packet.count >= 8, packet[0] & 0xef == 0x20, packet[1] & 0x7f == 1,
                   packet.uint16(at: 2) == 0x880b else { return nil }
             let hasSequence = packet[0] & 0x10 != 0
@@ -115,7 +117,7 @@ enum PPTPWire {
                       payload: Array(packet.dropFirst(header)))
         }
 
-        var bytes: [UInt8] {
+        package var bytes: [UInt8] {
             var packet: [UInt8] = [sequence == nil ? 0x20 : 0x30, acknowledgement == nil ? 0x01 : 0x81]
             packet.put(UInt16(0x880b))
             packet.put(UInt16(payload.count))
@@ -127,27 +129,27 @@ enum PPTPWire {
         }
 
         // Sequence numbers wrap at two to the power of 32.
-        static func isAfter(_ candidate: UInt32, _ previous: UInt32) -> Bool {
+        package static func isAfter(_ candidate: UInt32, _ previous: UInt32) -> Bool {
             Int32(bitPattern: candidate &- previous) > 0
         }
     }
 }
 
 extension Array where Element == UInt8 {
-    func uint16(at index: Int) -> UInt16 {
+    package func uint16(at index: Int) -> UInt16 {
         UInt16(self[index]) << 8 | UInt16(self[index + 1])
     }
 
-    func uint32(at index: Int) -> UInt32 {
+    package func uint32(at index: Int) -> UInt32 {
         UInt32(uint16(at: index)) << 16 | UInt32(uint16(at: index + 2))
     }
 
-    mutating func put(_ value: UInt16) {
+    package mutating func put(_ value: UInt16) {
         append(UInt8(value >> 8))
         append(UInt8(truncatingIfNeeded: value))
     }
 
-    mutating func put(_ value: UInt32) {
+    package mutating func put(_ value: UInt32) {
         put(UInt16(value >> 16))
         put(UInt16(truncatingIfNeeded: value))
     }

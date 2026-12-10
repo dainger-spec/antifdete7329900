@@ -14,6 +14,7 @@ enum ProxyAddChoice: String, CaseIterable, Identifiable {
     case link
     /// A provider's `.ovpn` file (docs/OPENVPN.md).
     case openVPN
+    case pptp
 
     var id: String { rawValue }
 
@@ -22,6 +23,7 @@ enum ProxyAddChoice: String, CaseIterable, Identifiable {
         case .proxy: return "network"
         case .link: return "link"
         case .openVPN: return "lock.shield"
+        case .pptp: return "network.badge.shield.half.filled"
         }
     }
 
@@ -30,6 +32,7 @@ enum ProxyAddChoice: String, CaseIterable, Identifiable {
         case .proxy: return L("proxies.addChoice.proxy")
         case .link: return L("proxies.addChoice.link")
         case .openVPN: return L("proxies.addChoice.openVPN")
+        case .pptp: return L("proxies.addChoice.pptp")
         }
     }
 
@@ -39,6 +42,7 @@ enum ProxyAddChoice: String, CaseIterable, Identifiable {
         case .proxy: return L("proxies.addChoice.proxy.detail")
         case .link: return L("proxies.addChoice.link.detail")
         case .openVPN: return L("proxies.addChoice.openVPN.detail")
+        case .pptp: return L("proxies.addChoice.pptp.detail")
         }
     }
 }
@@ -176,6 +180,8 @@ struct ProxyAddSheet: View {
     var body: some View {
         if choice == .openVPN {
             OpenVPNImportView(proxies: proxies, file: file, onAdded: onAdded)
+        } else if choice == .pptp {
+            PPTPEditView(proxies: proxies, onAdded: onAdded)
         } else {
             ProxyEditView(proxies: proxies, entry: nil, profileCount: 0, choice: choice, onOpenVPN: { url in
                 file = url

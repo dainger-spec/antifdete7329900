@@ -133,6 +133,18 @@ enum SettingsFlowCheck {
             _ = try MasterVault.create(in: root, password: password, iterations: 1_000)
             try fm.moveItem(at: staged, to: VMLibrary(vaultDirectory: root).root)
         }
+        if phase == "pptp-register" { return try checkPPTPRegistration() }
+        if phase == "pptp-live" { return try await checkPPTPLive() }
+        if phase == "vm-openvpn" {
+            try require(!fm.fileExists(atPath: root.path), "Fixture already exists")
+            let staged = base.appendingPathComponent("VirtualMachines", isDirectory: true)
+            try require(staged.resolvingSymlinksInPath() == staged.standardizedFileURL,
+                        "Use a physical fixture directory")
+            let vault = try MasterVault.create(in: root, password: password, iterations: 1_000)
+            try fm.moveItem(at: staged, to: VMLibrary(vaultDirectory: root).root)
+            try await checkVMOpenVPN(vault: vault, base: base)
+            return
+        }
         if phase == "vm-storage-display" {
             try require(!fm.fileExists(atPath: root.path), "Fixture already exists")
             let vault = try MasterVault.create(in: root, password: password, iterations: 1_000)

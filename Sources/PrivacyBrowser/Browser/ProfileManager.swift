@@ -235,6 +235,7 @@ final class ProfileManager: ObservableObject {
         case stillSealing(name: String)
         /// The profile's OpenVPN connection did not come up (docs/OPENVPN.md): why, in words.
         case openVPN(name: String, reason: String)
+        case pptp(name: String, reason: String)
         /// The profile's proxy is a share link, and this build has no relay for it (`XrayRelays`).
         case relayNotInBuild(name: String)
         /// The profile's proxy is a share link, and its relay did not start.
@@ -249,6 +250,7 @@ final class ProfileManager: ObservableObject {
             case .proxySettingsChanged: return L("launch.proxyPreflight.settingsChanged")
             case .stillSealing(let name): return String(format: L("launch.error.stillSealing"), name)
             case .openVPN(let name, let reason): return String(format: L("launch.error.openVPN"), name, reason)
+            case .pptp(let name, let reason): return String(format: L("launch.error.pptp"), name, reason)
             case .relayNotInBuild(let name): return String(format: L("launch.error.relayNotInBuild"), name)
             case .relayDidNotStart(let name): return String(format: L("launch.error.relayDidNotStart"), name)
             }
@@ -453,19 +455,21 @@ final class ProfileManager: ObservableObject {
                 return
             }
             let checksExit = BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty
-            // A successful tunnel handshake does not prove the proxy can carry a request.
-            if checksExit, !result.answered {
+            // A private PPTP network can reach the configured start page without public geolocation.
+            let verifiedPrivateRoute = proxy.localRelay == .pptp && reportsNoUpstream && diagnosis.isWorking
+            if checksExit, !verifiedPrivateRoute, !result.answered {
                 proxyLocationUnknown.insert(id)
                 throw LaunchError.proxyUnavailable(summary.name)
             }
             // A partial geo response cannot replace the last verified exit.
             if result.location?.exitIP == nil { result.location = nil }
-            if checksExit, refusesFailingProxy(), result.location == nil {
+            if checksExit, !verifiedPrivateRoute, refusesFailingProxy(), result.location == nil {
                 proxyLocationUnknown.insert(id)
                 throw LaunchError.proxyUnavailable(summary.name)
             }
 
-            if let warning = proxyLaunchWarning(name: summary.name, stored: stored, result: result, targetFailed: targetFailed) {
+            if let warning = proxyLaunchWarning(name: summary.name, stored: stored, result: result,
+                                                targetFailed: targetFailed, verifiedPrivateRoute: verifiedPrivateRoute) {
                 if result.location == nil { proxyLocationUnknown.insert(id) }
                 guard allowProxyConfirmation else { throw LaunchError.proxyConfirmationRequired(warning.message) }
                 guard confirmProxyLaunch(warning) else { return }
@@ -1357,12 +1361,13 @@ final class ProfileManager: ObservableObject {
     }
 
     private func proxyLaunchWarning(name: String, stored: ProfileConfiguration, result: ProxyGeoLookup.Result,
-                                    targetFailed: Bool) -> ProxyLaunchWarning? {
+                                    targetFailed: Bool, verifiedPrivateRoute: Bool) -> ProxyLaunchWarning? {
         var messages: [String] = []
         if targetFailed { messages.append(String(format: L("launch.proxyPreflight.target"), name)) }
         if stored.warnOnProxyIPChange, let change = result.location?.exitIPChange(since: stored.lastProxyLocation) {
             messages.append(String(format: L("launch.proxyIPChanged"), name, change.old, change.new))
-        } else if result.location == nil, BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
+        } else if result.location == nil, !verifiedPrivateRoute || stored.warnOnProxyIPChange,
+                  BuildKind.madeForRelease || !ProxyGeoLookup.services.isEmpty {
             messages.append(String(format: L("launch.proxyPreflight.unknown"), name))
         }
         guard !messages.isEmpty else { return nil }

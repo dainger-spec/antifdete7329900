@@ -529,6 +529,7 @@ public enum AutomationProfiles {
             switch proxy.kind {
             case .socks5: return proxy.isOpenVPN ? "openvpn" : "socks5"
             case .httpConnect: return "http"
+            case .pptp: return "pptp"
             case .xray: return proxy.shareLink?.scheme.prefix ?? "xray"
             }
         }

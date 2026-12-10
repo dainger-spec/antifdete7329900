@@ -100,7 +100,7 @@ final class WebRTCGateTests: XCTestCase {
         for kind in kinds {
             for policy in WebRTCPolicy.allCases {
                 XCTAssertEqual(WebRTCProtectionNotice.wants(proxyKind: kind, webRTC: policy),
-                               (kind == .socks5 || kind == .xray) && policy != .disabled, "\(String(describing: kind)) \(policy)")
+                               (kind == .socks5 || kind == .xray || kind == .pptp) && policy != .disabled, "\(String(describing: kind)) \(policy)")
             }
         }
     }

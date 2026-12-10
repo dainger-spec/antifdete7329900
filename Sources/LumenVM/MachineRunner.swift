@@ -114,7 +114,7 @@ final class MachineNetwork {
                 case .httpConnect: upstream = .httpConnect(host: proxy.host, port: proxy.port, username: proxy.username, password: proxy.password)
                 // The app gives a link's machine its relay, a SOCKS5 proxy; a link itself reaches
                 // nothing from here: no way out at all.
-                case .xray: upstream = .none
+                case .xray, .pptp: upstream = .none
                 }
             }
         case .closed, .absent:

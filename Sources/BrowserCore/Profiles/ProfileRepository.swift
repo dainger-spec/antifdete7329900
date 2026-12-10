@@ -508,7 +508,7 @@ public final class ProfileRepository: @unchecked Sendable {
     }
 
     /// See ProfileConfiguration.format. Older readers must refuse a required Private Relay check.
-    static let configurationFormat = 3
+    static let configurationFormat = 4
 
     /// A configuration's JSON, refused when a newer version wrote it: its decoder is tolerant, so
     /// without this a newer version's fields would be dropped here and the rest written back.

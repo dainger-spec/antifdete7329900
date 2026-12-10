@@ -286,6 +286,7 @@ public struct ProxyList: Codable, Equatable, Sendable {
         let base = [proxy.host.lowercased(), String(proxy.port), proxy.username ?? ""].joined(separator: "\u{0}")
         // Two OpenVPN configurations of the same server and login are two connections (other
         // certificates, keys, transports): told apart by their configuration.
+        if proxy.kind == .pptp { return base + "\u{0}pptp" }
         guard let openVPN = proxy.openVPN else { return base }
         return base + "\u{0}openvpn:" + openVPN.fingerprint
     }
@@ -462,6 +463,7 @@ public struct ProxyList: Codable, Equatable, Sendable {
     public static func sameConnection(_ a: ProxySettings, _ b: ProxySettings) -> Bool {
         identity(of: a) == identity(of: b) && a.kind == b.kind && a.tlsToProxy == b.tlsToProxy
             && (a.password ?? "") == (b.password ?? "") && a.openVPN == b.openVPN && a.link == b.link
+            && (a.pptpAllowsUnencrypted == true) == (b.pptpAllowsUnencrypted == true)
     }
 
     /// The entries as text, one per line, in the form the import reads back
@@ -542,7 +544,7 @@ public struct ProxyList: Codable, Equatable, Sendable {
     }
 
     /// The newest format of the file this version reads and writes.
-    static let supportedFormat = 4
+    static let supportedFormat = 5
 
     /// The format this list is written in.
     var format: Int { Self.format(for: entries) }
@@ -556,7 +558,9 @@ public struct ProxyList: Codable, Equatable, Sendable {
     /// (`ProxySettings.localRelay`): a version from before OpenVPN connections would read one as
     /// SOCKS5 at the VPN server and drop its configuration when it saves the list, and one from before
     /// share links skips a link's entry and would drop it the same way.
+    /// Format 5 protects lists that include PPTP from losing those entries on downgrade.
     static func format(for entries: [ProxyListEntry]) -> Int {
+        if entries.contains(where: { $0.proxy.kind == .pptp }) { return 5 }
         if entries.contains(where: { $0.proxy.localRelay != nil }) { return 4 }
         if entries.contains(where: \.hasIPChange) { return 3 }
         return entries.contains { $0.origin != .user } ? 2 : 1

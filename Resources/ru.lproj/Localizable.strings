@@ -4885,3 +4885,35 @@
 "vm.templates.changed" = "Список изменился. Откройте шаблоны заново.";
 "profiles.filtered" = "Показано %1$ld из %2$ld";
 "profiles.filteredRunning" = "Показано %1$ld из %2$ld · запущено %3$ld";
+
+/* PPTP connections */
+"proxies.addChoice.pptp" = "PPTP";
+"proxies.addChoice.pptp.detail" = "Введите сервер VPN, имя пользователя и пароль.";
+"pptp.add.title" = "Добавить подключение PPTP";
+"pptp.edit.title" = "Изменить подключение PPTP";
+"pptp.subtitle" = "PPTP — устаревший протокол VPN. Он обеспечивает ограниченную защиту даже с включённым MPPE.";
+"pptp.host" = "Сервер";
+"pptp.port" = "Порт";
+"pptp.encryption" = "Требовать шифрование MPPE";
+"pptp.unencrypted" = "Если отключить шифрование, сервер может получить пароль и трафик в открытом виде.";
+"pptp.enable" = "Включить помощник PPTP";
+"pptp.approve" = "Разрешить помощник в системных настройках";
+"pptp.test" = "Проверить подключение";
+"pptp.testing" = "Подключение…";
+"pptp.test.passed" = "Сервер VPN принял подключение.";
+"pptp.failure.notInBuild" = "Эта сборка не может запускать подключения PPTP.";
+"pptp.failure.permission" = "Включите помощник PPTP и разрешите его в системных настройках.";
+"pptp.failure.serverNotFound" = "Не удалось найти IPv4-адрес сервера VPN.";
+"pptp.failure.gre" = "Не удалось открыть канал данных PPTP. Проверьте помощник и поддержку GRE в вашей сети.";
+"pptp.failure.control" = "Не удалось связаться с сервером PPTP. Проверьте сервер и порт TCP.";
+"pptp.failure.refused" = "Сервер PPTP отклонил вызов.";
+"pptp.failure.timedOut" = "Сервер PPTP не успел установить соединение. Проверьте, пропускает ли ваша сеть GRE.";
+"pptp.failure.authentication" = "Сервер PPTP отклонил авторизацию.";
+"pptp.failure.negotiation" = "Сервер не согласовал параметры PPP. Уточните у провайдера настройки шифрования.";
+"pptp.failure.request" = "Не удалось запустить PPTP. Проверьте сервер и данные для входа.";
+"pptp.failure.closed" = "Подключение PPTP завершилось.";
+"launch.error.pptp" = "Не удалось запустить «%1$@» через PPTP. %2$@";
+"launch.pptpLost" = "«%1$@» остановился после обрыва подключения PPTP. %2$@";
+"vm.error.pptp" = "Не удалось подключиться к PPTP";
+"vm.error.pptpEnded" = "Соединение PPTP прервалось";
+"vm.error.pptpEnded.detail" = "Проверьте подключение VPN и запустите машину снова.";
