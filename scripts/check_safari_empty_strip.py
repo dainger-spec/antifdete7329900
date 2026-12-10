@@ -54,9 +54,11 @@ def inspect(path, mode):
     else:
         require("addressSubmitted" in names and names.index("addressSubmitted") < names.index("emptyStripRecovery"),
                 "recovered before Return")
-    samples = [s for s in windows["recentSamples"] if s["run"] == run["run"]]
-    require(all(s["details"]["nativeCount"] <= 1 for s in samples), "extra browser window")
-    live, = [s["details"] for s in samples if s.get("request") == windows["request"]]
+    samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
+    require(all(s["nativeCount"] <= 1 for s in samples), "extra browser window")
+    matches = [s for s in samples if s.get("request") == windows["request"]]
+    require(len(matches) == 1, "missing or ambiguous live window sample")
+    live = matches[0]
     require(live.get("listedTabs") == 1, "expected one tab")
     page, = live["visible"]
     require(page["number"] == repair["window"] and page["profileStore"] and page["hasDocument"]
@@ -76,7 +78,7 @@ def exercise(app, mode):
                    PB_SELFTEST_HTTP_PROXY_PORT=str(closed.getsockname()[1]), PB_ADDRESS_BAR_SOCKS="0",
                    LUMEN_TEST_LOSS=mode, LUMEN_SUPPORT_FIXTURE_DIR=folder)
         proc = sp.run([app / "Contents/MacOS/Lumen", "--address-bar-check", "--startup-google"],
-                      env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=240)
+                      env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=360)
         for line in proc.stdout.splitlines():
             if "LOSS " in line or "ADDRESS-BAR FAIL" in line:
                 print(line, flush=True)

@@ -15,7 +15,7 @@ jobs:
       matrix:
         runner: [macos-26, xcode-27]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       SANDBOX: '0'
       PB_GEO_SERVICES_OFF: '1'
@@ -30,6 +30,11 @@ jobs:
           CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh
       - name: Check first paint, search, interruption and session migration
         run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
+      - name: Exercise a missing first tab in an isolated copy
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 scripts/check_safari_empty_strip.py | tee build/results/empty-strip.log
       - name: Record the runtime, binary hashes and individual outcomes
         if: always()
         run: |
