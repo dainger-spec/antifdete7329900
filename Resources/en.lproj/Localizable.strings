@@ -2048,7 +2048,7 @@
 "settings.diagnostics.saved" = "Saved: %@. Send the file to support yourself.";
 "settings.diagnostics.failed" = "The file wasn’t saved: %@";
 "settings.diagnostics.reveal" = "Show in Finder";
-"settings.diagnostics.contents" = "The short report includes versions, Mac details, profile counts and check results. The separate ZIP also contains technical settings and logs.";
+"settings.diagnostics.contents" = "The short report includes versions and check results. The ZIP adds Mac and network details, window state and available launch events from the last 48 hours. It excludes screenshots, page addresses, passwords and cookies.";
 "settings.section.about" = "About";
 "settings.effect.now" = "Takes effect at once";
 "settings.effect.newTabs" = "For tabs opened from now on";

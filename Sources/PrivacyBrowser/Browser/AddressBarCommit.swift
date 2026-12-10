@@ -137,6 +137,7 @@ enum AddressBarCommit {
     }
 
     private static func noteMissingNavigation(for controller: NSObject) {
+        SupportSample.record(.missingNavigation)
         guard let intent = current, let window = intent.window,
               intent.rescued == nil, !intent.navigationStarted, !intent.editedAfterSubmit,
               intent.submittedWebsite != nil || intent.confirmedSearch != nil,
@@ -207,6 +208,7 @@ enum AddressBarCommit {
         dispatchingReturn = intent
         defer { dispatchingReturn = previous }
         if let exception = PBCatchException(action) {
+            SupportSample.exception(exception)
             if current === intent {
                 noteThrow("the Return key's event (-[NSWindow sendEvent:]) \(exception.name.rawValue)")
             }
@@ -374,6 +376,7 @@ enum AddressBarCommit {
         }
         let intent = Intent(typed: typed, window: window, page: page,
                             pageURL: page?.url ?? tab.flatMap { SafariTabs.address(of: $0) })
+        SupportSample.record(.addressSubmitted(window: window.windowNumber, selected: tab != nil, page: page != nil))
         intent.initialTabID = tab.map(ObjectIdentifier.init)
         if let previous = current, previous.window === window, previous.rescued != nil || previous.confirmedSearch != nil, let page = intent.page,
            page === previous.page, page.isLoading || (previous.rescued != nil && Date().timeIntervalSince(previous.at) < freshness) {
@@ -485,6 +488,7 @@ enum AddressBarCommit {
     private static func settle(_ intent: Intent, last: Bool) {
         guard current === intent, !intent.settled, intent.rescued == nil else { return }
         if started(intent) {
+            SupportSample.record(.addressStarted)
             intent.settled = true
             intent.observations = []
             if !intent.thrownIn.isEmpty {
@@ -525,6 +529,7 @@ enum AddressBarCommit {
 
     /// Loads what the field held at Return in the front tab of its window.
     private static func rescue(_ intent: Intent) {
+        SupportSample.record(.addressRecovery)
         guard let window = intent.window, window.isVisible || window.isMiniaturized else { return }
         let place = intent.thrownIn.first ?? intent.unavailableSearchComponent
             ?? (intent.nativeNavigationRefused ? "Safari did not create a navigation for its process swap" : nil)
@@ -626,6 +631,7 @@ enum AddressBarCommit {
 
     /// Nothing could load what was asked: the window says so, never silence.
     private static func failedToLoad(_ place: String) {
+        SupportSample.record(.addressRefused)
         log.error("Address-bar recovery could not start a load in the selected tab (\(place, privacy: .public))")
         SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
     }

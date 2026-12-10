@@ -1,0 +1,87 @@
+# Reading a Lumen support ZIP
+
+In Settings → Diagnostics choose **Collect diagnostics**. When possible collect while the
+affected window is still open. If the user already closed it, collect before trying more
+launches. Ask for the approximate local time of the incident. There is no upload in this
+flow. Treat the ZIP as private and share it only with the intended support team.
+
+## Find the launch
+
+1. Open `summary.txt`. Match the time and the launch identifier. Timestamps in the timeline
+   are UTC. Unified log lines carry their own offsets. The profile number is the position
+   in the exported `state.json`, not a number parsed from a user's profile name. A profile
+   that is locked or no longer listed can have a null number.
+2. Check `manifest.json` for missing sources and limits. A missing event can mean the event
+   was never reached, the process stopped, the OS withheld evidence, or collection missed it.
+3. In `state/launches.json`, compare the affected run with a successful run. Use the same
+   run ID in `logs/profile-timeline.jsonl`. Within a run, elapsedMS uses system uptime from
+   the manager's start of the attempt. PID identifies the process concerned, including when
+   the manager reports the child's exit. Separate windows using the window number.
+4. Inspect `state/windows.json`. Match the top-level request UUID to the sample and its run ID.
+   Live replies are included even if the journal could not save them.
+   Other samples are captured at the first confirmed frame, opening deadlines and notices.
+   The live request has a shared two-second deadline across children. An unanswered request
+   does not, on its own, prove a hang. Only native windows are counted, including minimized
+   windows. Up to 16 are described per sample. No pixels are captured.
+5. Match the PID and time to the Lumen logs, framework signals and any matching crash.
+   Framework warnings also occur on healthy launches. Compare the same stage on both runs.
+
+## Interpreting a white page
+
+| Observation | Next evidence to inspect |
+| --- | --- |
+| No child started | Check proxy preflight, authorization, archive conflicts and home preparation. A cancelled launch can stop here too. |
+| Child exited before nativeWindowReady | Check the last stage, process exit signal, store preparation, compatibility inventory and crash offsets. |
+| A window exists but has zero listed tabs | Check clustering overrides, attachment changes, invalidInsertion, missingNavigation and the exception stack. A missing tab count is unknown. |
+| submitted with accepted false | WebKit did not return a navigation or threw. This alone says nothing about the proxy. Identical refusals can be sampled once per five seconds. |
+| provisionalFailure | Check the error domain, code, underlying code, whether it matched the opening request and any later retry or commit. URL error -999 often accompanies a superseded request. |
+| committed followed by deadline | Inspect the frame check, selected tab, visibility, loading progress and WebContent PID. A committed history item can also be an error page. |
+| frameConfirmed | The existing document readiness check saw the expected document through two animation frames. This cannot verify visible pixels or future navigations. |
+| noticeShown | Inspect the preceding exception or addressRefused. The same dialog can have multiple causes. Follow the stack in the timeline and the scoped logs. |
+
+`safari-chrome.txt` runs in a temporary home with a closed proxy. Its optional clustering
+answer is a capability observation at export. The launch's clustering event records which
+overrides actually installed. Neither establishes what a particular user's unmodified
+Safari would have done earlier. Export never calls the original capability getter in a live
+profile, navigates a page, changes a proxy or opens a replacement browser window.
+
+## Network and system evidence
+
+* `state.json` contains the profile settings and any matching **cached** proxy verdict,
+  measurement time, latency and UDP result. Compare with the launch's proxyProbe,
+  proxyResponse, webRTCProbe and webRTCDecision. A configured relay cannot prove that a
+  specific call connected. Transport samples include web view, proxy and TLS check counts.
+* `state/network.json` describes global route presence, interface family, DNS server count
+  and system proxy flags at export. These do not establish the actual exit IP of a page.
+  `state/network-guard.json` requests aggregate counters from Lumen's signed guard only.
+* `state/system.json` gives hardware, OS build, uptime, disk space, memory pressure when
+  available, screen dimensions and resource use of the manager and its known children.
+* `logs/framework-signals-30m.jsonl` projects selected Safari, WebKit and network error or
+  fault records in up to 48 recent profile processes to known categories and signals.
+  No Apple message bodies are copied. The other logs are limited to Lumen's subsystems.
+* `state/crashes.json` checks up to 24 recent LumenProfile IPS files smaller than 4 MiB.
+  It requires the recorded child PID and launch time within five seconds. Only recognized
+  exception families, a numeric termination code and selected frame offsets are retained.
+  An empty list does not exclude a WebContent crash or an OS kill.
+
+## Storage and validation
+
+The manager writes typed launch events in its local vault directory under
+`Support.noindex`. Profile processes send bounded technical fields over the existing
+channel. The journal is separate from encrypted browsing data. It contains random local
+profile IDs, timestamps, technical settings, counters, failure codes and process metadata.
+The directory is owner-only, excluded from backup where supported, and denied to the hosted
+profile sandbox. Two generations of at most 1 MiB each rotate on writes. Inactive files
+can remain on disk until another launch. Export reads up to 48 hours and decodes records
+again. Previous app versions cannot supply these events retroactively. The in-process
+fallback has no separate child journal. The whole ZIP payload is capped at 16 MiB plus
+manifest and ZIP framing. Unified logs have separate collection deadlines and size limits.
+
+Run `PB_SELFTEST_ONLY=diagnostics <app>/Contents/MacOS/Lumen --self-test` for the archive,
+privacy canaries, rotation, expiry, malformed records, link refusal and crash matching.
+The shared self-test preamble also checks the kernel UDP socket table. Run
+`COLD_TAB_ONLY=1 scripts/address_bar_check.sh <app> <output> google` for two disposable
+native profiles. The fixture collects a real ZIP from each open profile and verifies a
+live reply and navigation evidence. In debug builds only, set `LUMEN_SUPPORT_FIXTURE_DIR`
+to a private existing directory to keep the two test ZIPs for inspection. They include
+local Lumen system logs. Do not publish them.

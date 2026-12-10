@@ -5504,6 +5504,10 @@ final class SelfTest {
                 && !Diagnostics.logMessage(format: "field %@", rendered: run).contains(run)
                 && Diagnostics.logMessage(format: "count %{public}d", rendered: "count 3") == "count 3")
 
+        let unsafe = ["/Users/\(run)/Library/Test.app", "https://\(run).example", "Password=\(run)", "Cookie: \(run)", "lms_\(run)"]
+        check("diagnostics: even older public log paths and credentials are withheld",
+              unsafe.allSatisfy { !Diagnostics.logMessage(format: "%{public}@", rendered: $0).contains(run) }
+              && !Diagnostics.logMessage(format: "%{public}@ (thrown): %{public}@", category: "Exception", rendered: run).contains(run))
         let clock = ContinuousClock()
         let started = clock.now
         let slowLog = await Diagnostics.run("/bin/sleep", ["20"], timeout: 0.2)
@@ -5514,12 +5518,47 @@ final class SelfTest {
             return "late"
         }
         check("diagnostics: an unavailable optional section does not block the report", missing == nil)
+        let trace = SupportRun(root: repository.root, profile: profile.id)
+        trace.record(.requested(build: 123, window: true))
+        trace.record(.childStarted, pid: 4242)
+        let networkError = NSError(domain: NSURLErrorDomain, code: -1001, userInfo: [
+            NSURLErrorFailingURLStringErrorKey: "https://\(run).example/private",
+            NSLocalizedDescriptionKey: run, NSUnderlyingErrorKey: NSError(domain: run, code: 22)])
+        trace.record(.provisionalFailure(window: 7, matched: true, error: .init(networkError)), pid: 4242)
+        trace.record(.noticeShown, pid: 4242)
+        trace.record(.exited(status: 9, signal: true), pid: 4242)
+        let history = await SupportRun.history(root: repository.root)
+        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 5)
+        let journal = SupportRun.directory(repository.root).appendingPathComponent("recent.jsonl")
+        let file = try FileHandle(forWritingTo: journal)
+        _ = try file.seekToEnd()
+        try file.write(contentsOf: Data(("{\"secret\":\"" + run + "\"}\n").utf8))
+        try file.close()
         let data = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 5)
         let entries = StoredZip.entries(of: data) ?? []
         let paths = Set(entries.map(\.path))
         let wanted: Set<String> = ["report.txt", "state.json", "logs/this-run.txt", "README.txt"]
         check("diagnostics: the ZIP holds the report, the state and the logs, and reads back", wanted.isSubset(of: paths),
               "\(paths.sorted())")
+        let required: Set<String> = ["manifest.json", "summary.txt", "state/launches.json", "state/windows.json",
+                                     "state/network.json", "state/network-guard.json", "state/system.json", "state/crashes.json",
+                                     "logs/profile-timeline.jsonl", "logs/framework-signals-30m.jsonl", "logs/failures-6h.txt", "safari-chrome.txt"]
+        let files = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0.data) })
+        let manifest = try JSONSerialization.jsonObject(with: files["manifest.json"] ?? Data()) as? [String: Any]
+        let listed = manifest?["entries"] as? [[String: Any]] ?? []
+        check("diagnostics: manifest covers every payload and reports its byte count",
+              required.isSubset(of: paths) && listed.count == files.count - 1 && listed.allSatisfy {
+                  guard let path = $0["path"] as? String, let count = $0["bytes"] as? Int else { return false }
+                  return files[path]?.count == count && $0["status"] is String
+              })
+        let timeline = String(decoding: files["logs/profile-timeline.jsonl"] ?? Data(), as: UTF8.self)
+        let summary = String(decoding: files["summary.txt"] ?? Data(), as: UTF8.self)
+        check("diagnostics: incident, exit signal, run, profile number and numeric network failure survive export",
+              timeline.contains(trace.id.uuidString) && timeline.contains("-1001") && timeline.contains("\"signal\":true")
+                && !timeline.contains(profile.id.uuidString) && summary.contains("noticeShown"))
+        let future = await SupportRun.history(root: repository.root, now: Date().addingTimeInterval(SupportRun.horizon + 60))
+        check("diagnostics: expired events are not exported", future.rows.isEmpty)
+        try await supportJournalChecks(history, marker: run)
         let leaked = secrets.filter { data.range(of: Data($0.utf8)) != nil }
         let log = String(decoding: entries.first { $0.path == "logs/this-run.txt" }?.data ?? Data(), as: UTF8.self)
         let markerSeen: Bool = log.contains("Self-test diagnostics marker")
@@ -5532,6 +5571,88 @@ final class SelfTest {
         check("diagnostics: the short report names the version, macOS, Safari and WebKit, and the checks made",
               named && report.contains("✓"), report)
         info("diagnostics: the short report reads\n\(report)")
+    }
+
+    private func supportJournalChecks(_ history: SupportRun.History, marker: String) async throws {
+        let method = SupportEvent.Frame.Method("0 Safari 0x1 -[BrowserWindowController _sortTabViewItemsIfNeeded] + 3 " + marker)
+        let encoded = String(decoding: try JSONEncoder().encode(method), as: UTF8.self)
+        check("diagnostics: exception frames keep the method alone", encoded.contains("_sortTabViewItemsIfNeeded") && !encoded.contains(marker))
+        let large = String(repeating: "earlier line\n", count: 330_000) + "most recent line\n"
+        let limited = try SupportReport.archive([.init("tail.txt", text: large)], started: Date())
+        let payloads = StoredZip.entries(of: limited) ?? []
+        check("diagnostics: oversized logs keep their tail and report truncation",
+              payloads.first?.data.count ?? Int.max <= 4 * 1024 * 1024
+                && payloads.first?.data.suffix(17) == Data("most recent line\n".utf8)
+                && payloads.last?.data.range(of: Data("partial-size-limit".utf8)) != nil)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trace = SupportRun(root: root, profile: UUID())
+        trace.record(.homeReady)
+        _ = await SupportRun.history(root: root)
+        let folder = SupportRun.directory(root)
+        let current = folder.appendingPathComponent("recent.jsonl")
+        try Data(repeating: 32, count: SupportRun.limit).write(to: current)
+        trace.record(.noticeShown)
+        let rotated = await SupportRun.history(root: root)
+        check("diagnostics: full journal rotates and retains the newest incident", rotated.rotated && rotated.rows.count == 1)
+        try FileManager.default.removeItem(at: current)
+        let outside = root.appendingPathComponent("outside")
+        try Data(marker.utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: current, withDestinationURL: outside)
+        trace.record(.homeReady)
+        let linked = await SupportRun.history(root: root)
+        let untouched = try Data(contentsOf: outside)
+        check("diagnostics: a linked journal is never read or appended to", linked.rows.isEmpty && untouched == Data(marker.utf8))
+
+        var capture = SupportRun.Capture(targets: [trace.profile, UUID()])
+        let event = SupportEvent.windows(request: capture.request, nativeCount: 1, listedTabs: 1, visible: [])
+        guard let answer = trace.receive(SupportSample(event: event), pid: 4242) else {
+            check("diagnostics: capture obtains a live row", false)
+            return
+        }
+        capture.answers[trace.profile] = answer
+        let blocked = await SupportRun.history(root: root)
+        var saved = blocked
+        saved.rows.append(answer)
+        for journal in [blocked, saved] {
+            let sections = try SupportReport.timeline(journal, numbers: [trace.profile: 1], capture: capture)
+            let windows = sections.first { $0.path == "state/windows.json" }
+            let state = try JSONSerialization.jsonObject(with: windows?.data ?? Data()) as? SupportReport.Object
+            let samples = state?["recentSamples"] as? [SupportReport.Object]
+            let details = samples?.first?["details"] as? SupportReport.Object
+            let lines = sections.first { $0.path == "logs/profile-timeline.jsonl" }?.data
+            check("diagnostics: live window appears once with or without persisted reply, missing child flagged",
+                  samples?.count == 1 && details?["request"] as? String == capture.request.uuidString
+                    && lines?.split(separator: 10).count == 1 && windows?.status == "partial-no-reply")
+        }
+
+        guard let child = history.rows.last(where: { $0.pid == 4242 }) else { return }
+        let date = DateFormatter() // l10n: not text — crash reporter fixture
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSS Z"
+        let simulated = try ["LumenProfile", "Lumen", "PrivacyBrowser", "Safari"].map { binary in
+            String(decoding: try SupportReport.json(["processImagePath": "/Users/\(marker)/" + binary, "processID": 4242,
+                "timestamp": "2026-12-10 15:20:03.123456+0300", "subsystem": "com.apple.WebKit", "category": "Process",
+                "formatString": "navigation timeout " + marker, "eventMessage": marker], compact: true), as: UTF8.self)
+        }.joined(separator: "\n")
+        let start = SupportRun.Row(profile: child.profile, run: child.run, pid: child.pid,
+                                   at: Date(timeIntervalSince1970: 1796905200), elapsedMS: 0, event: .childStarted)
+        let signals = String(decoding: SupportReport.frameworkLines(simulated, starts: [start], exits: [:]), as: UTF8.self)
+        let late = SupportReport.frameworkLines(simulated, starts: [start], exits: [start.run: start.at])
+        check("diagnostics: all three Lumen image names match the child, other apps, late events and private text stay out",
+              signals.split(separator: "\n").count == 3 && signals.contains("timeout") && !signals.contains(marker) && late.isEmpty)
+        var body: [String: Any] = ["procName": "LumenProfile", "pid": 4242, "procLaunch": date.string(from: child.at),
+            "procPath": marker, "exception": ["type": "EXC_CRASH", "reason": marker], "faultingThread": 0,
+            "usedImages": [["name": "Safari", "path": marker]], "threads": [["frames": [["imageIndex": 0, "imageOffset": 321]]]]]
+        let ips = root.appendingPathComponent("LumenProfile-test.ips")
+        try (Data("{}\n".utf8) + SupportReport.json(body)).write(to: ips)
+        let crash = String(decoding: try SupportReport.crashes(history: history, folder: root).data, as: UTF8.self)
+        body["procLaunch"] = date.string(from: child.at.addingTimeInterval(-3600))
+        try (Data("{}\n".utf8) + SupportReport.json(body)).write(to: ips)
+        let unrelated = String(decoding: try SupportReport.crashes(history: history, folder: root).data, as: UTF8.self)
+        check("diagnostics: crash matches pid and launch time, keeping only known modules and offsets",
+              crash.contains("EXC_CRASH") && crash.contains("321") && !crash.contains(marker) && !unrelated.contains("EXC_CRASH"))
     }
 
     /// Paste as Typed, in a real window: in the key window the text arrives in the page's focused

@@ -967,6 +967,7 @@ enum ProfileNetworkGuard {
         let profiles = vault + "/profiles"
         let own = profiles + "/" + profileID.uuidString
         let pattern = "^" + regexEscaped(profiles) + "/[^/]+/"
+        rules.append("(deny file-read* file-write* (subpath \"\(vault)/Support.noindex\"))")
         for name in ["account.json", "account-session.bin", "account-key.bin"] {
             rules.append("(deny file-read* file-write* (literal \"\(vault)/\(name)\"))")
         }

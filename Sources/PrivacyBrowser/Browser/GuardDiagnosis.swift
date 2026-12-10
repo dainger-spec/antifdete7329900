@@ -385,6 +385,28 @@ enum GuardDiagnosis {
 
     // MARK: The guard over XPC
 
+    /// Read-only counters. Never include the guard's flow descriptions, names or addresses.
+    static func supportCounters() async throws -> SupportReport.Payload {
+        let path = "state/network-guard.json"
+        guard let bundled = NetworkGuard.bundledGuard(), let service = bundled.machService,
+              let requirement = bundled.requirement else {
+            return .init(path, try SupportReport.json(["available": false]), status: "not-configured")
+        }
+        let connection = NSXPCConnection(machServiceName: service, options: [])
+        connection.remoteObjectInterface = NSXPCInterface(with: NetworkGuardControl.self)
+        connection.setCodeSigningRequirement(requirement)
+        connection.resume()
+        defer { connection.invalidate() }
+        guard let value = await diagnostics(connection), value.format == GuardDiagnostics.currentFormat else {
+            return .init(path, try SupportReport.json(["available": false]), status: "unavailable")
+        }
+        let counts = Dictionary(uniqueKeysWithValues: FlowTally.Kind.allCases.map { ($0.rawValue, value.flows.count($0)) })
+        let result: SupportReport.Object = ["available": true, "matchesBundledVersion": bundled.version == value.version,
+            "filterRunning": value.filterRunning, "heldProcessCount": value.heldPIDs.count,
+            "since": value.flows.since.formatted(.iso8601), "total": value.flows.total, "byKind": counts]
+        return .init(path, try SupportReport.json(result))
+    }
+
     private static func diagnostics(_ connection: NSXPCConnection) async -> GuardDiagnostics? {
         let data = await NetworkGuard.ask(connection) { (guardian: NetworkGuardControl, done: @escaping (Data) -> Void) in
             guardian.diagnostics { done($0) }

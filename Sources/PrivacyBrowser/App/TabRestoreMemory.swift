@@ -8,13 +8,7 @@ import WebKit
 /// Other applications may be starting WebKit processes at the same time.
 @MainActor
 final class TabRestoreMemory {
-    static func pid(of view: WKWebView?) -> pid_t {
-        let key = "_webProcessIdentifier"
-        guard let view, view.responds(to: NSSelectorFromString(key)) else { return 0 }
-        var result: pid_t = 0
-        guard PBCatchException({ result = (view.value(forKey: key) as? NSNumber)?.int32Value ?? 0 }) == nil else { return 0 }
-        return result
-    }
+    static func pid(of view: WKWebView?) -> pid_t { WebContentIdentity.pid(of: view) }
 
     private struct Sample {
         let manager, profile, web: UInt64

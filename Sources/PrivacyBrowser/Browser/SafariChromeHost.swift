@@ -77,6 +77,10 @@ enum SafariChromeHost {
         // Safari's stores in the profile's home — every folder they go in, writable, and none Safari
         // could not open — before any of Safari's code looks for them (`SafariStores`).
         SafariStores.prepare()
+        if let stores = SafariStores.preparation {
+            SupportSample.record(.stores(created: stores.made.count, permissionsRepaired: stores.madeWritable.count,
+                                         setAside: stores.setAside.count, failed: stores.failed.count))
+        }
         guard SafariChrome.load() else {
             failure = .frameworksDidNotLoad
             return false

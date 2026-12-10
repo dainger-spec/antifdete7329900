@@ -33,6 +33,15 @@ enum ProfileSessionHost {
 
     static func recordStartupStage(_ stage: StartupStage) {
         guard let startupBegan else { return }
+        switch stage {
+        case .frameworksLoaded: SupportSample.record(.frameworksLoaded)
+        case .structuralCheckPassed: SupportSample.record(.structuralCheckPassed)
+        case .chromePrepared: SupportSample.record(.chromePrepared)
+        case .nativeWindowReady: SupportSample.record(.nativeWindowReady)
+        case .ownWindowReady: SupportSample.record(.ownWindowReady)
+        case .readyWithoutWindow: SupportSample.record(.readyWithoutWindow)
+        case .firstVisibleWebPageCommitted: SupportSample.record(.firstVisibleWebPageCommitted)
+        }
         let milliseconds = Int((ProcessInfo.processInfo.systemUptime - startupBegan) * 1000)
         log.notice("Profile startup stage=\(stage.rawValue, privacy: .public) elapsedMs=\(milliseconds)")
     }
@@ -63,6 +72,7 @@ enum ProfileSessionHost {
             FileHandle.standardError.write(Data("--profile-session needs a profile id\n".utf8))
             exit(2)
         }
+        SupportSample.record(.childEntered)
         // Everything after the grant on this stream is commands from the manager. Read before
         // anything else happens, so that a manager that died meanwhile cannot leave this process
         // waiting with a window open.
@@ -77,9 +87,11 @@ enum ProfileSessionHost {
             FileHandle.standardError.write(Data("--profile-session was granted another profile\n".utf8))
             exit(2)
         }
+        SupportSample.record(.grantRead)
         do {
             let folder = AppEnvironment.vaultDirectory.appendingPathComponent("profiles/\(profileID.uuidString)", isDirectory: true)
             guard let held = try SafariHomeAccess.claimHome(in: folder) else {
+                SupportSample.record(.homeBusy)
                 send(.error(String(format: L("profile.home.busy"), grant.summary.name)))
                 exit(ProfileProcess.homeUnavailableStatus)
             }
@@ -123,7 +135,9 @@ enum ProfileSessionHost {
             try ProfileNetworkGuard.engage(profileID: profileID, proxy: stored.proxy,
                                            safeBrowsing: stored.safeBrowsingEnabled,
                                            protectsLocalNetwork: stored.blocksLocalNetwork)
+            SupportSample.record(.networkConfigured)
         } catch {
+            SupportSample.record(.launchFailed(.init(error)))
             log.error("Could not open the vault or hold \(profileID.uuidString, privacy: .public) to its proxy: \(String(describing: error), privacy: .private)")
             exit(3)
         }
@@ -135,6 +149,7 @@ enum ProfileSessionHost {
         // A web view that turns out not to be on the profile's data loads nothing (the guard's
         // second lock); the user is told why the page did not open.
         ProfileNetworkGuard.onWebViewOffProfile = {
+            SupportSample.record(.offProfileStore)
             ProfileSessionHost.send(.error(L("network.webViewOffProfile")))
         }
         // Safari's services are refused to this process (ProfileNetworkGuard), and a view of
@@ -315,6 +330,7 @@ enum ProfileSessionHost {
                     self.pendingCommands = []
                     for command in waiting { self.handle(command) }
                 } catch {
+                    SupportSample.record(.launchFailed(.init(error)))
                     ProfileSessionHost.log.error("Launching \(self.profileID.uuidString, privacy: .public) failed: \(String(describing: error), privacy: .private)")
                     if !self.isQuitting, !(error is CancellationError) {
                         ProfileSessionHost.send(.error(errorText(error)))
@@ -352,6 +368,7 @@ enum ProfileSessionHost {
             switch command {
             case .stop:
                 Self.stopFromManager()
+            case .supportWindows(let request): SupportSample.windows(request: request)
             case .capturePlacement(let request):
                 ProfileSessionHost.send(.placement(request, manager?.session(for: profileID)?.projectWindow?.projectPlacement))
             case .restorePlacement(let placement):
@@ -495,7 +512,7 @@ enum ProfileSessionHost {
         /// Whether a command can be acted on before the profile's session exists.
         private func isImmediate(_ command: ProfileCommand) -> Bool {
             switch command {
-            case .stop, .preferences, .webRTC: return true
+            case .stop, .preferences, .webRTC, .supportWindows: return true
             default: return false
             }
         }

@@ -239,8 +239,40 @@ enum AddressBarCheck {
                 let waitForTimeout = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_STARTUP_TIMEOUT"] == "1"
                 let check = await ask(.coldTabNavigation(coldFixture, waitForTimeout: waitForTimeout), 125)
                 print("\(tag) COLD TAB \(check?.detail ?? "no answer")")
+                if check?.found != true { problems.append(check?.detail ?? "no answer from profile") }
+                // Collect from the real, still-running process just as Settings does. An
+                // unavailable unified log must not erase the launch and its live window.
+                do {
+                    let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)
+                    let files = StoredZip.entries(of: zip) ?? []
+                    func text(_ path: String) -> String {
+                        String(decoding: files.first { $0.path == path }?.data ?? Data(), as: UTF8.self)
+                    }
+                    let timeline = text("logs/profile-timeline.jsonl")
+                    let windows = text("state/windows.json")
+                    let state = try JSONSerialization.jsonObject(with: Data(windows.utf8)) as? SupportReport.Object
+                    let replies = state?["liveRequests"] as? [SupportReport.Object] ?? []
+                    let samples = state?["recentSamples"] as? [SupportReport.Object] ?? []
+                    let latest = samples.last?["details"] as? SupportReport.Object
+                    if !timeline.contains("\"event\":\"clustering\"") || !timeline.contains("\"event\":\"nativeWindowReady\"")
+                        || !timeline.contains("\"event\":\"frameConfirmed\"") || !timeline.contains("\"event\":\"provisionalFailure\"")
+                        || replies.first?["answered"] as? Bool != true || latest?["nativeCount"] as? Int != 1
+                        || state?["request"] as? String == nil || latest?["request"] as? String != state?["request"] as? String
+                        || replies.first?["run"] as? String != samples.last?["run"] as? String {
+                        problems.append("support export did not correlate the native launch and live window")
+                    }
+                    if timeline.contains(coldFixture) || windows.contains(coldFixture) || timeline.contains(profile.name) {
+                        problems.append("private page or profile name reached the support trace")
+                    }
+                    #if DEBUG
+                    if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
+                        let name = direct ? "direct.zip" : "proxy.zip"
+                        try zip.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name), options: .atomic)
+                    }
+                    #endif
+                } catch { problems.append("support export failed") }
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
-                return check?.found == true ? [] : [check?.detail ?? "no answer from profile"]
+                return problems
             }
             let storesBefore = await ask(.safariStores)
             if restored, launch == 1 {

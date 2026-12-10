@@ -136,8 +136,9 @@ enum SafariChrome {
         let disabled = replace(window, "_setUpClusterManagerIfNeeded", signature: "v@:", block: skip as AnyObject)
         // This sorter only arranges automatic clusters. Keep it off with the manager
         // even if a later availability change or a cached policy requests a sort.
+        let guarded = disabled && replace(window, "_sortTabViewItemsIfNeeded", signature: "v@:", block: skip as AnyObject)
+        SupportSample.record(.clustering(availabilityOverride: hidden, managerDisabled: disabled, sorterDisabled: guarded))
         if disabled {
-            let guarded = replace(window, "_sortTabViewItemsIfNeeded", signature: "v@:", block: skip as AnyObject)
             if !hidden && !guarded {
                 log.error("Safari cluster manager disabled without a compatible availability or sorting hook")
             } else {
@@ -287,6 +288,20 @@ enum SafariChrome {
         guard load() else {
             print("SAFARI-CHROME frameworks did not load")
             return 2
+        }
+        if arguments.contains("--support-capabilities") {
+            // Only in the isolated, network-closed inventory process. Never call the original
+            // method during a real launch or infer the affected profile's policy from this probe.
+            var answer = "unknown"
+            let selector = NSSelectorFromString("isPageClusteringEnabled")
+            if let cls = NSClassFromString("WBSSharedFeatureAvailability"),
+               let method = class_getClassMethod(cls, selector), let types = method_getTypeEncoding(method),
+               String(cString: types).filter({ !$0.isNumber }) == "B@:" {
+                typealias Read = @convention(c) (AnyObject, Selector) -> Bool
+                let read = unsafeBitCast(method_getImplementation(method), to: Read.self)
+                _ = PBCatchException { answer = read(cls, selector) ? "yes" : "no" }
+            }
+            print("CAPABILITY isolatedPageClustering=\(answer)")
         }
         var missing = missingPieces()
         for piece in expectedPieces {
@@ -1479,9 +1494,11 @@ enum SafariChrome {
         }
         ExceptionLog.onCaughtInRunLoop = { exception, event in
             MainActor.assumeIsolated {
+                SupportSample.exception(exception)
                 // Thrown on the way of a Return in the address bar: that Return does what was asked
                 // itself (`AddressBarCommit`), and the window says nothing.
                 if AddressBarCommit.takesCaughtException(exception, event: event) {
+                    SupportSample.record(.noticeSuppressed)
                     log.notice("A caught exception was not announced: the address bar's Return handles it")
                     return
                 }
@@ -1524,6 +1541,7 @@ enum SafariChrome {
         let decision = noticePolicy.decide(cause)
         switch decision {
         case .logOnly(let reason):
+            SupportSample.record(.noticeSuppressed)
             log.notice("A caught exception was not announced: \(reason.rawValue, privacy: .public)")
         case .show(let menuItem):
             lastMenuItem = nil
@@ -1539,6 +1557,8 @@ enum SafariChrome {
         noticesPresented += 1
         guard !isShowingUnavailable else { return }
         isShowingUnavailable = true
+        SupportSample.record(.noticeShown)
+        SupportSample.windows()
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
