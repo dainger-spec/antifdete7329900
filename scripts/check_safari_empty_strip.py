@@ -40,6 +40,8 @@ def inspect(path, mode):
         require(run["answered"], "profile did not answer the live window probe")
         events = [json.loads(line) for line in z.read("logs/profile-timeline.jsonl").splitlines()]
     events = [e for e in events if e["run"] == run["run"]]
+    samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
+    visibility = [p.get("windowUnoccluded") for s in samples for p in s["visible"]]
     names = [e["event"] for e in events]
     require(names.count("nativeWindowReady") == 1 and "ownWindowReady" not in names, "expected native Safari")
     bad = set(names) & {"noticeShown", "unavailableRequested", "recoveryRefused", "offProfileStore", "addressRefused"}
@@ -50,17 +52,17 @@ def inspect(path, mode):
     require(repair["afterReturn"] == (mode == "typed"), "startup interfered with explicit input")
     if mode != "typed":
         require(repair["hadSelection"] == (mode == "observed"), "wrong loss point")
-        require("frameConfirmed" in names, "no frame after replacement")
+        require("frameConfirmed" in names, f"no frame after replacement, windowUnoccluded samples {visibility}")
     else:
         require("addressSubmitted" in names and names.index("addressSubmitted") < names.index("emptyStripRecovery"),
                 "recovered before Return")
-    samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
     require(all(s["nativeCount"] <= 1 for s in samples), "extra browser window")
     matches = [s for s in samples if s.get("request") == windows["request"]]
     require(len(matches) == 1, "missing or ambiguous live window sample")
     live = matches[0]
     require(live.get("listedTabs") == 1, "expected one tab")
     page, = live["visible"]
+    require(isinstance(page.get("windowUnoccluded"), bool), "live sample has no window visibility")
     require(page["number"] == repair["window"] and page["profileStore"] and page["hasDocument"]
             and page["visiblePage"] and not page["sheet"], "wrong window, profile store or document")
     return run["run"]

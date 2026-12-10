@@ -25,6 +25,10 @@ flow. Treat the ZIP as private and share it only with the intended support team.
    The live request has a shared two-second deadline across children. An unanswered request
    does not, on its own, prove a hang. Only native windows are counted, including minimized
    windows. Up to 16 are described per sample. No pixels are captured.
+   `visiblePage` means a front web view exists. `windowUnoccluded` means AppKit considered
+   some part of the window visible at sampling time. An absent field is unknown. When false,
+   WebKit may suspend animation callbacks even for a loaded document. Compare the deadline
+   and live samples. Neither field proves that the user could see the page content.
 5. Match the PID and time to the Lumen logs, framework signals and any matching crash.
    Framework warnings also occur on healthy launches. Compare the same stage on both runs.
 

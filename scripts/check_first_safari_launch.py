@@ -40,7 +40,10 @@ def inspect(path, launch, simulated, toolbar):
             "Safari discarded the selection")
     names = [e["event"] for e in events]
     require(names.count("nativeWindowReady") == 1 and "ownWindowReady" not in names, "expected native Safari")
-    require("frameConfirmed" in names and "firstAttachment" in run, f"launch {launch} missing attachment or first frame, events {names}")
+    samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
+    visibility = [p.get("windowUnoccluded") for s in samples for p in s["visible"]]
+    require("frameConfirmed" in names and "firstAttachment" in run,
+            f"launch {launch} missing attachment or first frame, windowUnoccluded samples {visibility}, events {names}")
     # Safari 26 can lack the optional grouping methods entirely.
     policy = run["clustering"]
     if simulated:
@@ -54,7 +57,6 @@ def inspect(path, launch, simulated, toolbar):
                         "unavailableRequested", "recoveryRefused", "offProfileStore"}
     require(not bad, f"unexpected events {sorted(bad)}")
     require(len(windows["liveRequests"]) == 1 and windows["liveRequests"][0]["answered"], "no live reply")
-    samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
     require(all(s["nativeCount"] <= 1 for s in samples), "extra native windows")
     live, = [s for s in samples if s.get("request") == windows["request"]]
     clicked = toolbar and launch == 2

@@ -5633,6 +5633,13 @@ final class SelfTest {
         let untouched = try Data(contentsOf: outside)
         check("diagnostics: a linked journal is never read or appended to", linked.rows.isEmpty && untouched == Data(marker.utf8))
 
+        let legacyWindow: [String: Any] = ["number": 1, "width": 800, "height": 600, "key": true,
+                                            "minimized": false, "sheet": false, "visiblePage": true]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyWindow)
+        let decodedWindow = try JSONDecoder().decode(SupportEvent.Window.self, from: legacyData)
+        check("diagnostics: an older window sample has unknown occlusion even with a front page",
+              decodedWindow.visiblePage && decodedWindow.windowUnoccluded == nil)
+
         var capture = SupportRun.Capture(targets: [trace.profile, UUID()])
         let event = SupportEvent.windows(request: capture.request, nativeCount: 1, listedTabs: 1, visible: [])
         guard let answer = trace.receive(SupportSample(event: event), pid: 4242) else {

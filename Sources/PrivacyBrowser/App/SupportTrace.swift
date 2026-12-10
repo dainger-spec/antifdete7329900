@@ -142,6 +142,9 @@ enum SupportEvent: Codable, Sendable {
     struct Window: Codable, Sendable {
         let number, width, height: Int
         let key, minimized, sheet, visiblePage: Bool
+        // A WebKit view may exist and return a snapshot while AppKit considers
+        // its window fully covered. Older journals lack this observation.
+        let windowUnoccluded: Bool?
         let loading, hasDocument, profileStore: Bool?
         let progressPercent: Int?
         let webContentPID: Int32?
@@ -151,6 +154,7 @@ enum SupportEvent: Codable, Sendable {
             height = Int(exactly: window.frame.height.rounded()) ?? 0
             key = window.isKeyWindow
             minimized = window.isMiniaturized
+            windowUnoccluded = window.occlusionState.contains(.visible)
             sheet = window.attachedSheet != nil
             let page = SafariChromeHost.frontPage(in: window)
             visiblePage = page != nil
