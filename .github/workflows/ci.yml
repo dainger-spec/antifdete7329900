@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26]
+        runner: [macos-26, xcode-27]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 80
     env:
@@ -28,20 +28,27 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist
       - name: Build isolated test app
         run: CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh >build-debug.log 2>&1 || { tail -80 build-debug.log; grep ' error:' build-debug.log | head -30; exit 1; }
-      - name: Repeat migration with fresh profiles and separate managers
+      - name: Build optimized app
+        if: always()
+        run: CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh >build-release.log 2>&1 || { tail -80 build-release.log; grep ' error:' build-release.log | head -30; exit 1; }
+      - name: First paint, device changes, restoration and search
+        if: always()
+        run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
+      - name: Preserve test output only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-${{ matrix.runner }}
+          path: |
+            build/results/results.txt
+            build/results/*.log
+            build/results/*/check.txt
+          retention-days: 7
+      - name: Enter addresses and immediately change selection before restarting
+        if: always()
         run: |
-          mkdir -p build/evidence
-          sw_vers >build/evidence/os.txt
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist >>build/evidence/os.txt
           failed=0
-          for run in 1 2 3 4 5; do
-            python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 >"build/evidence/upgrade-$run.log" 2>&1 || failed=1
-            tail -16 "build/evidence/upgrade-$run.log"
+          for extra in "" "--fast-switch"; do
+            python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 $extra || failed=1
           done
           exit "$failed"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: migration-${{ matrix.runner }}
-          path: build/evidence/
-          retention-days: 7

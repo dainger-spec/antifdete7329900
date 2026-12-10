@@ -1097,9 +1097,20 @@ enum SafariTabs {
         provisional.removeObject(forKey: page)
     }
 
+    #if DEBUG
+    static var debugSubmissions = 0
+    static func debugStatus(_ window: NSWindow, _ url: URL) -> String {
+        guard let item = selectedItem(in: window) else { return "no-selection" }
+        let page = webView(of: item)
+        return "count=\(debugSubmissions) saved=\(submissions.object(forKey: item)?.url == url) load=\(page?.isLoading == true) live=\(page?.url == url) initial=\(page?.url?.scheme ?? "-")"
+    }
+    #endif
     static func submitted(_ url: URL, in window: NSWindow) {
         guard ProfileNetworkGuard.session?.keepsTabs == true, BrowsingPreferences.current.restoreTabs,
               let item = selectedItem(in: window) else { return }
+        #if DEBUG
+        debugSubmissions += 1
+        #endif
         submissions.removeObject(forKey: item)
         guard OpenTabs.isRestorable(url), url.user == nil, url.password == nil,
               !HostedDownloads.shared.addresses.contains(url) else { return }

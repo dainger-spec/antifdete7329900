@@ -176,11 +176,14 @@ enum TabRestoreCheck {
                     try await Task.sleep(for: .milliseconds(50))
                 }
                 let immediate = mode == "submitted-close" || mode == "native-close"
+                let fast = writing && env["LUMEN_TEST_FAST_SWITCH"] == "1"
                 for url in urls.dropFirst() {
-                    guard try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close")).found else {
+                    let entry = try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close", keyboard: fast))
+                    print("TABS entry \(entry.detail)")
+                    guard entry.found else {
                         throw Failure(reason: "Cannot enter the next fixture address")
                     }
-                    if !immediate { try await Task.sleep(for: .milliseconds(60)) }
+                    if !immediate && !fast { try await Task.sleep(for: .milliseconds(60)) }
                 }
                 if selected != count - 1 { _ = try await observe(select: selected) }
                 let live = try await observe()

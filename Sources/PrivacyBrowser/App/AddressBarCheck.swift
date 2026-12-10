@@ -279,6 +279,29 @@ enum AddressBarCheck {
                     }
                 }
                 if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
+                    // The old recovery could create more windows after a successful
+                    // early observation. Recheck after the attachment deadline.
+                    if result?.found == true, launch == 1, ProcessInfo.processInfo.environment["LUMEN_TEST_FIRST_SEARCH"] != "1" {
+                        try? await Task.sleep(for: .seconds(11))
+                        let stable = await ask(.googleStartupPage, 35)
+                        if stable?.found != true {
+                            problems.append("first page did not stay available in one native window")
+                        }
+                    }
+                    // The child reports its first frame asynchronously to the manager.
+                    // Wait for this launch only. The ZIP check still requires a real
+                    // frame event as well as the independently observed page pixels.
+                    if result?.found == true, let pid = manager.processIdentifier(of: profile.id) {
+                        for _ in 0..<20 {
+                            let history = await SupportRun.history(root: repository.root)
+                            if history.rows.contains(where: { row in
+                                guard row.profile == profile.id, row.pid == pid else { return false }
+                                if case .frameConfirmed = row.event { return true }
+                                return false
+                            }) { break }
+                            try? await Task.sleep(for: .milliseconds(100))
+                        }
+                    }
                     do {
                         let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)
                         try zip.write(to: URL(fileURLWithPath: folder).appendingPathComponent("startup-\(launch).zip"), options: .atomic)

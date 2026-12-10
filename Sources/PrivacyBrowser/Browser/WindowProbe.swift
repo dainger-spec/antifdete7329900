@@ -16,7 +16,7 @@ enum WindowProbeAction: Codable, Equatable {
     #if DEBUG
     /// Observe restoration without activating the window. Optionally select or close a test tab.
     case clickFixtureClose(shortRead: Bool)
-    case appendLocalTab(String, checkSubmission: Bool, native: Bool)
+    case appendLocalTab(String, checkSubmission: Bool, native: Bool, keyboard: Bool = false)
     case checkFocus(minimize: Bool)
     case tabLayout(select: Int?, close: Bool, measure: Bool = false)
     enum EditStep: String, Codable { case begin, otherWindow, check }
@@ -454,7 +454,7 @@ enum WindowProbe {
             }
             look.found = true
             return look
-        case .appendLocalTab(let address, let checkSubmission, let native):
+        case .appendLocalTab(let address, let checkSubmission, let native, let keyboard):
             guard let window, let url = URL(string: address), url.host == "127.0.0.1", url.scheme == "http",
                   SafariTabs.send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else { return look }
             try? await Task.sleep(for: .milliseconds(100))
@@ -462,6 +462,8 @@ enum WindowProbe {
                   let editor = field.currentEditor() as? NSTextView else { return look }
             editor.selectAll(nil)
             editor.insertText(address, replacementRange: editor.selectedRange())
+            let before = SafariTabs.selectedItem(in: window)
+            look.detail = "editor=\(AddressBarCommit.addressBarEditor(in: window) === editor) typed=\(editor.string == address)"
             if checkSubmission {
                 // Read at the point where the early close sample would be taken.
                 // Text in an editor alone must not become a saved page.
@@ -476,9 +478,12 @@ enum WindowProbe {
                 }
                 let after = OpenTabs(windows: SafariTabs.snapshot().windows)
                 guard after.windows.first?.tabs.last == url else { return look }
+            } else if keyboard {
+                guard AddressBarTyping.sendReturn(in: window) else { return look }
             } else {
                 editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
             }
+            look.detail += " same=\(SafariTabs.selectedItem(in: window) === before) " + SafariTabs.debugStatus(window, url)
             look.found = true
             return look
         case .checkFocus(let minimize):

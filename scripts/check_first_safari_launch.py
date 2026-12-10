@@ -40,7 +40,7 @@ def inspect(path, launch, simulated):
             "Safari discarded the selection")
     names = [e["event"] for e in events]
     require(names.count("nativeWindowReady") == 1 and "ownWindowReady" not in names, "expected native Safari")
-    require("frameConfirmed" in names and "firstAttachment" in run, "missing attachment or first frame")
+    require("frameConfirmed" in names and "firstAttachment" in run, f"launch {launch} missing attachment or first frame, events {names}")
     # Safari 26 can lack the optional grouping methods entirely.
     policy = run["clustering"]
     if simulated:
@@ -87,7 +87,9 @@ def check(binary, pair, proxy_port, search):
         markers = [line.split("ADDRESS-BAR fixture ", 1)[1] for line in output.splitlines()
                    if "ADDRESS-BAR fixture topic=" in line]
         expected = [f"topic={v} nativeGrouping={v}" for v in pair or ()]
-        require(markers == expected, f"device decisions {markers}, expected {expected} (simulation needs Safari 27)")
+        failures = [line.split("ADDRESS-BAR FAIL ", 1)[1] for line in output.splitlines()
+                    if "ADDRESS-BAR FAIL " in line]
+        require(markers == expected, f"device decisions {markers}, expected {expected}, failures {failures[:4]}")
         require(result.returncode == 0, "startup failed " + " ".join(
             line for line in output.splitlines() if line.startswith("ADDRESS-BAR FAIL")))
         require(output.count("PASS Google rendered automatically") == 2, "both launches must render")

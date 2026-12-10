@@ -20,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--previous-app", type=Path, help="Write real tabs with an older debug build carrying the upgrade fixture")
+    parser.add_argument("--fast-switch", action="store_true", help="Submit Return key events and switch immediately after the last address")
     parser.add_argument("--legacy-date", action="store_true", help="Reopen an older profile under the date-scoped setting")
     parser.add_argument("--plain", action="store_true", help="Use Lumen's own window")
     preview = parser.add_mutually_exclusive_group()
@@ -34,7 +35,7 @@ def main():
     parser.add_argument("--front-delay", type=int, choices=(5, 12), default=5,
                         help="Seconds to hold the selected response in slow-front (12 exceeds the large-strip deadline)")
     args = parser.parse_args()
-    if args.case != "upgrade" and (args.previous_app or args.legacy_date):
+    if args.case != "upgrade" and (args.previous_app or args.legacy_date or args.fast_switch):
         parser.error("Upgrade options require --case upgrade")
     if args.front_delay != 5 and args.case != "slow-front":
         parser.error("--front-delay needs --case slow-front")
@@ -124,7 +125,7 @@ def main():
                 previous = (args.previous_app or args.app).resolve() / "Contents/MacOS/Lumen"
                 if b"LUMEN_UPGRADE_FIXTURE" not in previous.read_bytes():
                     parser.error("Build the old sources with the current DEBUG TabRestoreCheck.swift")
-                env.update(LUMEN_UPGRADE_FIXTURE=str(uuid.uuid4()), LUMEN_UPGRADE_DATE=str(int(args.legacy_date)))
+                env.update(LUMEN_TEST_FAST_SWITCH=str(int(args.fast_switch)), LUMEN_UPGRADE_FIXTURE=str(uuid.uuid4()), LUMEN_UPGRADE_DATE=str(int(args.legacy_date)))
                 first = subprocess.run([previous, "--check-tab-restore"], env=dict(env, LUMEN_UPGRADE_WRITE="1"),
                                        timeout=150, stdout=subprocess.PIPE, text=True)
                 print(first.stdout, end="", flush=True)
