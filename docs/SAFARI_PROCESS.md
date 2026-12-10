@@ -767,8 +767,7 @@ python3 scripts/check_first_safari_launch.py build/grouping/Lumen.app
 This creates two isolated homes, verifies the original Safari decision in each and
 opens the default page twice per profile. It checks the real foreground page, store,
 selection, DOM, a small in-memory WebKit image for nonuniform pixels, and the support
-ZIP while the window is open. No pixels are saved. Only the explicit Google startup
-test samples pixels. The check never disables the normal protections. The experiment
+ZIP while the window is open. No pixels are saved. Only explicit startup and early input tests sample pixels. The check never disables the normal protections. The experiment
 with the old configuration used a separate local build. On macOS 27.0 the same
 experiment recorded the tab disappearing, an address refusal and the notice, then a
 confirmed frame with the fix in the same profile. The sheet text was independently
@@ -839,18 +838,34 @@ In a paired local test with these conditions, omitting the policy override lost 
 page on both launches. Safari reported a change from one tab to zero and a missing selection.
 WebKit then closed the page. The replacement tab met the same fate. With only the policy
 override protecting the manager, the initial Google page rendered on both launches.
-This isolates the first-page failure. In the wider recovery check with those two
-protections deliberately disabled, the proxy recorded two requests per profile for
-the existing `lumen-restore-tab` page during the simulated stale load. Keep the
-availability and sorter overrides in the ordinary build and keep the exact request
-counts in the regression check. With both protections restored, the same test recorded
-one request per profile. The policy-only experiment is a way to isolate the first-page
-failure. Its wider request-count check can expose the extra load described here.
-In two further isolation runs with policy protection active, keeping availability
-forced on while disabling the sorter still produced the duplicate. Restoring the
-availability override while allowing the native sorter gave the expected counts.
-This associates the extra request with the availability branch in that fixture.
-The caller of the extra request has not been established.
+The wider regression test used to force WebKit's loading getter to return true on
+a completed document. The system log showed LinkPresentation abandoning that view
+and fetching the old address independently for metadata. This accounted for the extra
+request observed in that fixture. The server now holds an image request open. The
+test requires a refused navigation while the previous view is genuinely loading and
+still checks exact document and image counts.
+
+#### Typing before the first response
+
+There was a second failure even with the first tab intact. On 27.0 and 27.2.1 a
+delayed BrowserWindowController update could reflect the opening URL into the
+active editor and select all after typing began. The next key removed the prefix.
+The trace reached the editor through Safari's coalesced updates and
+`_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:`. Changing just the
+text replacement left the selection change in place.
+
+The host checks both method signatures before intercepting this update. Once
+the user edits during opening, defer only the refresh for the opening address,
+the same selected tab and its active editor. Let changes of tab or address through.
+Submitting relinquishes the guard. On Escape or end of editing, ask Safari for a
+fresh update if one was deferred. No keystrokes are replayed.
+
+The matrix keeps the first HTTP response outstanding until a second address
+arrives, directly and through SOCKS5. It checks the literal input, the replacement
+document in the same tab, and the reopened document. A separate search edit
+forces the late callback, verifies the text and selection and cancels with Escape.
+The original document must then be visible with its correct address. These tests
+also require painted content and use disposable profiles.
 
 The eight December support exports reviewed through 0.1.48 span several symptoms.
 Five exports contain the address recovery log immediately preceding the shared alert

@@ -138,6 +138,24 @@ enum AddressBarCheck {
             for problem in problems { print("\(tag) FAIL Google at startup: \(problem)") }
             return problems.isEmpty ? 0 : 1
         }
+        #if DEBUG
+        if CommandLine.arguments.contains("--early-entry") {
+            for direct in [true, false] {
+                let origin = direct ? "http://127.0.0.1:\(port)" : "http://address.selftest.invalid"
+                let problems = await check(.google, texts: [], launches: 2, full: false, repository: repository,
+                                           port: port, coldFixture: origin, direct: direct, earlyEntry: .start)
+                let route = direct ? "direct" : "proxied"
+                if problems.isEmpty { print("\(tag) PASS early entry and reopen, \(route)") }
+                for problem in problems { print("\(tag) FAIL early entry \(route) \(problem)") }
+                failed += problems.count
+            }
+            let cancelled = await check(.google, texts: [], launches: 1, full: false, repository: repository,
+                                        port: port, coldFixture: "http://127.0.0.1:\(port)", direct: true, earlyEntry: .cancel)
+            if cancelled.isEmpty { print("\(tag) PASS early search edit and cancel") }
+            for problem in cancelled { print("\(tag) FAIL early cancel \(problem)") }
+            return failed == 0 && cancelled.isEmpty ? 0 : 1
+        }
+        #endif
         if coldTab || engines.contains(.google) {
             for direct in [true, false] {
                 let fixture = direct ? "http://127.0.0.1:\(port)" : "http://address.selftest.invalid"
@@ -168,9 +186,11 @@ enum AddressBarCheck {
         return failed == 0 ? 0 : 1
     }
 
+    private enum EarlyEntry: String { case start, cancel }
+
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
                               repository: ProfileRepository, port: Int, coldFixture: String? = nil,
-                              direct: Bool = false, startupGoogle: Bool = false) async -> [String] {
+                              direct: Bool = false, startupGoogle: Bool = false, earlyEntry: EarlyEntry? = nil) async -> [String] {
         let language = ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_LANGUAGE"]
         let firstSearch = engine == .google && language != nil
         let restored = engine == .google && ProcessInfo.processInfo.environment["PB_ADDRESS_BAR_RESTORED_PROFILE"] == "1"
@@ -179,7 +199,8 @@ enum AddressBarCheck {
         let proxy = ProxySettings(kind: socks ? .socks5 : .httpConnect, host: "127.0.0.1", port: socks ? port + 1 : port)
         let startURL: URL?
         if let coldFixture {
-            startURL = URL(string: coldFixture + "/lumen-cold-start")
+            let path = earlyEntry.map { "/lumen-early-" + $0.rawValue + "/" + UUID().uuidString.lowercased() } ?? "/lumen-cold-start"
+            startURL = URL(string: coldFixture + path)
         } else if firstSearch && !startupGoogle {
             startURL = URL(string: "about:blank")
         } else if engine == .google || engine == .duckDuckGo {
@@ -246,6 +267,17 @@ enum AddressBarCheck {
                 return seen.look
             }
             let label = "\(engine.name), launch \(launch)"
+            #if DEBUG
+            if earlyEntry != nil, let startURL {
+                // No settling delay. The fixture server holds the first response until the typed request arrives.
+                let check = await ask(.earlyEntry(startURL, reopening: launch == 2), 60)
+                if check?.found != true { problems.append("launch \(launch) \(check?.detail ?? "no reply")") }
+                do { try await manager.stop(profile.id) }
+                catch { return problems + ["failed to stop the early entry profile"] }
+                if !problems.isEmpty { return problems }
+                continue
+            }
+            #endif
             // The window settles (its first page, its toolbar) before a person would type; a second tab
             // and another page that match what is typed, as a profile in use has them.
             try? await Task.sleep(nanoseconds: 3_000_000_000)

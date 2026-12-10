@@ -285,6 +285,10 @@ enum SafariTabs {
     // A newer startup or address edit supersedes only this window's pending work.
     private static let openings = NSMapTable<NSWindow, FirstPageDisplay>.weakToStrongObjects()
 
+    static func openingAddress(in window: NSWindow) -> URL? {
+        openings.object(forKey: window)?.address
+    }
+
     static func cancelOpeningAddress(in window: NSWindow) {
         openings.removeObject(forKey: window)
     }
@@ -297,7 +301,7 @@ enum SafariTabs {
             ?? (window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil)
         let number = window.windowNumber
         SupportSample.record(.opening(window: number, restored: restored != nil))
-        let display = FirstPageDisplay()
+        let display = FirstPageDisplay(address: address)
         openings.setObject(display, forKey: window)
         let requested = NSHashTable<WKWebView>.weakObjects()
         if let restored {
@@ -473,7 +477,10 @@ enum SafariTabs {
             didRetryTransport = true
         }
 
-        init() {
+        let address: URL
+
+        init(address: URL) {
+            self.address = address
             super.init(frame: .zero)
             wantsLayer = true
             layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor

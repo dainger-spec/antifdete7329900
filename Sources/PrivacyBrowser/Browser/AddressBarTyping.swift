@@ -258,10 +258,12 @@ enum AddressBarTyping {
         var refusedStartViews = Set<ObjectIdentifier>()
         var startupRefused = Set<ObjectIdentifier>()
         var refused = 0
+        var refusedWhileBusy = false
         var deferred = 0
         let delay: @convention(block) (WKWebView, NSURLRequest) -> Unmanaged<WKNavigation>? = { view, request in
             if request.url == recovered || request.url == multi, view === refusingView {
                 refused += 1
+                if request.url == multi, view.isLoading { refusedWhileBusy = true }
                 return nil
             }
             if request.url == separate, view.window === other {
@@ -354,23 +356,12 @@ enum AddressBarTyping {
         }
         // Reproduce the 0.1.46 early exit. The old document still reports
         // loading while every attempt to start the new request is refused.
-        let loading = #selector(getter: WKWebView.isLoading)
-        guard let getter = class_getInstanceMethod(Swift.type(of: oldPage), loading) else {
-            return (false, "missing WebKit loading getter")
-        }
-        typealias IsLoading = @convention(c) (WKWebView, Selector) -> Bool
-        let saved = method_getImplementation(getter)
-        let originalLoading = unsafeBitCast(saved, to: IsLoading.self)
-        let busy: @convention(block) (WKWebView) -> Bool = { view in
-            view === oldPage || originalLoading(view, loading)
-        }
-        let override = imp_implementationWithBlock(busy)
-        method_setImplementation(getter, override)
-        let simulatedStaleLoad = oldPage.isLoading && oldPage.url == next
+        // Keep a real image request pending. Forcing isLoading on a completed
+        // document also changes LinkPresentation, which can fetch the old URL
+        // in an independent view just to extract metadata.
+        guard oldPage.isLoading, oldPage.url == next else { return (false, "the previous document was not busy") }
         let didRender = await rendered(multi, in: other, attempts: 145)
-        method_setImplementation(getter, saved)
-        imp_removeBlock(override)
-        guard simulatedStaleLoad, didRender, refused > before,
+        guard refusedWhileBusy, didRender, refused > before,
               SafariTabs.selectedItem(in: other) !== oldTab, oldPage.backForwardList.currentItem?.url == next,
               SafariTabs.tabs().contains(where: { $0.window === other && $0.url == first }),
               SafariChrome.noticesPresented == notices else {
@@ -413,6 +404,13 @@ enum AddressBarTyping {
         for event in keyEvents("z", in: editingWindow) { editingWindow.sendEvent(event) }
         guard input.string.contains("z") else { return (false, "startup edit was not delivered") }
 
+        let loading = #selector(getter: WKWebView.isLoading)
+        guard let getter = class_getInstanceMethod(Swift.type(of: oldPage), loading) else {
+            return (false, "missing WebKit loading getter")
+        }
+        typealias IsLoading = @convention(c) (WKWebView, Selector) -> Bool
+        let saved = method_getImplementation(getter)
+        let originalLoading = unsafeBitCast(saved, to: IsLoading.self)
         let busyStart: @convention(block) (WKWebView) -> Bool = { view in
             view === stalledStartPage || originalLoading(view, loading)
         }
@@ -968,7 +966,7 @@ enum AddressBarTyping {
     }
     #endif
 
-    private static func keyEvents(code: UInt16, characters: String, modifiers: NSEvent.ModifierFlags, in window: NSWindow) -> [NSEvent] {
+    static func keyEvents(code: UInt16, characters: String, modifiers: NSEvent.ModifierFlags, in window: NSWindow) -> [NSEvent] {
         [NSEvent.EventType.keyDown, .keyUp].compactMap { type in
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,
                              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,

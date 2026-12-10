@@ -39,6 +39,7 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 | submitted with accepted false | WebKit did not return a navigation or threw. This alone says nothing about the proxy. Identical refusals can be sampled once per five seconds. |
 | provisionalFailure | Check the error domain, code, underlying code, whether it matched the opening request and any later retry or commit. URL error -999 often accompanies a superseded request. |
 | committed followed by deadline | Inspect the frame check, selected tab, visibility, loading progress and WebContent PID. A committed history item can also be an error page. |
+| openingEditPreserved | Safari tried to reflect the opening address after editing began. Lumen deferred that refresh. This records neither the address nor the typed text. |
 | frameConfirmed | The existing document readiness check saw the expected document through two animation frames. This cannot verify visible pixels or future navigations. |
 | firstAttachment in a launch | First observed selection, tab count when known and page attachment. A missing selection may recover. Check subsequent events before diagnosing loss. If the initial observation has no selection, Lumen also samples the window once. |
 | unavailableRequested | The shared “Safari could not complete this action” message was requested. The origin distinguishes refused address navigation, inspector and menu, key, click or other exceptions. No typed text or menu title is recorded. The last request appears in the launch summary. |
