@@ -151,6 +151,13 @@ def main():
             run("device-change", check + ["--transition"], ["PASS topic=0 to 1", "PASS topic=1 to 0"])
             run("missing-hooks", check + ["--missing-hooks", "--toolbar"],
                 ["PASS intercepted missing arrangement", "PASS New Tab", "PASS topic=1 to 1"])
+            # Exercise the missing navigation from the customer stack even if
+            # Google serves a challenge. Both routes use controlled responses.
+            run("missing-hooks-navigation",
+                ["bash", HERE / "address_bar_check.sh", debug, out / "missing-hooks-navigation", "google"],
+                ["PASS cold tab, direct", "PASS cold tab, proxied", "PASS delayed startup"], timeout=900,
+                PB_ADDRESS_BAR_PORT=str(ports()), PB_ADDRESS_BAR_SOCKS="1", COLD_TAB_ONLY="1",
+                LUMEN_TEST_TOPIC_AVAILABLE="1", LUMEN_TEST_NATIVE_TAB_SORT="missing-hooks")
             # Keep Safari's own sorter active. Its policy alone must preserve the
             # page on first launch, through search, and after a dropped connection.
             run("native-sorter", ["bash", HERE / "address_bar_check.sh", debug, out / "sorter", "google"],

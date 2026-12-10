@@ -80,6 +80,13 @@ args=(--address-bar-check)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
+if [[ "${LUMEN_TEST_NATIVE_TAB_SORT:-}" == missing-hooks ]]; then
+  fixtures=$(grep -cF "ADDRESS-BAR fixture topic=1 nativeGrouping=1" "$OUT/stderr.txt")
+  if [[ "${LUMEN_TEST_TOPIC_AVAILABLE:-}" != 1 || "$fixtures" -lt 2 ]]; then
+    echo "ADDRESS-BAR FAIL missing-hooks check needs native grouping in both debug profiles"
+    status=1
+  fi
+fi
 if [[ "${LUMEN_TEST_NATIVE_TAB_SORT:-}" == 1 ]]; then
   policies=$(grep -cF "ADDRESS-BAR fixture testing policy with native Safari sorter" "$OUT/stderr.txt")
   if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" != 1 || "$policies" -lt 2 ]]; then
