@@ -24,8 +24,13 @@ def inspect(path, launch, simulated):
         require(len(runs) == launch, "expected a fresh profile and then exactly one reopen")
         run = runs[0]
         events = [json.loads(line) for line in archive.read("logs/profile-timeline.jsonl").splitlines()]
+        expected_read = (dict(decision="absent", windows=0, tabs=0) if launch == 1
+                         else dict(decision="read", windows=1, tabs=1))
+        require(run.get("tabsRead") == expected_read, "unexpected saved session at startup")
         if launch == 2:
             previous = runs[1]
+            require(previous.get("tabsStopped") == dict(success=True, retainedPrevious=False, windows=1, tabs=1),
+                    "first child did not report saving the visible tab")
             closed = [e["event"] for e in events if e["run"] == previous["run"]]
             require("sealed" in closed and previous.get("exited") == {"signal": False, "status": 0},
                     "first child did not seal and exit normally")

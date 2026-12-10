@@ -63,6 +63,13 @@ def main():
 
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/both-windows" and args.case == "multiple":
+                with lock:
+                    ready = len(set(requests)) == 2 * args.count
+                self.send_response(204 if ready else 202)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             if self.path.startswith("/reopen/tab/"):
                 with lock:
                     reopened.append((len(requests), self.path[len("/reopen"):]))
@@ -197,7 +204,12 @@ def main():
         expected = {f"/tab/{i}" for i in range(args.count)}
         if set(requests) != expected or len(requests) != len(expected):
             raise SystemExit(f"Expected one request per restored tab after switching, got {requests}")
-    elif args.case not in ("close", "multiple", "focus"):
+    elif args.case == "multiple":
+        expected = {f"/tab/{i}" for i in range(2 * args.count)}
+        if set(requests) != expected or len(requests) != len(expected):
+            raise SystemExit(f"Expected one request per page across both windows, got {requests}")
+        print(f"Both windows requested all {len(expected)} distinct pages exactly once")
+    elif args.case not in ("close", "focus"):
         count = min(4, args.count) if args.case == "duplicates" else args.count
         if set(requests) != {f"/tab/{i}" for i in range(count)}:
             raise SystemExit("Some page requests did not reach the fixture")

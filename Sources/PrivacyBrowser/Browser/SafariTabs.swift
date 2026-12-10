@@ -634,7 +634,19 @@ enum SafariTabs {
         return read
     }
 
-    enum Coverage { case complete, partial, legacy }
+    enum Coverage {
+        case complete, partial, legacy
+
+        func canSave(_ filtered: OpenTabs, previouslyComplete: Bool) -> Bool {
+            switch self {
+            case .complete: return true
+            case .partial: return false
+            // Safari can report one foreground window containing only a blank
+            // placeholder after losing its selection. Test the filtered pages.
+            case .legacy: return !previouslyComplete && !filtered.windows.isEmpty
+            }
+        }
+    }
 
     /// What Safari's open windows hold, as a start can open it again, and whether there was a
     /// window to read at all. Read from Safari's tabs; when this Safari's tabs tell no page, from
@@ -854,16 +866,6 @@ enum SafariTabs {
         lastFullRead = ProcessInfo.processInfo.systemUptime
         let read = snapshot(excluding: isLast ? nil : closing)
         guard read.looked else { return nil }
-        // Keep older Safari's stop-only fallback when this run has never
-        // exposed a full native strip. Never replace a known strip with it.
-        switch read.coverage {
-        case .partial: return nil
-        // Without a native selection, a blank foreground view cannot establish
-        // that the user closed every tab. Leave the encrypted snapshot intact.
-        case .legacy where readCompleteStrip || read.windows.isEmpty: return nil
-        case .legacy: break
-        case .complete: readCompleteStrip = true
-        }
         #if DEBUG
         let windows: [OpenTabs.Window]
         if isLast, shortenFinalReadForCheck, read.windows.count == 1, read.windows[0].tabs.count == 7 {
@@ -876,6 +878,8 @@ enum SafariTabs {
         let windows = read.windows
         #endif
         let tabs = OpenTabs(windows: windows)
+        guard read.coverage.canSave(tabs, previouslyComplete: readCompleteStrip) else { return nil }
+        if read.coverage == .complete { readCompleteStrip = true }
         if let pressed, pressed.windows[0].tabs.count > (tabs.windows.first?.tabs.count ?? 0) {
             return pressed
         }

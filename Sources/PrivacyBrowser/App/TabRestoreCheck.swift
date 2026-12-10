@@ -44,7 +44,14 @@ enum TabRestoreCheck {
             URL(string: "http://127.0.0.1:\(port)/tab/\(mode == "same-page-close" ? 0 : (mode == "duplicates" ? number % 4 : number))")!
         }
         var expected = [OpenTabs.Window(tabs: urls, selected: selected)]
-        if mode == "multiple" || ["focus-pair", "checkpoint-pair"].contains(mode) { expected.append(.init(tabs: Array(urls.reversed()), selected: 0)) }
+        if mode == "multiple" {
+            guard count <= OpenTabs.maximumTotalTabs / 2 else { throw Failure(reason: "Too many tabs across two windows") }
+            // Distinct addresses let the server prove that both windows loaded.
+            let other = (count..<(2 * count)).reversed().map { URL(string: "http://127.0.0.1:\(port)/tab/\($0)")! }
+            expected.append(.init(tabs: other, selected: 0))
+        } else if ["focus-pair", "checkpoint-pair"].contains(mode) {
+            expected.append(.init(tabs: Array(urls.reversed()), selected: 0))
+        }
         let seal = try TabSealCheck(env, mode: mode)
         let root = seal?.root ?? FileManager.default.temporaryDirectory.appendingPathComponent("lumen-tab-check-" + (fixture ?? UUID()).uuidString)
         let repository: ProfileRepository
@@ -299,6 +306,16 @@ enum TabRestoreCheck {
                     print("TABS all_reachable_addresses_ms=\(elapsed())")
                 }
                 if sawFront && sawAddresses {
+                    if mode == "multiple" {
+                        // Keep the profile alive until the background queue reaches
+                        // the last page. The server checks exact counts after stop.
+                        let marker = URL(string: "http://127.0.0.1:\(port)/both-windows")!
+                        let (_, response) = try await URLSession.shared.data(from: marker)
+                        guard (response as? HTTPURLResponse)?.statusCode == 204 else {
+                            try await Task.sleep(for: .milliseconds(100))
+                            continue
+                        }
+                    }
                     finished = true
                     break
                 }
