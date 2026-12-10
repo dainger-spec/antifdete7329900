@@ -227,62 +227,116 @@ enum Diagnostics {
         return conversions.contains("%") ? format : rendered()
     }
 
-    /// This process's most recent Lumen messages, bounded even in a long-running session.
-    nonisolated static func appLog(limit: Int = 20_000) -> String {
-        guard limit > 0 else { return "" }
-        guard logReadLock.try() else { return "The previous log read is still busy.\n" }
+    // A store snapshot may end before the most recent incident. Check that
+    // this export's boundary reached the store, without logging any user data.
+    nonisolated private static func currentLog(since launch: Date?) async -> SupportReport.Payload {
+        let boundary = UUID()
+        Logger(subsystem: "PrivacyBrowser", category: "SupportExport").notice("Collecting support log \(boundary.uuidString, privacy: .public)")
+        let end = ContinuousClock.now.advanced(by: .seconds(8))
+        var best = SupportReport.Payload("logs/this-run.txt", text: "Current-process log timed out.\n", status: "unavailable")
+        for attempt in 0..<2 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(150)) }
+            let remaining = ContinuousClock.now.duration(to: end)
+            guard remaining > .zero, !Task.isCancelled,
+                  let sample = await beforeDeadline(remaining, operation: { appLog(since: launch, boundary: boundary) }) else { break }
+            if sample.status == "ok" { return sample }
+            if best.status == "unavailable" || sample.status != "unavailable" { best = sample }
+            if sample.status == "partial-size-limit" { break }
+        }
+        return best
+    }
+
+    nonisolated private static func appLog(since launch: Date?, boundary: UUID) -> SupportReport.Payload {
+        let path = "logs/this-run.txt"
+        let limit = 20_000
+        guard logReadLock.try() else { return .init(path, text: "The previous log read is still busy.\n", status: "unavailable") }
         defer { logReadLock.unlock() }
         do {
             let store = try OSLogStore(scope: .currentProcessIdentifier)
             let predicate = NSPredicate(format: logPredicate)
-            let entries = try store.getEntries(matching: predicate)
+            let position = launch.map { store.position(date: $0.addingTimeInterval(-1)) }
+            let entries = try store.getEntries(at: position, matching: predicate)
+            var reachedBoundary = false
+            var truncated = false
             var lines: [String] = []
             var next = 0
             for entry in entries {
                 if Task.isCancelled { break }
                 guard let log = entry as? OSLogEntryLog else { continue }
+                if log.category == "SupportExport" {
+                    if log.composedMessage.contains(boundary.uuidString) { reachedBoundary = true }
+                    continue
+                }
                 let message = logMessage(format: log.formatString, category: log.category, rendered: log.composedMessage)
                 let line = "\(log.date.formatted(.iso8601)) pid=\(log.processIdentifier) \(level(log.level)) \(log.subsystem) [\(log.category)] \(message)"
                 if lines.count < limit {
                     lines.append(line)
                 } else {
+                    truncated = true
                     lines[next] = line
                     next = (next + 1) % limit
                 }
             }
-            return (lines[next...] + lines[..<next]).joined(separator: "\n") + "\n"
+            guard !lines.isEmpty else { return .init(path, text: "No current-process entries available.\n", status: "unavailable") }
+            let status = !reachedBoundary ? "partial-recent-unconfirmed" : (truncated ? "partial-size-limit" : "ok")
+            return .init(path, text: (lines[next...] + lines[..<next]).joined(separator: "\n") + "\n", status: status)
         } catch {
-            return "This process's log could not be read (code \((error as NSError).code))\n"
+            return .init(path, text: "This process's log could not be read (code \((error as NSError).code))\n", status: "unavailable")
+        }
+    }
+
+    struct LogSections: Sendable {
+        let system: SupportReport.Payload
+        let current: [String]
+
+        func supplement(_ primary: SupportReport.Payload) -> SupportReport.Payload {
+            guard ["unavailable", "partial-recent-unconfirmed"].contains(primary.status), !current.isEmpty else { return primary }
+            let reason = String(decoding: primary.data, as: UTF8.self)
+            return .init(primary.path, text: reason + "Partial current-process entries from the recent system log. Entries may overlap.\n"
+                         + current.suffix(20_000).joined(separator: "\n") + "\n", status: "partial-system-log")
         }
     }
 
     /// The system log also serves Safari and other WebKit apps. Request only Lumen's events,
     /// then serialize the same selected message fields as the current-process log.
-    static func systemLog(minutes: Int, failures: Bool = false) async -> SupportReport.Payload {
+    private static func systemLog(minutes: Int, failures: Bool = false, since launch: Date? = nil) async -> LogSections {
         let path = failures ? "logs/failures-6h.txt" : "logs/system-last-\(minutes)-minutes.txt"
         guard !AppEnvironment.isSandboxed else {
-            return .init(path, text: "System log unavailable in App Sandbox. See this-run.txt.\n", status: "sandbox")
+            return .init(system: .init(path, text: "System log unavailable in App Sandbox. See this-run.txt.\n", status: "sandbox"), current: [])
         }
         let filter = failures ? "(\(logPredicate)) AND (messageType == error OR messageType == fault)" : logPredicate
         let raw = await run("/usr/bin/log", ["show", "--last", "\(minutes)m", "--style", "ndjson", "--predicate", filter], timeout: 12)
         return await Task.detached(priority: .utility) {
-            let lines = raw.split(separator: "\n").compactMap { line -> String? in
-                guard let record = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      let subsystem = record["subsystem"] as? String, ["PrivacyBrowser", "PrivacyBrowser.NetworkGuard"].contains(subsystem),
-                      let format = record["formatString"] as? String else { return nil }
-                let message = logMessage(format: format, category: record["category"] as? String ?? "", rendered: record["eventMessage"] as? String ?? format)
-                let time = record["timestamp"] as? String ?? ""
-                let category = record["category"] as? String ?? ""
-                let pid = record["processID"] as? Int ?? 0
-                let level = record["messageType"] as? String ?? ""
-                return "\(time) pid=\(pid) \(level) \(subsystem) [\(category)] \(message)"
-            }
-            var text = lines.isEmpty ? "No readable matching Lumen log entries.\n" : lines.joined(separator: "\n") + "\n"
-            var status = lines.isEmpty ? "empty-or-unavailable" : "ok"
-            if raw.hasSuffix(truncatedOutput) { text += truncatedOutput; status = "partial-time-or-size-limit" }
-            if raw.contains("/usr/bin/log ended with") || raw.hasPrefix("/usr/bin/log did not start") { status = "command-failed" }
-            return SupportReport.Payload(path, text: text, status: status)
+            systemSections(raw, path: path, pid: getpid(), since: launch)
         }.value
+    }
+
+    // Only reuse already permitted, redacted records. Require both PID and
+    // launch time so a recycled PID cannot pull another run into this file.
+    nonisolated static func systemSections(_ raw: String, path: String, pid owner: Int32, since launch: Date?) -> LogSections {
+        let date = DateFormatter() // l10n: not text — macOS log show
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
+        var current: [String] = []
+        let lines = raw.split(separator: "\n").compactMap { line -> String? in
+            guard let record = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let subsystem = record["subsystem"] as? String, ["PrivacyBrowser", "PrivacyBrowser.NetworkGuard"].contains(subsystem),
+                  let format = record["formatString"] as? String else { return nil }
+            let message = logMessage(format: format, category: record["category"] as? String ?? "", rendered: record["eventMessage"] as? String ?? format)
+            let time = record["timestamp"] as? String ?? ""
+            let category = record["category"] as? String ?? ""
+            let pid = record["processID"] as? Int ?? 0
+            let level = record["messageType"] as? String ?? ""
+            guard category != "SupportExport" else { return nil }
+            let line = "\(time) pid=\(pid) \(level) \(subsystem) [\(category)] \(message)"
+            if pid == owner, let launch, let at = date.date(from: time), at >= launch { current.append(line) }
+            return line
+        }
+        var text = lines.isEmpty ? "No readable matching Lumen log entries.\n" : lines.joined(separator: "\n") + "\n"
+        var status = lines.isEmpty ? "empty-or-unavailable" : "ok"
+        if raw.hasSuffix(truncatedOutput) { text += truncatedOutput; status = "partial-time-or-size-limit" }
+        if raw.contains("/usr/bin/log ended with") || raw.hasPrefix("/usr/bin/log did not start") { status = "command-failed" }
+        return LogSections(system: .init(path, text: text, status: status), current: current)
     }
 
     /// `--check-safari-chrome` in a process of its own (it loads Safari's frameworks, which this
@@ -312,8 +366,9 @@ enum Diagnostics {
         let root = snapshot.root
         let pids = snapshot.profiles.compactMap(\.pid)
         let numbers = Dictionary(uniqueKeysWithValues: snapshot.profiles.map { ($0.id, $0.number) })
-        async let currentLog = beforeDeadline(.seconds(8)) { appLog() }
-        async let recentLog = systemLog(minutes: logMinutes)
+        let launch = ProcessInfo.startTime(of: getpid())
+        async let primary = currentLog(since: launch)
+        async let recentLog = systemLog(minutes: logMinutes, since: launch)
         async let failures = systemLog(minutes: 360, failures: true)
         async let chrome = safariChromeCheck()
         async let guardState = GuardDiagnosis.supportCounters()
@@ -323,16 +378,14 @@ enum Diagnostics {
         async let frameworkSignals = SupportReport.frameworkFailures(history)
         async let tabSignals = SupportReport.frameworkFailures(history, tabsOnly: true)
         let checks = await checksTask
-        let current = await currentLog ?? "Current-process log timed out.\n"
-        let readable = !current.hasPrefix("Current-process log timed out") && !current.hasPrefix("The previous log read")
-            && !current.hasPrefix("This process's log could not")
+        let recent = await recentLog
+        let current = recent.supplement(await primary)
         let entries: [SupportReport.Payload] = [
             .init("report.txt", text: shortReport(checks: checks)),
             .init("state.json", state(snapshot, checks: checks)),
             .init("README.txt", text: readme),
             await chrome, try await guardState,
-            .init("logs/this-run.txt", text: current, status: readable ? "ok" : "unavailable"),
-            await frameworkSignals, await recentLog, await failures
+            current, await frameworkSignals, recent.system, await failures.system
         ]
         let tabs = await tabSignals
         return try await Task.detached(priority: .utility) {

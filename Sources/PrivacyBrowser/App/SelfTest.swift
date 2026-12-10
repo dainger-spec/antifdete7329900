@@ -300,7 +300,8 @@ final class SelfTest {
                 SocketTable.socket(of: .udp, localPort: own.port, remoteAddress: "203.0.113.2", remotePort: 9, openerPID: getpid(), in: sockets)
             }
             check("network guard: the kernel's table of sockets reads in this process\(sandbox), and lists this process's own UDP socket",
-                  listed?.lastPID == getpid(), "\(sockets.count) read; own socket \(ownSocket.map { "on port \($0.port)" } ?? "not made")")
+                  listed?.lastPID == getpid() && listed?.remoteAddress == "203.0.113.2" && listed?.remotePort == 9,
+                  "\(sockets.count) read; own socket \(ownSocket.map { "on port \($0.port)" } ?? "not made")")
             info("the kernel's table of UDP sockets: \(sockets.count) read, \(sockets.filter(\.delegated).count) delegated, "
                  + "\(sockets.filter(\.userSpaceStack).count) flows of the user-space stack (as uid \(getuid()))")
         case .failure(let error):
@@ -5593,7 +5594,9 @@ final class SelfTest {
         check("diagnostics: other log subsystems are excluded from the archive", data.range(of: Data(foreign.utf8)) == nil)
         check("diagnostics: nothing of the user's is in it — a profile's name, tag and notes, its proxy's address, user and password, a private log value",
               leaked.isEmpty, "found: \(leaked)")
-        check("diagnostics: this run's log is in it, with private values omitted", markerSeen)
+        let logStatus = listed.first { $0["path"] as? String == "logs/this-run.txt" }?["status"] as? String ?? "missing"
+        check("diagnostics: this run's log is in it, with private values omitted", markerSeen, "status=\(logStatus)")
+        info("diagnostics: current-process log status=\(logStatus)")
         let report = String(decoding: entries.first { $0.path == "report.txt" }?.data ?? Data(), as: UTF8.self)
         let named: Bool = report.contains("Lumen ") && report.contains("macOS ") && report.contains("Safari \(HostSafari.version)")
         check("diagnostics: the short report names the version, macOS, Safari and WebKit, and the checks made",
@@ -5632,6 +5635,31 @@ final class SelfTest {
         let linked = await SupportRun.history(root: root)
         let untouched = try Data(contentsOf: outside)
         check("diagnostics: a linked journal is never read or appended to", linked.rows.isEmpty && untouched == Data(marker.utf8))
+
+        // Force the timeout path without depending on logd load. Reused PIDs,
+        // other processes and private arguments must not enter the fallback.
+        let records: [(Int, String, String, String)] = [
+            (42, "2026-12-10 12:00:01.250000+0000", "PrivacyBrowser", "current %{private}@"),
+            (42, "2026-12-10 11:59:59.250000+0000", "PrivacyBrowser", "earlier"),
+            (43, "2026-12-10 12:00:01.250000+0000", "PrivacyBrowser", "other"),
+            (42, "2026-12-10 12:00:01.250000+0000", "Other", "foreign"),
+            (42, "unknown", "PrivacyBrowser", "undated")
+        ]
+        let raw = try records.map { pid, time, subsystem, format in
+            String(decoding: try SupportReport.json(["processID": pid, "timestamp": time, "subsystem": subsystem,
+                "formatString": format, "eventMessage": marker], compact: true), as: UTF8.self)
+        }.joined(separator: "\n")
+        let began = try Date("2026-12-10T12:00:00Z", strategy: .iso8601)
+        let backup = Diagnostics.systemSections(raw, path: "test", pid: 42, since: began)
+        let unavailable = SupportReport.Payload("logs/this-run.txt", text: "Timed out.\n", status: "unavailable")
+        let partial = backup.supplement(unavailable)
+        let complete = SupportReport.Payload("logs/this-run.txt", text: "complete")
+        check("diagnostics: a missing process log falls back only to redacted entries of this launch",
+              partial.status == "partial-system-log" && backup.current.count == 1
+                && backup.current[0].contains("current") && !backup.current[0].contains(marker)
+                && partial.data.range(of: Data(backup.current[0].utf8)) != nil
+                && backup.supplement(complete).data == complete.data
+                && Diagnostics.systemSections(raw, path: "test", pid: 42, since: nil).supplement(unavailable).status == "unavailable")
 
         let legacyWindow: [String: Any] = ["number": 1, "width": 800, "height": 600, "key": true,
                                             "minimized": false, "sheet": false, "visiblePage": true]
@@ -10579,6 +10607,16 @@ final class SelfTest {
     private static func connectedUDPSocket(to address: String, port: UInt16) -> (descriptor: Int32, port: UInt16)? {
         let descriptor = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard descriptor >= 0 else { return nil }
+        // Some tunnel routes defer port assignment until the first send. This
+        // check never transmits. Ask the kernel for an ephemeral port up front
+        // and still require the connected peer and owning PID in the real table.
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        let bound = withUnsafePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0 else { close(descriptor); return nil }
         var remote = sockaddr_in()
         remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         remote.sin_family = sa_family_t(AF_INET)
@@ -10587,7 +10625,6 @@ final class SelfTest {
         let connected = withUnsafePointer(to: &remote) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        var local = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         let named = withUnsafeMutablePointer(to: &local) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }

@@ -81,6 +81,20 @@ profile, navigates a page, changes a proxy or opens a replacement browser window
   exception families, a numeric termination code and selected frame offsets are retained.
   An empty list does not exclude a WebContent crash or an OS kill.
 
+## Missing recent log lines
+
+Check the manifest status of `logs/this-run.txt`. Export records a random boundary in
+the manager's logging subsystem and checks whether the process log has caught up. The
+boundary is excluded from the exported text. A second read shares the same eight-second
+budget. Seeing the boundary does not prove that macOS retained every earlier message.
+
+* `partial-recent-unconfirmed` means the newest messages may still be missing.
+* `partial-system-log` means the report also used the already filtered recent system log.
+  Only records matching this PID at or after its kernel launch time qualify. The extra
+  section can overlap with a partial process read. No system fallback runs inside App Sandbox.
+* `unavailable` means there was no usable source for that section. Check the independent
+  profile timeline. Archive size limits can also truncate the section and change its status.
+
 ## Only the start page returned
 
 Compare consecutive launches of the same numbered profile on the same Mac.

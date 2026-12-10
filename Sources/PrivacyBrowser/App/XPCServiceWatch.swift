@@ -64,7 +64,7 @@ final class XPCServiceWatch: @unchecked Sendable {
             let known = lock.withLock { services[pid] != nil }
             if !known {
                 guard let path = Self.executable(of: pid), path.contains(".xpc/") || alsoMatching.contains(where: { path.contains($0) }),
-                      let started = Self.start(of: pid), started >= since else { continue }
+                      let started = ProcessInfo.startTime(of: pid), started >= since else { continue }
                 lock.withLock { services[pid] = Service(pid: pid, path: path, responsible: Self.responsible(for: pid)) }
             }
             let places = Self.openFiles(of: pid).filter { SafariPaths.isRealSafariPlace($0, realHome: realHome) }
@@ -87,13 +87,6 @@ final class XPCServiceWatch: @unchecked Sendable {
     private static func executable(of pid: pid_t) -> String? {
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4) // PROC_PIDPATHINFO_MAXSIZE
         return proc_pidpath(pid, &path, UInt32(path.count)) > 0 ? String(cString: path) : nil
-    }
-
-    private static func start(of pid: pid_t) -> Date? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
     }
 
     /// The paths of the files `pid` has open (its vnodes), as `lsof` lists them.
@@ -128,4 +121,13 @@ final class XPCServiceWatch: @unchecked Sendable {
     }
 
     private static let responsibleSymbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
+}
+
+extension ProcessInfo {
+    static func startTime(of pid: pid_t) -> Date? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
+    }
 }
