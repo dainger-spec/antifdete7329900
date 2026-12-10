@@ -23,6 +23,7 @@ enum SupportEvent: Codable, Sendable {
     case tabsReadFailed(Failure), tabsWriteFailed(Failure)
     case tabsStopped(success: Bool, retainedPrevious: Bool, windows: Int?, tabs: Int?)
     case tabsAssembled(windows: Int, tabs: Int, partial: Bool)
+    case firstWindowInteraction
     case opening(window: Int, restored: Bool)
     case attachment(window: Int, selected: Bool, tabs: Int?, profilePage: Bool)
     case submitted(window: Int, accepted: Bool, threw: Bool)

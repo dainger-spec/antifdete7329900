@@ -5538,11 +5538,12 @@ final class SelfTest {
         trace.record(.tabsStopped(success: true, retainedPrevious: false, windows: 2, tabs: 6), pid: 4242)
         trace.record(.attachment(window: 7, selected: false, tabs: nil, profilePage: false), pid: 4242)
         trace.record(.attachment(window: 7, selected: true, tabs: 1, profilePage: true), pid: 4242)
+        trace.record(.firstWindowInteraction, pid: 4242)
         trace.record(.unavailableRequested(origin: .addressNavigation), pid: 4242)
         trace.record(.noticeShown, pid: 4242)
         trace.record(.exited(status: 9, signal: true), pid: 4242)
         let history = await SupportRun.history(root: repository.root)
-        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 11)
+        check("diagnostics: an exited process leaves a correlated trace", history.rows.filter { $0.run == trace.id }.count == 12)
         let journal = SupportRun.directory(repository.root).appendingPathComponent("recent.jsonl")
         let file = try FileHandle(forWritingTo: journal)
         _ = try file.seekToEnd()
@@ -5580,6 +5581,7 @@ final class SelfTest {
         let first = launch?["firstAttachment"] as? SupportReport.Object
         check("diagnostics: preserve the first missing selection and the source of the shared Safari notice",
               first?["selected"] as? Bool == false && first?["tabs"] == nil
+                && launch?["firstWindowInteractionAt"] is String
                 && launch?["lastUnavailableOrigin"] as? String == "addressNavigation"
                 && summary.contains("last unavailable request = addressNavigation"))
         let future = await SupportRun.history(root: repository.root, now: Date().addingTimeInterval(SupportRun.horizon + 60))

@@ -788,6 +788,31 @@ A network failure alone cannot satisfy that assertion. The current app must then
 on all four launches. The check looks again after the old attachment timeout to catch
 late loss or extra windows. It never runs the old code against real profiles.
 
+#### The same warning without entering an address
+
+Two customer stacks (0.1.38 and 0.1.44) pass through AppKit button tracking,
+Safari's `openNewTabAsynchronouslyInCurrentContext:completionHandler:` and
+an out-of-range insertion in NSTabViewController. A later exception was recorded
+as already announced. This is a second route to the same warning.
+
+On 27.2.1 we built the 0.1.38 sources with the device input above and a toolbar
+probe in a disposable profile. Before input, there was no selected tab, no page
+and no notice. Posting only a mouse down and up to Safari's New Tab button
+produced a sheet matching both strings from the screenshot. No search or key
+event was involved. With availability off, the old build opened a second tab.
+With the current grouping policy and availability on, the first Google page
+remained rendered after opening the second tab and switching back. On 27.0
+the old failing run entered the same exception handler and a modal NSAlert.
+We did not read its text there. A warning before *any* interaction remains
+unconfirmed.
+
+Pass `--toolbar` to `check_first_safari_launch.py` to cover this gesture. The
+first launch is observed without input. The second launch clicks the actual
+toolbar control after checking the page, returns to the original tab, checks
+its content and pixels, then verifies the support archive still lists two
+tabs in one window. The report records the time of the first locally observed
+window interaction. It does not collect keys, click coordinates or control names.
+
 #### Running the same checks on different Macs
 
 Once `.github/workflows/safari-startup.yml` is on the default branch, select
@@ -804,6 +829,7 @@ the compiler and the runtime. Use a new output directory for each run.
 
 ```sh
 python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/startup-results
+python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native --toolbar
 python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native --search
 ```
 
@@ -857,8 +883,11 @@ text replacement left the selection change in place.
 The host checks both method signatures before intercepting this update. Once
 the user edits during opening, defer only the refresh for the opening address,
 the same selected tab and its active editor. Let changes of tab or address through.
-Submitting relinquishes the guard. On Escape or end of editing, ask Safari for a
-fresh update if one was deferred. No keystrokes are replayed.
+Submitting relinquishes the guard. While this first request is pending, an
+unmodified Escape in that editor cancels the draft through Safari without
+also stopping WebKit. Marked text retains native handling. On ordinary end
+of editing, ask Safari for a fresh update if one was deferred. No keystrokes
+are replayed.
 
 The matrix keeps the first HTTP response outstanding until a second address
 arrives, directly and through SOCKS5. It checks the literal input, the replacement
@@ -866,6 +895,13 @@ document in the same tab, and the reopened document. A separate search edit
 forces the late callback, verifies the text and selection and cancels with Escape.
 The original document must then be visible with its correct address. These tests
 also require painted content and use disposable profiles.
+
+A separate fixture commits HTML headers and the document head, then delays the
+body beyond the cover deadline. A slow document or an obscured window can miss
+the two-second observation. The cover still comes off on time. A passive check
+can record a later frame for the same history entry, selected tab and view. It
+never submits another request. The test requires both the original deadline and
+a later confirmation, as well as the rendered document in a single tab.
 
 The eight December support exports reviewed through 0.1.48 span several symptoms.
 Five exports contain the address recovery log immediately preceding the shared alert

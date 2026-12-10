@@ -401,6 +401,10 @@ enum SafariTabs {
             }
             SupportSample.record(.deadline(window: number, accepted: acceptedRequest, committed: sawCommit))
             SupportSample.windows()
+            if sawCommit, let window, let page = display.superview as? WKWebView {
+                display.observeLateFrame(in: window, page: page)
+                return
+            }
             guard !acceptedRequest, let window else { return }
             @MainActor func active() -> Bool {
                 !Task.isCancelled && !isLeaving && window.isVisible && window.attachedSheet == nil
@@ -507,6 +511,31 @@ enum SafariTabs {
             checking = false
             frame = page.bounds
             page.addSubview(self, positioned: .above, relativeTo: nil)
+        }
+
+        // A background window can miss the two-second frame deadline even
+        // though its document is healthy. Remove the cover on time and keep
+        // one passive observation. Never navigate, prolong the cover or
+        // report another document's frame against this opening.
+        func observeLateFrame(in window: NSWindow, page: WKWebView) {
+            guard let item = page.backForwardList.currentItem, item.url == committedURL,
+                  let tab = SafariTabs.selectedItem(in: window) else { return }
+            let until = ContinuousClock.now.advanced(by: .seconds(65))
+            page.callAsyncJavaScript("""
+                if (document.readyState === "loading") {
+                    await new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, {once:true}));
+                }
+                return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
+                    resolve(document.body ? location.href : null))));
+                """, arguments: [:], in: nil, in: .defaultClient) { [weak window, weak page, weak tab, weak item] result in
+                guard ContinuousClock.now < until, !SafariTabs.isLeaving, let window, let page, let tab, let item,
+                      SafariTabs.openingAddress(in: window) == nil, SafariTabs.selectedItem(in: window) === tab,
+                      SafariChromeHost.frontPage(in: window) === page, page.backForwardList.currentItem === item,
+                      let address = try? result.get() as? String,
+                      WebAddress.isSameDocument(URL(string: address), item.url) else { return }
+                SupportSample.record(.frameConfirmed(window: window.windowNumber))
+                SupportSample.firstFrame()
+            }
         }
 
         func hasPainted(_ page: WKWebView, committed: URL) -> Bool {

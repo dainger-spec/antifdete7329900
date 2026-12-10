@@ -417,6 +417,7 @@ enum SafariChromeHost {
     /// the profile went on running with no window, until stopped from the Profiles window.
     static var onLastWindowClosed: (() -> Void)?
     private static var isWatchingWindows = false
+    private static var sawWindowInteraction = false
     private static var isClosingEveryWindow = false
     /// Windows whose closing is not the profile's last window closing (`closeKeepingProfile`).
     private static let closingKeepsProfile = NSHashTable<NSWindow>.weakObjects()
@@ -438,6 +439,13 @@ enum SafariChromeHost {
         // A cancelled click leaves normal autosaving and later edits intact.
         _ = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
             MainActor.assumeIsolated {
+                // One timing marker per profile process. This lets support order
+                // tab loss and notices relative to the first observed interaction.
+                // Never retain the event, its type, key, location or target.
+                if !sawWindowInteraction, let window = event.window, isBrowserWindow(window) {
+                    sawWindowInteraction = true
+                    SupportSample.record(.firstWindowInteraction)
+                }
                 // The next interaction invalidates a cancelled press. AppKit
                 // can pump the main queue while tracking the close button.
                 SafariTabs.discardCloseSample()

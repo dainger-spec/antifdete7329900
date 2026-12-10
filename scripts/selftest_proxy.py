@@ -746,6 +746,16 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                             "cookie": header(request, "Cookie"), "userAgent": header(request, "User-Agent"),
                             "language": accept_language})
         served = list(SERVED)
+    if plain_path.startswith("/lumen-early-late/"):
+        # Commit the document before its body arrives. WebKit can buffer a
+        # short prefix, so send enough HTML to start the parser.
+        head = b"<html><head><!--" + b"x" * 32768 + b"--></head>"
+        body = b"<body><h1>late</h1></body></html>"
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n"
+                     + f"Content-Length: {len(head) + len(body)}\r\nConnection: close\r\n\r\n".encode() + head)
+        time.sleep(5)
+        conn.sendall(body)
+        return
     # A separate key per disposable profile lets the server prove the two
     # requests overlapped. Returning a generic successful page cannot pass.
     if plain_path.startswith(("/lumen-early-start/", "/lumen-early-choice/", "/lumen-early-cancel/")):
