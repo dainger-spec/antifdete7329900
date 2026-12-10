@@ -10,6 +10,31 @@ import OpenVPNLink
 /// The forwarders that are OpenVPN's only way to its servers: each carries to its one target,
 /// UDP only for the first local sender, TCP both ways with its ends passed on.
 final class LoopbackForwardersTests: XCTestCase {
+    func testDroppingOwnerAfterAbortedLaunchReleasesPort() throws {
+        // A tunnel setup error can discard the owner before it can call stop().
+        let local = TunnelAddress("127.0.0.1")!
+        var owner: LoopbackForwarders? = try .init(targets: [.init(address: local, port: 9, transport: .udp)])
+        let port = try XCTUnwrap(owner?.ports.first)
+        weak var reference = owner
+        owner = nil
+        XCTAssertNil(reference)
+
+        let probe = socket(AF_INET, TestSockets.datagram, 0)
+        XCTAssertGreaterThanOrEqual(probe, 0)
+        defer { close(probe) }
+        var storage = sockaddr_storage()
+        let length = TunnelSystem.fill(&storage, address: local, port: port)
+        for _ in 0..<100 {
+            let result = withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { systemBind(probe, $0, length) }
+            }
+            if result == 0 { return }
+            guard errno == EADDRINUSE else { return XCTFail("bind failed with errno \(errno)") }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTFail("forwarder still owns the port")
+    }
+
     private func udpSocket(bindTo port: UInt16 = 0) -> (Int32, UInt16) {
         let descriptor = socket(AF_INET, TestSockets.datagram, 0)
         var storage = sockaddr_storage()

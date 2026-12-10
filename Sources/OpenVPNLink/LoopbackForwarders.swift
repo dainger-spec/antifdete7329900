@@ -39,6 +39,27 @@ public final class LoopbackForwarders: @unchecked Sendable {
         public var refused = 0
     }
 
+    // The thread must retain its sockets until the loop exits. Keep their
+    // owner separate so a failed tunnel launch can release the last handle.
+    private let worker: ForwardingWorker
+    public let ports: [UInt16]
+
+    public init(targets: [Target]) throws {
+        worker = try ForwardingWorker(targets: targets)
+        ports = worker.ports
+    }
+
+    deinit { worker.stop() }
+
+    public var currentCounts: Counts { worker.currentCounts }
+    public func stop() { worker.stop() }
+}
+
+private final class ForwardingWorker: @unchecked Sendable {
+    typealias Target = LoopbackForwarders.Target
+    typealias Counts = LoopbackForwarders.Counts
+    typealias ForwarderError = LoopbackForwarders.ForwarderError
+
     private final class UDPForwarder {
         let local: Int32
         let remote: Int32
@@ -76,20 +97,19 @@ public final class LoopbackForwarders: @unchecked Sendable {
     }
 
     /// The local port of each target, in the order given.
-    public let ports: [UInt16]
+    let ports: [UInt16]
     private var udp: [UDPForwarder] = []
     private var tcp: [TCPForwarder] = []
     private let lock = NSLock()
     private var counts = Counts()
     private var wakeRead: Int32 = -1
     private var wakeWrite: Int32 = -1
-    private var thread: Thread?
     private var stopped = false
     private static let bufferLimit = 512 * 1024
 
     /// Opens a port on 127.0.0.1 for each target and starts carrying. Throws when a socket cannot
     /// be made; nothing is left open then.
-    public init(targets: [Target]) throws {
+    init(targets: [Target]) throws {
         var ports: [UInt16] = []
         var made: [Int32] = []
         func fail(_ code: Int32) -> ForwarderError {
@@ -132,25 +152,23 @@ public final class LoopbackForwarders: @unchecked Sendable {
         self.ports = ports
         let thread = Thread { [self] in run() }
         thread.name = "Lumen OpenVPN forwarders"
-        self.thread = thread
         thread.start()
     }
 
-    deinit { stop() }
-
-    public var currentCounts: Counts {
+    var currentCounts: Counts {
         lock.lock()
         defer { lock.unlock() }
         return counts
     }
 
     /// Stops carrying and closes every socket (the loop's thread closes them as it ends).
-    public func stop() {
+    func stop() {
         lock.lock()
         let first = !stopped
         stopped = true
+        // Keep the reader from observing stop and closing the pipe before the wake.
+        if first { _ = TunnelSystem.write(wakeWrite, [1]) }
         lock.unlock()
-        if first, wakeWrite >= 0 { _ = TunnelSystem.write(wakeWrite, [1]) }
     }
 
     private var isStopped: Bool {

@@ -264,6 +264,15 @@ final class SocketTableTests: XCTestCase {
         let descriptor = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         defer { close(descriptor) }
+        // A UDP connect can defer assigning the port until the first send.
+        // Bind explicitly so this layout probe never has to send a packet.
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        let bound = withUnsafePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        XCTAssertEqual(bound, 0, "bind: errno \(errno)")
         var remote = sockaddr_in()
         remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         remote.sin_family = sa_family_t(AF_INET)
@@ -273,11 +282,11 @@ final class SocketTableTests: XCTestCase {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
         XCTAssertEqual(connected, 0, "connect: errno \(errno)")
-        var local = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &local) {
+        let named = withUnsafeMutablePointer(to: &local) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }
         }
+        XCTAssertEqual(named, 0, "getsockname: errno \(errno)")
         let port = UInt16(bigEndian: local.sin_port)
         XCTAssertNotEqual(port, 0)
         let sockets: [KernelSocket]

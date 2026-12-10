@@ -299,10 +299,10 @@ final class OpenVPNTunnel {
                                              username: proxy.username, password: proxy.password,
                                              listeningDescriptor: 3, statusDescriptor: 4, verifierHex: CredentialCheck.hex(verifier))
                 + "setenv LUMEN_LIFELINE_FD 5\n"
-        } catch let problem as OpenVPNConfigProblem {
+        } catch {
             close(listening)
-            forwarders.stop()
-            throw OpenVPNTunnels.Failure.configuration(problem)
+            if let problem = error as? OpenVPNConfigProblem { throw OpenVPNTunnels.Failure.configuration(problem) }
+            throw error
         }
         try launch(openvpn: programs.openvpn, configuration: text)
     }
@@ -323,10 +323,23 @@ final class OpenVPNTunnel {
     private func launch(openvpn: URL, configuration: String) throws {
         // The descriptors the child gets: 0 its configuration, 1 and 2 its log, 3 the profile's
         // port, 4 the tunnel program's status, 5 a lifeline only this app holds the other end of.
-        var input: [Int32] = [0, 0], output: [Int32] = [0, 0], status: [Int32] = [0, 0], lifeline: [Int32] = [0, 0]
-        guard pipe(&input) == 0, pipe(&output) == 0, pipe(&status) == 0, pipe(&lifeline) == 0 else {
-            throw OpenVPNTunnels.Failure.ended("pipes")
+        var input = [Int32](), output = [Int32](), status = [Int32](), lifeline = [Int32]()
+        var transferred = false
+        defer {
+            if !transferred {
+                for fd in input + output + status + lifeline + [listener] where fd >= 0 { close(fd) }
+                listener = -1
+            }
         }
+        func makePipe() throws -> [Int32] {
+            var ends: [Int32] = [-1, -1]
+            guard pipe(&ends) == 0 else { throw OpenVPNTunnels.Failure.ended("pipes") }
+            return ends
+        }
+        input = try makePipe()
+        output = try makePipe()
+        status = try makePipe()
+        lifeline = try makePipe()
         for descriptor in [input[1], output[0], status[0], lifeline[1]] { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
         _ = fcntl(input[1], F_SETNOSIGPIPE, 1)
 
@@ -375,15 +388,12 @@ final class OpenVPNTunnel {
         }
         var child: pid_t = 0
         let result = posix_spawn(&child, arguments[0], &actions, &attributes, &argv, &envp)
+        guard result == 0 else { throw OpenVPNTunnels.Failure.ended("spawn \(result)") }
+        transferred = true
         // The child's ends are the child's alone now, the profile's port included.
         close(input[0]); close(output[1]); close(status[1]); close(lifeline[0])
         close(listener)
         listener = -1
-        guard result == 0 else {
-            close(input[1]); close(output[0]); close(status[0]); close(lifeline[1])
-            forwarders.stop()
-            throw OpenVPNTunnels.Failure.ended("spawn \(result)")
-        }
         pid = child
         lifelineWrite = lifeline[1]
         Self.log.notice("OpenVPN for \(self.profileID.uuidString, privacy: .public) runs as pid \(Int(child), privacy: .public)")
