@@ -153,7 +153,11 @@ enum AddressBarCheck {
                                         port: port, coldFixture: "http://127.0.0.1:\(port)", direct: true, earlyEntry: .cancel)
             if cancelled.isEmpty { print("\(tag) PASS early search edit and cancel") }
             for problem in cancelled { print("\(tag) FAIL early cancel \(problem)") }
-            return failed == 0 && cancelled.isEmpty ? 0 : 1
+            let late = await check(.google, texts: [], launches: 1, full: false, repository: repository,
+                                   port: port, coldFixture: "http://127.0.0.1:\(port)", direct: true, earlyEntry: .late)
+            if late.isEmpty { print("\(tag) PASS delayed document rendered after the cover deadline") }
+            for problem in late { print("\(tag) FAIL late document \(problem)") }
+            return failed == 0 && cancelled.isEmpty && late.isEmpty ? 0 : 1
         }
         #endif
         if coldTab || engines.contains(.google) {
@@ -186,7 +190,7 @@ enum AddressBarCheck {
         return failed == 0 ? 0 : 1
     }
 
-    private enum EarlyEntry: String { case start, cancel }
+    private enum EarlyEntry: String { case start, cancel, late }
 
     private static func check(_ engine: SearchEngine, texts: [String], launches: Int, full: Bool,
                               repository: ProfileRepository, port: Int, coldFixture: String? = nil,
@@ -269,9 +273,28 @@ enum AddressBarCheck {
             let label = "\(engine.name), launch \(launch)"
             #if DEBUG
             if earlyEntry != nil, let startURL {
-                // No settling delay. The fixture server holds the first response until the typed request arrives.
+                // Start the probe while the fixture is still holding the response.
                 let check = await ask(.earlyEntry(startURL, reopening: launch == 2), 60)
                 if check?.found != true { problems.append("launch \(launch) \(check?.detail ?? "no reply")") }
+                if earlyEntry == .late, let pid = manager.processIdentifier(of: profile.id) {
+                    var confirmed = false
+                    for _ in 0..<40 {
+                        let history = await SupportRun.history(root: repository.root)
+                        var deadline = false
+                        for row in history.rows where row.profile == profile.id && row.pid == pid {
+                            switch row.event {
+                            case .deadline(_, _, true): deadline = true
+                            case .frameConfirmed where deadline: confirmed = true
+                            default: break
+                            }
+                        }
+                        if confirmed { break }
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                    if !confirmed { problems.append("no frame confirmation following a committed deadline") }
+                } else if earlyEntry == .late {
+                    problems.append("missing child for delayed document check")
+                }
                 do { try await manager.stop(profile.id) }
                 catch { return problems + ["failed to stop the early entry profile"] }
                 if !problems.isEmpty { return problems }
@@ -318,6 +341,16 @@ enum AddressBarCheck {
                         let stable = await ask(.googleStartupPage, 35)
                         if stable?.found != true {
                             problems.append("first page did not stay available in one native window")
+                        }
+                    }
+                    // Leave the initial launch untouched. Exercise the actual toolbar
+                    // on reopen and include its result in the live support archive.
+                    if launch == 2, result?.found == true, ProcessInfo.processInfo.environment["LUMEN_TEST_TOOLBAR"] == "1" {
+                        let click = await ask(.checkNewTabButton, 20)
+                        if click?.found == true {
+                            print("\(tag) PASS New Tab preserved the rendered first page")
+                        } else {
+                            problems.append(click?.detail ?? "no toolbar reply")
                         }
                     }
                     // The child reports its first frame asynchronously to the manager.

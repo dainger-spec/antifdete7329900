@@ -71,6 +71,7 @@ enum WindowProbeAction: Codable, Equatable {
     case googleStartupPage
     #if DEBUG
     case firstGoogleSearch(String)
+    case checkNewTabButton
     case earlyEntry(URL, reopening: Bool)
     #endif
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
@@ -203,6 +204,55 @@ enum WindowProbe {
     }
 
     #if DEBUG
+    /// Reproduce the first action from two support stacks. Posting the down/up
+    /// pair exercises AppKit tracking, Safari's toolbar action and the run loop.
+    /// Sending the File menu action directly misses this failure path.
+    private static func checkNewTabButton(in window: NSWindow, store: WKWebsiteDataStore) async -> (Bool, String) {
+        func button(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton { return button }
+            for child in view.subviews {
+                if let result = button(in: child) { return result }
+            }
+            return nil
+        }
+        guard let page = SafariChromeHost.frontPage(in: window), page.configuration.websiteDataStore === store,
+              AddressBarTyping.hasSingleStartupTab(in: window, page: page),
+              let original = SafariTabs.selectedItem(in: window) as? NSTabViewItem, let strip = original.tabView,
+              let address = page.backForwardList.currentItem?.url,
+              let item = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "NewTabToolbarIdentifier" }),
+              let view = item.view, let plus = button(in: view), plus.window === window, plus.isEnabled
+        else { return (false, "missing first tab or native New Tab button") }
+        window.makeKeyAndOrderFront(nil)
+        let point = plus.convert(NSPoint(x: plus.bounds.midX, y: plus.bounds.midY), to: nil)
+        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: kind == .leftMouseDown ? 1 : 0)
+            else { return (false, "could not create toolbar gesture") }
+            NSApp.postEvent(event, atStart: false)
+        }
+        for _ in 0..<100 {
+            if strip.numberOfTabViewItems == 2, let selected = strip.selectedTabViewItem, selected !== original { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard strip.numberOfTabViewItems == 2, strip.tabViewItems.contains(original),
+              let selected = strip.selectedTabViewItem, selected !== original,
+              SafariTabs.selectedItem(in: window) === selected, SafariChrome.noticesPresented == 0
+        else { return (false, "New Tab failed to select a second tab without a notice") }
+        strip.selectTabViewItem(original)
+        for _ in 0..<100 {
+            if SafariChromeHost.frontPage(in: window) === page, page.backForwardList.currentItem?.url == address,
+               (try? await page.evaluateJavaScript("!!document.body.innerText.trim()") as? Bool) == true,
+               await hasPaintedContent(page), SafariChromeHost.frontPage(in: window) === page,
+               strip.numberOfTabViewItems == 2, SafariTabs.selectedItem(in: window) === original,
+               SafariChrome.noticesPresented == 0, window.attachedSheet == nil, NSApp.modalWindow == nil {
+                return (true, "New Tab preserved the rendered first page")
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return (false, "first page unavailable after the toolbar click")
+    }
+
     /// Exercise the exact late Safari callback even on machines where its timer
     /// usually fires before the first key. Escape and leaving the field must
     /// expose the real page address again. Never open the typed search.
@@ -226,10 +276,10 @@ enum WindowProbe {
               field.currentEditor() === editor, editor.selectedRange() == selection else {
             return (false, "late update changed the search or selection")
         }
+        let cancellations = AddressBarCommit.cancelledOpeningEdits
         for event in AddressBarTyping.keyEvents(code: 53, characters: "\u{1b}", modifiers: [], in: window) {
-            window.sendEvent(event)
+            NSApp.postEvent(event, atStart: false)
         }
-        window.makeFirstResponder(page)
         var rendered = false
         for _ in 0..<200 {
             if page.backForwardList.currentItem?.url == start, !page.isLoading,
@@ -241,11 +291,26 @@ enum WindowProbe {
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        guard rendered, page.backForwardList.currentItem?.url == start, SafariChromeHost.frontPage(in: window) === page,
+        guard AddressBarCommit.cancelledOpeningEdits == cancellations + 1 else {
+            return (false, "Escape did not reach the provisional edit")
+        }
+        guard rendered else {
+            let body = try? await page.evaluateJavaScript("document.body.innerText") as? String
+            let covered = page.subviews.contains { $0 is SafariTabs.FirstPageDisplay }
+            return (false, "cancelled edit did not render (original=\(body == "original"), committed=\(page.backForwardList.currentItem?.url == start), busy=\(page.isLoading), covered=\(covered), painted=\(await hasPaintedContent(page)))")
+        }
+        guard page.backForwardList.currentItem?.url == start, SafariChromeHost.frontPage(in: window) === page,
               window.attachedSheet == nil, NSApp.modalWindow == nil,
-              SafariTabs.selectedItem(in: window) === item, AddressBarTyping.hasSingleStartupTab(in: window, page: page),
-              window.makeFirstResponder(field), let current = field.currentEditor() as? NSTextView,
-              current.string.contains(start.lastPathComponent) else { return (false, "cancelling did not restore the page address") }
+              SafariTabs.selectedItem(in: window) === item, AddressBarTyping.hasSingleStartupTab(in: window, page: page)
+        else { return (false, "cancelled edit changed the window or selected page") }
+        if let popup = NSClassFromString("CompletionListWindow"),
+           NSApp.windows.contains(where: { $0.isVisible && $0.isKind(of: popup) }) {
+            return (false, "Escape left the completion window open")
+        }
+        guard window.makeFirstResponder(field), let current = field.currentEditor() as? NSTextView
+        else { return (false, "could not focus the address after Escape") }
+        guard current.string.contains(start.lastPathComponent)
+        else { return (false, "after Escape the editor had length \(current.string.count), query retained=\(current.string == query)") }
         return (true, "early search protected and cancelled")
     }
     #endif
@@ -472,12 +537,32 @@ enum WindowProbe {
         }
         switch action {
         #if DEBUG
+        case .checkNewTabButton:
+            if let window, let store = session?.dataStore {
+                (look.found, look.detail) = await checkNewTabButton(in: window, store: store)
+            }
         case .earlyEntry(let start, let reopening):
-            look.action = "Submit while the first response is pending"
+            look.action = "Check the first tab during a delayed response"
             look.detail = "missing native window or profile store"
             guard let window, SafariChromeHost.isBrowserWindow(window), let store = session?.dataStore,
                   start.scheme == "http", ["127.0.0.1", "address.selftest.invalid"].contains(start.host ?? ""),
-                  (start.path.hasPrefix("/lumen-early-start/") || start.path.hasPrefix("/lumen-early-cancel/")), UUID(uuidString: start.lastPathComponent) != nil else { break }
+                  ["/lumen-early-start/", "/lumen-early-cancel/", "/lumen-early-late/"].contains(where: start.path.hasPrefix),
+                  UUID(uuidString: start.lastPathComponent) != nil else { break }
+            if start.path.hasPrefix("/lumen-early-late/") {
+                look.detail = "delayed document was not visible in a single profile tab"
+                for _ in 0..<200 {
+                    if let page = SafariChromeHost.frontPage(in: window), page.configuration.websiteDataStore === store,
+                       page.backForwardList.currentItem?.url == start, !page.isLoading,
+                       !page.subviews.contains(where: { $0 is SafariTabs.FirstPageDisplay }),
+                       (try? await page.evaluateJavaScript("document.body.innerText") as? String) == "late",
+                       await hasPaintedContent(page), AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
+                        look.found = true
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                break
+            }
             let target = start.deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("lumen-early-choice").appendingPathComponent(start.lastPathComponent)
             var original: NSObject?

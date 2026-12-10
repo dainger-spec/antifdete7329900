@@ -16,7 +16,7 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def inspect(path, launch, simulated):
+def inspect(path, launch, simulated, toolbar):
     with zipfile.ZipFile(path) as archive:
         require(archive.testzip() is None, "damaged support archive")
         runs = json.loads(archive.read("state/launches.json"))["launches"]
@@ -57,14 +57,19 @@ def inspect(path, launch, simulated):
     samples = [s["details"] for s in windows["recentSamples"] if s["run"] == run["run"]]
     require(all(s["nativeCount"] <= 1 for s in samples), "extra native windows")
     live, = [s for s in samples if s.get("request") == windows["request"]]
-    require(live["nativeCount"] == live.get("listedTabs") == 1, "expected one window and one tab")
+    clicked = toolbar and launch == 2
+    require(live["nativeCount"] == 1 and live.get("listedTabs") == (2 if clicked else 1),
+            "unexpected native window or tab count")
+    if clicked:
+        require(names.count("firstWindowInteraction") == 1 and run.get("firstWindowInteractionAt"),
+                "toolbar interaction missing from support archive")
     page, = live["visible"]
     require(page["visiblePage"] and page.get("profileStore") and page.get("hasDocument") and not page["sheet"],
             "profile document unavailable")
     return run["profile"], run["run"]
 
 
-def check(binary, pair, proxy_port, search):
+def check(binary, pair, proxy_port, search, toolbar):
     with tempfile.TemporaryDirectory(prefix="pb-first-") as home, socket.socket() as unused:
         root = Path(home)
         (root / "Library/Application Support").mkdir(parents=True)
@@ -79,6 +84,8 @@ def check(binary, pair, proxy_port, search):
                    PB_ADDRESS_BAR_SOCKS="1" if proxy_port else "0", LUMEN_SUPPORT_FIXTURE_DIR=home)
         if search:
             env["LUMEN_TEST_FIRST_SEARCH"] = "1"
+        if toolbar:
+            env["LUMEN_TEST_TOOLBAR"] = "1"
         if pair:
             env.update(LUMEN_TEST_TOPIC_AVAILABLE=str(pair[0]), LUMEN_TEST_TOPIC_REOPEN=str(pair[1]))
         result = subprocess.run([binary, "--address-bar-check", "--startup-google"], env=env,
@@ -95,7 +102,10 @@ def check(binary, pair, proxy_port, search):
         require(output.count("PASS Google rendered automatically") == 2, "both launches must render")
         if search:
             require("PASS first Google search rendered" in output, "missing first search result")
-        first, second = [inspect(root / f"startup-{i}.zip", i, bool(pair)) for i in (1, 2)]
+        if toolbar:
+            require("PASS New Tab preserved the rendered first page" in output, "missing toolbar result")
+            print("PASS New Tab kept the rendered first page without a notice", flush=True)
+        first, second = [inspect(root / f"startup-{i}.zip", i, bool(pair), toolbar) for i in (1, 2)]
         require(first[0] == second[0] and first[1] != second[1], "expected two launches of the same profile")
         mode = f"topic={pair[0]} to {pair[1]}" if pair else "native capability"
         route = "SOCKS5" if proxy_port else "direct"
@@ -111,7 +121,8 @@ if __name__ == "__main__":
     mode.add_argument("--transition", action="store_true", help="Change the simulated Safari 27 capability on reopen")
     parser.add_argument("--proxy-port", type=int, help="HTTP port of a live-google selftest proxy with SOCKS5 on port + 1")
     parser.add_argument("--search", action="store_true", help="Also submit the fixed query swift language to Google on first launch")
+    parser.add_argument("--toolbar", action="store_true", help="Click Safari’s New Tab button on reopen and verify both tabs")
     args = parser.parse_args()
     pairs = [None] if args.native else [(0, 1), (1, 0)] if args.transition else [(0, 0), (1, 1)]
     for pair in pairs:
-        check(args.app.resolve() / "Contents/MacOS/Lumen", pair, args.proxy_port, args.search)
+        check(args.app.resolve() / "Contents/MacOS/Lumen", pair, args.proxy_port, args.search, args.toolbar)

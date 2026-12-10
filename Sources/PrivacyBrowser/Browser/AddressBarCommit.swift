@@ -136,6 +136,7 @@ enum AddressBarCommit {
 
     #if DEBUG
     private(set) static var preservedOpeningUpdates = 0
+    private(set) static var cancelledOpeningEdits = 0
     #endif
 
     private static let refreshField = NSSelectorFromString("updateUnifiedFieldTextSoon")
@@ -150,6 +151,52 @@ enum AddressBarCommit {
         }
     }
 
+    // With the first request still provisional Safari can interpret Escape as
+    // Stop, leaving the only tab empty. Cancel the edit through Safari itself.
+    // A subsequent Escape outside this edit retains its ordinary meaning.
+    private static func cancelOpeningEdit(_ editor: NSTextView, in window: NSWindow) -> Bool {
+        guard let edit = openingEdits.object(forKey: window), edit.editor === editor,
+              let tab = edit.tab, SafariTabs.selectedItem(in: window) === tab,
+              let page = SafariChromeHost.frontPage(in: window), page.isLoading,
+              let controller = window.windowController else { return false }
+        guard let field = editor.delegate as? NSTextField else { return false }
+        let abort = NSSelectorFromString("_abortUnifiedFieldCompletion")
+        let currentURL = NSSelectorFromString("_unifiedFieldURL")
+        let reflect = NSSelectorFromString("setReflectedURL:")
+        func supports(_ target: NSObject, _ action: Selector, _ signature: String) -> Bool {
+            guard let method = class_getInstanceMethod(type(of: target), action),
+                  let types = method_getTypeEncoding(method) else { return false }
+            return String(cString: types).filter({ !$0.isNumber }) == signature
+        }
+        guard supports(controller, abort, "v@:"), supports(controller, currentURL, "@@:"),
+              supports(field, reflect, "v@:@") else { return false }
+        openingEdits.removeObject(forKey: window)
+        if let exception = PBCatchException({
+            _ = controller.perform(abort)
+            _ = field.abortEditing()
+            window.makeFirstResponder(page)
+            guard SafariTabs.selectedItem(in: window) === tab, SafariChromeHost.frontPage(in: window) === page,
+                  field.currentEditor() == nil else { return }
+            // Safari can keep treating the cancelled text as a draft even
+            // after the page commits. Reflect only the live address agreed
+            // on by Safari and WebKit. Never display the cached opening URL.
+            if let url = page.url, url == edit.address,
+               controller.perform(currentURL)?.takeUnretainedValue() as? URL == url {
+                _ = field.perform(reflect, with: url as NSURL)
+            }
+            _ = controller.perform(refreshField)
+        }) {
+            // The field has already started cancelling. Forwarding the same
+            // Escape now could stop the navigation.
+            SupportSample.exception(exception)
+            return true
+        }
+        #if DEBUG
+        cancelledOpeningEdits += 1
+        #endif
+        return true
+    }
+
     private static func protectOpeningEdit() {
         let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
         guard let owner = NSClassFromString("BrowserWindowController"),
@@ -159,6 +206,19 @@ enum AddressBarCommit {
               let method = class_getInstanceMethod(owner, update),
               let types = method_getTypeEncoding(method),
               String(cString: types).filter({ !$0.isNumber }) == "B@:@@B" else { return }
+        // BrowserWindow can consume Escape before NSWindow.sendEvent.
+        _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+            else { return event }
+            let handled = MainActor.assumeIsolated {
+                guard let window = event.window, openingEdits.object(forKey: window) != nil,
+                      let editor = addressBarEditor(in: window), !editor.hasMarkedText() else { return false }
+                if cancelOpeningEdit(editor, in: window) { return true }
+                endOpeningEdit(in: window)
+                return false
+            }
+            return handled ? nil : event
+        }
         _ = NotificationCenter.default.addObserver(forName: NSText.didEndEditingNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
                 // AppKit can detach the field editor before posting this notification.
@@ -255,7 +315,6 @@ enum AddressBarCommit {
             MainActor.assumeIsolated {
                 if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
                     guard let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
-                    if event.keyCode == 53, !editor.hasMarkedText() { endOpeningEdit(in: window) }
                     let intent = current
                     let before = editor.string
                     original(window, selector, event)

@@ -97,6 +97,8 @@ enum SupportReport {
                 session[name] = event[name]
             case .childStarted: session["childPID"] = row.pid
             case .nativeWindowReady, .ownWindowReady, .readyWithoutWindow: session["windowStage"] = name
+            case .firstWindowInteraction:
+                if session["firstWindowInteractionAt"] == nil { session["firstWindowInteractionAt"] = time }
             case .unavailableRequested(let origin): session["lastUnavailableOrigin"] = origin.rawValue
             case .attachment:
                 if session["firstAttachment"] == nil { session["firstAttachment"] = event[name] }

@@ -122,7 +122,8 @@ def main():
                 else:
                     raise RuntimeError("test proxy did not start")
                 run("early-entry", [debug / "Contents/MacOS/Lumen", "--address-bar-check", "--early-entry"],
-                    ["PASS early entry and reopen, direct", "PASS early entry and reopen, proxied", "PASS early search edit and cancel"],
+                    ["PASS early entry and reopen, direct", "PASS early entry and reopen, proxied", "PASS early search edit and cancel",
+                     "PASS delayed document rendered after the cover deadline"],
                     PB_SELFTEST_HTTP_PROXY_PORT=str(port), PB_ADDRESS_BAR_SOCKS="1")
                 for route in ("direct", "socks"):
                     proxied = route == "socks"
@@ -131,7 +132,7 @@ def main():
                     run("optimized-" + route, [optimized / "Contents/MacOS/Lumen", "--address-bar-check",
                         "--startup-google"], expected, PB_SELFTEST_HTTP_PROXY_PORT=str(port),
                         PB_ADDRESS_BAR_SOCKS=str(int(proxied)))
-                    run("native-" + route, check + ["--native"] + (["--proxy-port", str(port)] if proxied else []),
+                    run("native-" + route, check + ["--native", "--toolbar"] + (["--proxy-port", str(port)] if proxied else []),
                         ["PASS native capability"])
             finally:
                 terminate(proxy)
@@ -146,7 +147,7 @@ def main():
         absent = all(any(line.startswith("absent ") and line.endswith(key) for line in capability)
                      for key in grouping)
         if not absent:
-            run("device-decisions", check, ["PASS topic=0 to 0", "PASS topic=1 to 1"])
+            run("device-decisions", check + ["--toolbar"], ["PASS topic=0 to 0", "PASS topic=1 to 1"])
             run("device-change", check + ["--transition"], ["PASS topic=0 to 1", "PASS topic=1 to 0"])
             # Keep Safari's own sorter active. Its policy alone must preserve the
             # page on first launch, through search, and after a dropped connection.
