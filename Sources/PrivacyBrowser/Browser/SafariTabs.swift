@@ -289,6 +289,28 @@ enum SafariTabs {
         openings.object(forKey: window)?.address
     }
 
+    // Once someone has acted in the window, an empty strip could be intentional.
+    static func noteWindowInteraction(in window: NSWindow) {
+        openings.object(forKey: window)?.interacted = true
+    }
+
+    private static func emptyStrip(in window: NSWindow) -> NSTabViewController? {
+        guard let owner = window.windowController,
+              let strip = object(owner, "tabViewController") as? NSTabViewController,
+              strip.tabViewItems.isEmpty, SafariChromeHost.frontPage(in: window) == nil else { return nil }
+        return strip
+    }
+
+    // File > New Tab may use the key window as a last resort. Only use it
+    // for an empty strip when there is no other browser window to target.
+    static func repairableEmptyStrip(in window: NSWindow) -> NSTabViewController? {
+        guard window.isVisible, window.attachedSheet == nil, NSApp.modalWindow == nil,
+              let strip = emptyStrip(in: window),
+              !NSApp.windows.contains(where: { $0 !== window && ($0.isVisible || $0.isMiniaturized)
+                  && SafariChromeHost.isBrowserWindow($0) }) else { return nil }
+        return strip
+    }
+
     static func cancelOpeningAddress(in window: NSWindow) {
         openings.removeObject(forKey: window)
     }
@@ -320,6 +342,8 @@ enum SafariTabs {
             var sawCommit = false
             var acceptedRequest = alreadyStarted
             var target = firstTab
+            var emptySince: (strip: ObjectIdentifier, time: ContinuousClock.Instant)?
+            var requestedReplacement = false
             let attachmentDeadline = ContinuousClock.now.advanced(by: .seconds(10))
             var deadline = alreadyStarted ? ContinuousClock.now.advanced(by: .seconds(65)) : attachmentDeadline
             while ContinuousClock.now < deadline {
@@ -331,6 +355,7 @@ enum SafariTabs {
                 // The factory can return a window before Safari attaches the
                 // selected tab. Don't submit a request to a transient view.
                 guard window.isVisible || window.isMiniaturized else {
+                    emptySince = nil
                     try? await Task.sleep(for: .milliseconds(100))
                     continue
                 }
@@ -339,6 +364,40 @@ enum SafariTabs {
                     let id = ObjectIdentifier(selected)
                     if let target, id != target { SupportSample.record(.changedTab(window: number)); return }
                     target = id
+                }
+                // A missing selection alone is normal during attachment. Only
+                // replace a vanished tab when the controller itself stays empty.
+                // Never replay a submitted load or take over a user's next tab.
+                if requestedReplacement && display.interacted && !acceptedRequest { return }
+                if selected == nil, !acceptedRequest, !sawCommit, !requestedReplacement,
+                   !display.interacted, let strip = repairableEmptyStrip(in: window) {
+                    let now = ContinuousClock.now
+                    if let emptySince, emptySince.strip == ObjectIdentifier(strip) {
+                        if now - emptySince.time >= .seconds(1) {
+                            requestedReplacement = true
+                            SupportSample.record(.emptyStripRecovery(window: number, hadSelection: target != nil, afterReturn: false))
+                            target = nil
+                            guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
+                                SupportSample.record(.recoveryRefused(window: number))
+                                return
+                            }
+                            // The normal startup loop checks the profile store,
+                            // submits once and follows the replacement to first paint.
+                            deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                        }
+                    } else {
+                        emptySince = (ObjectIdentifier(strip), now)
+                        lastAttachment = Attachment(selected: false, tabs: 0, attached: false)
+                        SupportSample.record(.attachment(window: number, selected: false, tabs: 0, profilePage: false))
+                        SupportSample.windows()
+                    }
+                    try? await Task.sleep(for: .milliseconds(200))
+                    continue
+                }
+                emptySince = nil
+                if requestedReplacement && selected == nil {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    continue
                 }
                 let candidate = selected != nil || target == nil ? openingPage(in: window, tab: selected) : nil
                 let state = Attachment(selected: selected != nil, tabs: (selected as? NSTabViewItem)?.tabView?.numberOfTabViewItems,
@@ -406,12 +465,17 @@ enum SafariTabs {
                 return
             }
             guard !acceptedRequest, let window else { return }
+            if requestedReplacement {
+                SupportSample.record(.recoveryRefused(window: number))
+                return
+            }
             @MainActor func active() -> Bool {
                 !Task.isCancelled && !isLeaving && window.isVisible && window.attachedSheet == nil
                     && openings.object(forKey: window) === display
             }
             guard active() else { return }
             let original = selectedItem(in: window)
+            if original == nil, emptyStrip(in: window) != nil { return }
             guard target == nil || original.map(ObjectIdentifier.init) == target,
                   ((original as? NSTabViewItem)?.tabView?.numberOfTabViewItems ?? 0) <= 1 else { return }
             let oldPage = openingPage(in: window, tab: original)
@@ -441,6 +505,7 @@ enum SafariTabs {
     /// Cover only the page area. Safari's controls stay available while the selected
     /// profile view is attaching, loading its document and drawing its first frame.
     final class FirstPageDisplay: NSView {
+        var interacted = false
         private var committedURL: URL?
         private var painted = false
         private var checking = false

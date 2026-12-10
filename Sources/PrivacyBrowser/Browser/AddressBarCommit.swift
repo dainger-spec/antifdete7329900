@@ -774,6 +774,12 @@ enum AddressBarCommit {
         log.error("Recovering an address-bar navigation (\(place, privacy: .public)) to \(shown, privacy: .private)")
         rescues.append("\(place) → \(url.absoluteString)")
         let tab = SafariTabs.selectedItem(in: window)
+        // An empty window can still vend its detached controller's WebKit
+        // view. A request there would have nowhere visible to render.
+        if tab == nil, SafariTabs.repairableEmptyStrip(in: window) != nil {
+            loadInPage(url, for: intent, place: place)
+            return
+        }
         if let original = intent.initialTabID, tab.map(ObjectIdentifier.init) != original {
             loadInPage(url, for: intent, place: place)
             return
@@ -800,6 +806,8 @@ enum AddressBarCommit {
                 guard !SafariTabs.isLeaving, current === intent, let window = intent.window, window.isVisible || window.isMiniaturized,
                       !started(intent) else { return }
                 let selected = SafariTabs.selectedItem(in: window)
+                if selected == nil, intent.initialTabID == nil, intent.page == nil,
+                   SafariTabs.repairableEmptyStrip(in: window) != nil { break }
                 if intent.initialTabID == nil || selected.map(ObjectIdentifier.init) == intent.initialTabID {
                     if startProfilePage(url, in: window, tab: selected, diagnose: attempt == 24) { return }
                 } else if attempt == 24 {
@@ -816,14 +824,19 @@ enum AddressBarCommit {
             // Preserve them all. A stale loading flag on the original document
             // must not veto recovery after every attempt refused the new request.
             let selected = SafariTabs.selectedItem(in: window)
-            let page = SafariTabs.openingPage(in: window, tab: selected)
+            let empty = selected == nil && intent.initialTabID == nil && intent.page == nil
+                && SafariTabs.repairableEmptyStrip(in: window) != nil
+            let page = empty ? nil : SafariTabs.openingPage(in: window, tab: selected)
             guard !hasNavigation(page, for: intent), !started(intent) else { return }
             if page?.isLoading == true || intent.page?.isLoading == true {
                 log.notice("Safari still reports loading without evidence of the submitted navigation. Retrying separately")
             }
             var offeredTab: NSObject?
-            if selected != nil {
-                log.notice("Retrying the address in a new Safari tab after the selected tab refused navigation")
+            if selected != nil || empty {
+                if empty {
+                    SupportSample.record(.emptyStripRecovery(window: window.windowNumber, hadSelection: false, afterReturn: true))
+                }
+                log.notice("Retrying the address in a new Safari tab in the same window")
                 let result = await SafariTabs.openTabResult(url, in: window, recovering: true, while: { tab in
                     if let tab { offeredTab = tab }
                     return current === intent && !intent.editedAfterSubmit && !intent.navigationStarted && !SafariTabs.isLeaving

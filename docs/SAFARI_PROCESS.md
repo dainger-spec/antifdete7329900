@@ -823,6 +823,37 @@ ten-second attachment deadline accounts for the similar timing. It identifies
 the recovery path but cannot establish the original cause on that customer's
 machine. The old reports contain no record of the effective grouping decision.
 
+#### Recovery when the first tab disappears for another reason
+
+On Safari 26.0, which lacks the grouping methods, an isolated test removed the
+only tab before the first request. Removing it before the startup loop learned
+its identity allowed the old recovery to run. Removing it just after selection
+left the window empty on both launches. The loop was still waiting for the
+old identity. If an interaction superseded startup, Return in the empty window
+could reach a detached controller, fail to start navigation and show the same
+warning. This experiment injects the loss. It cannot identify what emptied
+a customer's window.
+
+During initial attachment, require the same native controller to report zero
+items for a second, no selection or visible page, no competing window or sheet,
+no observed interaction and no accepted navigation. Ask Safari once for a tab
+in that window. Resume the normal profile store, navigation and frame checks.
+An unknown tab count, a slow connection or a transient missing selection
+does not satisfy this condition. Never replay an accepted request here.
+
+After interaction the automatic path stands down. An explicit address submitted
+from a window with no original tab or page can use the existing same-window
+replacement path if the strip is still verifiably empty. A later edit or
+navigation supersedes this request.
+
+Run `python3 scripts/check_safari_empty_strip.py` from a committed checkout in
+a logged-in GUI session with access to Google. It applies the destructive fixture
+only to a temporary source copy, uses disposable homes and checks the support
+archive while the window is visible. It exercises both loss points and an explicit
+address distinct from the startup URL. The latter models the interaction marker
+before typing through the address field. Each case must render twice in one
+native window with one profile tab and no warning.
+
 #### The same warning without entering an address
 
 Two customer stacks (0.1.38 and 0.1.44) pass through AppKit button tracking,

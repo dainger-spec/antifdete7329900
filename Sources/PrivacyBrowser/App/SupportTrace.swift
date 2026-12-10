@@ -24,6 +24,7 @@ enum SupportEvent: Codable, Sendable {
     case tabsStopped(success: Bool, retainedPrevious: Bool, windows: Int?, tabs: Int?)
     case tabsAssembled(windows: Int, tabs: Int, partial: Bool)
     case firstWindowInteraction
+    case emptyStripRecovery(window: Int, hadSelection: Bool, afterReturn: Bool)
     case opening(window: Int, restored: Bool)
     case attachment(window: Int, selected: Bool, tabs: Int?, profilePage: Bool)
     case submitted(window: Int, accepted: Bool, threw: Bool)
@@ -164,7 +165,7 @@ enum SupportEvent: Codable, Sendable {
 
     var isIncident: Bool {
         switch self {
-        case .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
+        case .emptyStripRecovery, .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
              .launchFailed, .profileReportedError, .provisionalFailure, .loadStopped, .deadline, .recoveryRefused,
              .homeBusy, .archiveConflict, .launchReturnedWithoutSession, .frameCheckFailed: return true
         case .tabsReadFailed, .tabsWriteFailed: return true
