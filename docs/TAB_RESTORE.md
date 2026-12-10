@@ -381,3 +381,34 @@ policy, without assuming an updater changed the preference on a particular Mac.
 The old reader showed one tab despite five saved pages. The migrated reader
 opened all five on macOS 27.2.1. A support ZIP from 0.1.48 showing only the
 global switch cannot establish whether the cutoff applied on that installation.
+
+#### A submitted address can disappear before the first save
+
+In a controlled macOS 27.0 run Safari deferred Return while computing suggestions.
+Four milliseconds later its own Favorites page committed and Safari cancelled the
+deferred action. The loopback server received four of five addresses. In another
+run an immediate switch produced a second request for the selected page and none
+for the submitted page. Increasing the lifetime of a saved address would leave
+the live tab empty.
+
+For an exact HTTP or HTTPS address on a fresh Favorites tab, the field command
+now submits through that Safari tab's loader before selection can change. The
+profile checks the original tab, its web view and store, and whether a completion
+is selected. Searches, edited selections, marked text, modified Return, existing
+web pages, credentials and unfamiliar completion APIs retain Safari's handling.
+No timer issues a second background request. The support timeline records
+`newTabAddress` without the address. This records dispatch only.
+
+Run both variants with the current debug app in a logged-in session.
+
+```sh
+python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 --fast-switch
+python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 --deferred-return
+```
+
+Both send Return events and switch immediately in the same turn. The latter
+holds WebKit's policy decision for the last Favorites page until after Return
+and the switch. The fixture then lets Safari finish normally. It requires the
+original tab dispatch, real WebKit commits matching the strip before and after
+reopening, the selected position and exactly one HTTP request per address on
+each side of the restart. The standard startup matrix includes both variants.

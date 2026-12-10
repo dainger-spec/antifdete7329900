@@ -20,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--previous-app", type=Path, help="Write real tabs with an older debug build carrying the upgrade fixture")
+    parser.add_argument("--deferred-return", action="store_true", help="Hold the real Start Page until after Return and an immediate switch")
+    parser.add_argument("--fast-switch", action="store_true", help="Submit Return key events and switch immediately after the last address")
     parser.add_argument("--legacy-date", action="store_true", help="Reopen an older profile under the date-scoped setting")
     parser.add_argument("--plain", action="store_true", help="Use Lumen's own window")
     preview = parser.add_mutually_exclusive_group()
@@ -34,7 +36,11 @@ def main():
     parser.add_argument("--front-delay", type=int, choices=(5, 12), default=5,
                         help="Seconds to hold the selected response in slow-front (12 exceeds the large-strip deadline)")
     args = parser.parse_args()
-    if args.case != "upgrade" and (args.previous_app or args.legacy_date):
+    if args.deferred_return:
+        args.fast_switch = True
+    if args.fast_switch and (args.previous_app or args.selected == args.count - 1):
+        parser.error("Immediate switch needs a current writer and a selection before the final tab")
+    if args.case != "upgrade" and (args.previous_app or args.legacy_date or args.fast_switch):
         parser.error("Upgrade options require --case upgrade")
     if args.front_delay != 5 and args.case != "slow-front":
         parser.error("--front-delay needs --case slow-front")
@@ -124,15 +130,18 @@ def main():
                 previous = (args.previous_app or args.app).resolve() / "Contents/MacOS/Lumen"
                 if b"LUMEN_UPGRADE_FIXTURE" not in previous.read_bytes():
                     parser.error("Build the old sources with the current DEBUG TabRestoreCheck.swift")
-                env.update(LUMEN_UPGRADE_FIXTURE=str(uuid.uuid4()), LUMEN_UPGRADE_DATE=str(int(args.legacy_date)))
+                env.update(LUMEN_TEST_DEFERRED_RETURN=str(int(args.deferred_return)),
+                           LUMEN_TEST_FAST_SWITCH=str(int(args.fast_switch)), LUMEN_UPGRADE_FIXTURE=str(uuid.uuid4()), LUMEN_UPGRADE_DATE=str(int(args.legacy_date)))
                 first = subprocess.run([previous, "--check-tab-restore"], env=dict(env, LUMEN_UPGRADE_WRITE="1"),
                                        timeout=150, stdout=subprocess.PIPE, text=True)
                 print(first.stdout, end="", flush=True)
                 if first.returncode or "TABS saved upgrade fixture" not in first.stdout:
-                    raise SystemExit("Older build did not save the expected tabs")
+                    with lock:
+                        print(f"Requests before stop {requests[:32]}")
+                    raise SystemExit("Writing build did not save the expected tabs")
                 with lock:
-                    if set(requests) != {f"/tab/{i}" for i in range(args.count)}:
-                        raise SystemExit("Older build did not load every fixture page")
+                    if len(requests) != args.count or set(requests) != {f"/tab/{i}" for i in range(args.count)}:
+                        raise SystemExit(f"Expected exactly one initial request per page, got {requests[:32]}")
                     requests.clear()
                     request_times.clear()
             if args.case.startswith("seal-"):
@@ -211,6 +220,8 @@ def main():
         print(f"Both windows requested all {len(expected)} distinct pages exactly once")
     elif args.case not in ("close", "focus"):
         count = min(4, args.count) if args.case == "duplicates" else args.count
+        if args.case == "upgrade" and len(requests) != count:
+            raise SystemExit(f"Expected one request per reopened tab, got {requests[:32]}")
         if set(requests) != {f"/tab/{i}" for i in range(count)}:
             raise SystemExit("Some page requests did not reach the fixture")
         selected = args.selected + (1 if args.case == "seal-live" else 0)

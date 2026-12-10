@@ -153,6 +153,11 @@ def main():
                 LUMEN_TEST_TAB_CLUSTERING="1", LUMEN_TEST_NATIVE_TAB_SORT="1")
         else:
             note("Not applicable: Safari reports all four grouping methods absent. Native startup checks still required.")
+        for label, extra in [("native", []), ("immediate", ["--fast-switch"]), ("held", ["--deferred-return"])]:
+            run("upgrade-" + label, [sys.executable, HERE / "check_tab_restore.py", debug,
+                "--case", "upgrade", "--legacy-date", "--count", "5", "--selected", "2", *extra],
+                ["TABS saved upgrade fixture", "TABS PASS"] + (["held=true submittedToOriginalTab=true"] if label == "held" else []),
+                timeout=360)
         for case in ("switch", "multiple", "slow-front"):
             run("restore-" + case, [sys.executable, HERE / "check_tab_restore.py", debug, "--case", case,
                 "--count", "12", "--selected", "4"], timeout=360)

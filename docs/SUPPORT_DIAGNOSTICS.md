@@ -115,3 +115,9 @@ to a private existing directory to keep the two test ZIPs for inspection. The sa
 with `--address-bar-check --startup-google` captures the result of each launch before the
 profile closes, including a failed launch that still has a window. These archives include
 local Lumen system logs. Do not publish them.
+
+When a new tab stays on the Start Page, look for `newTabAddress` in the profile
+timeline. This means the profile sent a literal web address to the selected
+Safari tab while handling Return. No address is recorded. Compare subsequent
+window samples and stop counts. Dispatch alone cannot prove that a page loaded.
+A missing event is normal for searches, suggestions and existing web pages.

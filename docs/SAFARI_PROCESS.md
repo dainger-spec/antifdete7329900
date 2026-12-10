@@ -863,6 +863,16 @@ a path that can report the topic generator available and a path for an in-memory
 collection. These observations do not establish which optional paths ran in either
 session or their failure rate on other Macs.
 
+The executable also contains a restore path that delays work for an inactive
+window, native tab-state restoration paths, and a path using the original
+`BrowserTabViewItem.loadURL:`. The bootstrap logs confirm cookie preparation
+before first navigation. We could not establish which tab path ran for any
+particular user or how BlackBird handles a deferred Return. Lumen uses the
+native tab loader for an explicit address on a fresh Favorites page when no
+completion is selected. Its restore queue tracks window and tab identity so a
+background window can continue without taking keyboard focus. The `focus-pair`
+fixture switches windows while the queue is still running and checks the editor.
+
 In a disposable Lumen home, making SafariTabs.db inaccessible after store preparation
 produced Safari's tab collection setup error. Google still rendered on both launches.
 Forcing the topic generator to report availability with the normal host protections also

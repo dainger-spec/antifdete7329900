@@ -176,23 +176,35 @@ enum TabRestoreCheck {
                     try await Task.sleep(for: .milliseconds(50))
                 }
                 let immediate = mode == "submitted-close" || mode == "native-close"
+                let fast = writing && env["LUMEN_TEST_FAST_SWITCH"] == "1"
                 for url in urls.dropFirst() {
-                    guard try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close")).found else {
+                    let entry = try await probe(.appendLocalTab(url.absoluteString, checkSubmission: immediate, native: mode == "native-close"))
+                    if fast { print("TABS input \(entry.detail)") }
+                    guard entry.found else {
                         throw Failure(reason: "Cannot enter the next fixture address")
                     }
-                    if !immediate { try await Task.sleep(for: .milliseconds(60)) }
+                    if !immediate && !fast { try await Task.sleep(for: .milliseconds(60)) }
                 }
-                if selected != count - 1 { _ = try await observe(select: selected) }
+                if !fast && selected != count - 1 { _ = try await observe(select: selected) }
                 let live = try await observe()
                 print("TABS newly_entered=\(live.tabs) readable=\(live.urls.filter { !$0.isEmpty }.count)")
             }
             var visible = false, finished = false, closing = false, sawFront = false
             var sawAddresses = false
+            var lastLayout = ""
             var selectionAtInterruption: Int?
             while elapsed() < 60_000 {
                 let look = try await observe()
                 guard look.found else { try await Task.sleep(for: .milliseconds(30)); continue }
                 guard look.hostsSafariChrome == safari else { throw Failure(reason: "Unexpected window type") }
+                if upgrade {
+                    let slots = look.urls.map { text in urls.firstIndex(where: { $0.absoluteString == text }) ?? -1 }
+                    let layout = "selected=\(look.selected) slots=\(slots)"
+                    if layout != lastLayout {
+                        print("TABS observed at \(elapsed()) ms \(layout)")
+                        lastLayout = layout
+                    }
+                }
                 if closing && look.tabs == count { try await Task.sleep(for: .milliseconds(30)); continue }
                 if closing {
                     expected[0].selected = look.selected
@@ -305,7 +317,8 @@ enum TabRestoreCheck {
                     sawAddresses = true
                     print("TABS all_reachable_addresses_ms=\(elapsed())")
                 }
-                if sawFront && sawAddresses {
+                let needsCommits = upgrade && env["LUMEN_TEST_FAST_SWITCH"] == "1"
+                if sawFront && sawAddresses && (!needsCommits || look.tabMilestones?["allCommitted"] != nil) {
                     if mode == "multiple" {
                         // Keep the profile alive until the background queue reaches
                         // the last page. The server checks exact counts after stop.
@@ -423,6 +436,10 @@ enum TabRestoreCheck {
             try FileManager.default.removeItem(at: root)
         } catch {
             if manager.isRunning(id) { try? await manager.stop(id) }
+            if upgrade {
+                let kept = try? repository.openTabs(for: id)
+                print("TABS after stop slots=\(kept?.windows.flatMap { $0.tabs }.map { urls.firstIndex(of: $0) ?? -1 } ?? [])")
+            }
             print("TABS fixture retained at \(root.path)")
             throw error
         }

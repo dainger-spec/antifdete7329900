@@ -956,6 +956,18 @@ enum AddressBarTyping {
     }
 
     /// A key-down and a key-up of the key with this code (Return, an arrow).
+    #if DEBUG
+    static func sendReturn(in window: NSWindow) -> Bool {
+        let events = keyEvents(code: 36, characters: "\r", modifiers: [], in: window)
+        guard events.count == 2 else { return false }
+        let before = AddressBarCommit.returns
+        for event in events {
+            if PBCatchException({ window.sendEvent(event) }) != nil { return false }
+        }
+        return AddressBarCommit.returns == before + 1
+    }
+    #endif
+
     private static func keyEvents(code: UInt16, characters: String, modifiers: NSEvent.ModifierFlags, in window: NSWindow) -> [NSEvent] {
         [NSEvent.EventType.keyDown, .keyUp].compactMap { type in
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,

@@ -165,6 +165,24 @@ struct WindowLook: Codable, Equatable {
 
 @MainActor
 enum WindowProbe {
+    #if DEBUG
+    // In a disposable fixture, hold the first Favorites policy decision until
+    // Return and the switch. Safari can then commit its real start document
+    // after submission, regardless of how fast this Mac normally draws it.
+    private static var holdingStartPage = false
+    private static var resumeStartPage: (() -> Void)?
+
+    nonisolated static func holdStartPage(_ asked: AnyObject?, resume: @escaping () -> Void) -> Bool {
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated {
+            guard holdingStartPage, resumeStartPage == nil,
+                  let action = asked as? WKNavigationAction, action.request.url?.scheme == "favorites" else { return false }
+            resumeStartPage = resume
+            return true
+        }
+    }
+    #endif
+
     // Only the explicit Google startup test uses this in-memory sample. A committed
     // URL and a populated DOM can coexist with a white view. Never save or export pixels.
     private static func hasPaintedGoogle(_ page: WKWebView) async -> Bool {
@@ -455,13 +473,31 @@ enum WindowProbe {
             look.found = true
             return look
         case .appendLocalTab(let address, let checkSubmission, let native):
-            guard let window, let url = URL(string: address), url.host == "127.0.0.1", url.scheme == "http",
-                  SafariTabs.send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else { return look }
+            let env = ProcessInfo.processInfo.environment
+            let keyboard = env["LUMEN_TEST_FAST_SWITCH"] == "1"
+            guard let window, let url = URL(string: address), url.host == "127.0.0.1", url.scheme == "http" else { return look }
+            let last = Int(url.lastPathComponent) == (Int(env["LUMEN_TEST_COUNT"] ?? "") ?? 0) - 1
+            let switchTo = keyboard && last ? Int(env["LUMEN_TEST_SELECTED"] ?? "") : nil
+            let simulate = keyboard && last && env["LUMEN_TEST_DEFERRED_RETURN"] == "1"
+            holdingStartPage = simulate
+            defer {
+                holdingStartPage = false
+                let resume = resumeStartPage
+                resumeStartPage = nil
+                resume?()
+            }
+            guard SafariTabs.send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else { return look }
             try? await Task.sleep(for: .milliseconds(100))
+            if simulate {
+                for _ in 0..<100 where resumeStartPage == nil { try? await Task.sleep(for: .milliseconds(20)) }
+                guard resumeStartPage != nil else { look.detail = "no held start page"; return look }
+            }
             guard let field = addressField(in: window), window.makeFirstResponder(field),
                   let editor = field.currentEditor() as? NSTextView else { return look }
             editor.selectAll(nil)
             editor.insertText(address, replacementRange: editor.selectedRange())
+            let before = SafariTabs.selectedItem(in: window) as? NSTabViewItem
+            let handled = AddressBarCommit.newTabAddresses
             if checkSubmission {
                 // Read at the point where the early close sample would be taken.
                 // Text in an editor alone must not become a saved page.
@@ -476,9 +512,18 @@ enum WindowProbe {
                 }
                 let after = OpenTabs(windows: SafariTabs.snapshot().windows)
                 guard after.windows.first?.tabs.last == url else { return look }
+            } else if keyboard {
+                guard AddressBarTyping.sendReturn(in: window) else { return look }
             } else {
                 editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
             }
+            if let switchTo {
+                guard let strip = before?.tabView, strip.tabViewItems.indices.contains(switchTo) else { return look }
+                strip.selectTabViewItem(at: switchTo)
+            }
+            let immediate = AddressBarCommit.newTabAddresses == handled + 1
+            look.detail = "held=\(simulate) submittedToOriginalTab=\(immediate)"
+            if simulate && !immediate { return look }
             look.found = true
             return look
         case .checkFocus(let minimize):
@@ -495,6 +540,7 @@ enum WindowProbe {
         case .restoreInput(let step):
             return await checkRestoreInput(step, session: session)
         case .tabLayout(let select, let close, let measure):
+            var committedAt: TimeInterval?
             var usage = rusage()
             if getrusage(RUSAGE_SELF, &usage) == 0 {
                 let cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000
@@ -540,10 +586,19 @@ enum WindowProbe {
                 look.tabs = own.count
                 look.selected = own.firstIndex(where: \.isSelected) ?? -1
                 look.urls = own.map { $0.url?.absoluteString ?? "" }
+                if ProcessInfo.processInfo.environment["LUMEN_TEST_FAST_SWITCH"] == "1",
+                   own.allSatisfy({ tab in
+                       guard let address = tab.url, OpenTabs.isRestorable(address) else { return false }
+                       return SafariTabs.webView(of: tab.item)?.backForwardList.currentItem?.url == address
+                   }) {
+                    committedAt = ProcessInfo.processInfo.systemUptime
+                }
             }
             // Reading Safari's strip can service AppKit events. Report the
             // first visible layout and its timings from the same observation.
-            look.tabMilestones = FirstTabPresentation.milestones
+            var times = FirstTabPresentation.milestones ?? [:]
+            times["allCommitted"] = committedAt
+            look.tabMilestones = times.isEmpty ? nil : times
             look.firstTabLayouts = FirstTabPresentation.layouts
             return look
         #endif
