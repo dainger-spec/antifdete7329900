@@ -7,7 +7,8 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 
 ## Find the launch
 
-1. Open `summary.txt`. Match the time and the launch identifier. Timestamps in the timeline
+1. Open `summary.txt`. A confirmed loss of the selected tab appears at the top when
+   macOS supplies the corresponding event. Match the time and the launch identifier. Timestamps in the timeline
    are UTC. Unified log lines carry their own offsets. The profile number is the position
    in the exported `state.json`, not a number parsed from a user's profile name. A profile
    that is locked or no longer listed can have a null number.
@@ -30,6 +31,7 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 
 | Observation | Next evidence to inspect |
 | --- | --- |
+| selectedTabLost | Safari reported a nonempty strip becoming empty and its selection missing. Compare the time with opening, invalidInsertion and any pageClosed events for this run. A normal window close can also close a page. |
 | No child started | Check proxy preflight, authorization, archive conflicts and home preparation. A cancelled launch can stop here too. |
 | Child exited before nativeWindowReady | Check the last stage, process exit signal, store preparation, compatibility inventory and crash offsets. |
 | A window exists but has zero listed tabs | Check clustering overrides, attachment changes, invalidInsertion, missingNavigation and the exception stack. A missing tab count is unknown. |
@@ -56,6 +58,11 @@ profile, navigates a page, changes a proxy or opens a replacement browser window
   `state/network-guard.json` requests aggregate counters from Lumen's signed guard only.
 * `state/system.json` gives hardware, OS build, uptime, disk space, memory pressure when
   available, screen dimensions and resource use of the manager and its known children.
+* `logs/tab-events-30m.jsonl` queries the last 30 minutes separately so that ordinary
+  framework errors cannot crowd out a tab mismatch. Only known event types, counts,
+  selection status and timing are retained with process and run information. A redacted
+  or unfamiliar mismatch remains unclassified. Page closures can be normal and the
+  report makes no assumption that adjacent records refer to the same window.
 * `logs/framework-signals-30m.jsonl` projects selected Safari, WebKit and network error or
   fault records in up to 48 recent profile processes to known categories and signals.
   No Apple message bodies are copied. The other logs are limited to Lumen's subsystems.
@@ -83,5 +90,7 @@ The shared self-test preamble also checks the kernel UDP socket table. Run
 `COLD_TAB_ONLY=1 scripts/address_bar_check.sh <app> <output> google` for two disposable
 native profiles. The fixture collects a real ZIP from each open profile and verifies a
 live reply and navigation evidence. In debug builds only, set `LUMEN_SUPPORT_FIXTURE_DIR`
-to a private existing directory to keep the two test ZIPs for inspection. They include
+to a private existing directory to keep the two test ZIPs for inspection. The same setting
+with `--address-bar-check --startup-google` captures the result of each launch before the
+profile closes, including a failed launch that still has a window. These archives include
 local Lumen system logs. Do not publish them.

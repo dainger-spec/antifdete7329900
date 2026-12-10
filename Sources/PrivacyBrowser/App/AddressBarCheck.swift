@@ -232,6 +232,14 @@ enum AddressBarCheck {
                         problems.append("launch \(launch): the proxy saw no tunnel to www.google.com:443")
                     }
                 }
+                #if DEBUG
+                if let folder = ProcessInfo.processInfo.environment["LUMEN_SUPPORT_FIXTURE_DIR"] {
+                    do {
+                        let zip = try await Diagnostics.bundle(Diagnostics.snapshot(repository: repository), logMinutes: 1, manager: manager)
+                        try zip.write(to: URL(fileURLWithPath: folder).appendingPathComponent("startup-\(launch).zip"), options: .atomic)
+                    } catch { problems.append("could not save the startup support fixture") }
+                }
+                #endif
                 if manager.isRunning(profile.id) { try? await manager.stop(profile.id) }
                 continue
             }

@@ -127,20 +127,36 @@ enum SafariChrome {
             return true
         }
 
+        #if DEBUG
+        // Exercise the policy on its own in disposable test profiles. Keep
+        // the simulated capability enabled and let Safari run its own sorter.
+        let testPolicyOnly = ProcessInfo.processInfo.environment["LUMEN_TEST_NATIVE_TAB_SORT"] == "1"
+            && ProcessInfo.processInfo.environment["LUMEN_TEST_TAB_CLUSTERING"] == "1"
+        if testPolicyOnly { NSLog("ADDRESS-BAR fixture testing policy with native Safari sorter") }
+        #else
+        let testPolicyOnly = false
+        #endif
         let availability: AnyClass? = NSClassFromString("WBSSharedFeatureAvailability")
         let unavailable: @convention(block) (AnyObject) -> Bool = { _ in false }
-        let hidden = replace(object_getClass(availability), "isPageClusteringEnabled",
-                             signature: "B@:", block: unavailable as AnyObject)
+        let hidden = !testPolicyOnly && replace(object_getClass(availability), "isPageClusteringEnabled",
+                                                signature: "B@:", block: unavailable as AnyObject)
         let window: AnyClass? = NSClassFromString("BrowserWindowController")
         let skip: @convention(block) (AnyObject) -> Void = { _ in }
         let disabled = replace(window, "_setUpClusterManagerIfNeeded", signature: "v@:", block: skip as AnyObject)
-        // This sorter only arranges automatic clusters. Keep it off with the manager
-        // even if a later availability change or a cached policy requests a sort.
-        let guarded = disabled && replace(window, "_sortTabViewItemsIfNeeded", signature: "v@:", block: skip as AnyObject)
-        SupportSample.record(.clustering(availabilityOverride: hidden, managerDisabled: disabled, sorterDisabled: guarded))
+        // Safari 27 asks AppController for the effective decision in both
+        // autoTabClusteringEnabledDidChange and _sortTabViewItemsIfNeeded.
+        // Keep that decision consistent with the missing manager even when
+        // availability was cached or a different sorter runs. Leave manual
+        // tab groups and the Mac's Safari preferences alone.
+        let policy = disabled && replace(NSClassFromString("AppController"), "isAutoTabClusteringEnabled",
+                                         signature: "B@:", block: unavailable as AnyObject)
+        let guarded = disabled && !testPolicyOnly && replace(window, "_sortTabViewItemsIfNeeded",
+                                                            signature: "v@:", block: skip as AnyObject)
+        SupportSample.record(.clustering(availabilityOverride: hidden, managerDisabled: disabled,
+                                        sorterDisabled: guarded, policyDisabled: policy))
         if disabled {
-            if !hidden && !guarded {
-                log.error("Safari cluster manager disabled without a compatible availability or sorting hook")
+            if !hidden && !guarded && !policy {
+                log.error("Safari cluster manager disabled without a compatible policy, availability or sorting hook")
             } else {
                 log.notice("Automatic Safari tab clustering disabled in this profile process")
             }
@@ -239,6 +255,7 @@ enum SafariChrome {
         Piece(className: "WBSSearchProvidersController", selector: "shared", kind: .classMethod, role: .stub),
         Piece(className: "WebKitPreferencesManager", selector: nil, kind: .type, role: .stub),
         Piece(className: "BrowserWindowController", selector: "_setUpClusterManagerIfNeeded", kind: .instanceMethod, role: .stub),
+        Piece(className: "AppController", selector: "isAutoTabClusteringEnabled", kind: .instanceMethod, role: .stub),
         Piece(className: "WBSSharedFeatureAvailability", selector: "isPageClusteringEnabled", kind: .classMethod, role: .stub),
         Piece(className: "BrowserWindowController", selector: "_sortTabViewItemsIfNeeded", kind: .instanceMethod, role: .stub),
         Piece(className: "BrowserNavigationDelegate", selector: "donatePageTextMetadata:allowingDonationWithoutReaderText:", kind: .instanceMethod, role: .stub),

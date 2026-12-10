@@ -697,7 +697,11 @@ This happens before an HTTP response. A proxy retry or a second window repeats t
 
 `SafariChrome.disableHostedTabClustering` runs before creating Safari's application object.
 The hosted process reports automatic grouping unavailable and skips the incompatible manager
-and its dependent sorter. This leaves manual tab groups, the system Safari preferences and
+and its dependent sorter. When that manager is disabled, the host also sets the effective
+decision in `-[AppController isAutoTabClusteringEnabled]` to false if the method signature
+matches. On Safari 27.2 both the settings change handler and the sorter consult this decision.
+Keeping it off protects the first tab even if the availability and sorter overrides are
+unavailable. This leaves manual tab groups, the system Safari preferences and
 saved profile data alone. Startup and Return can still recover in a tab of the same window.
 Neither recovery creates another window. An accepted request is followed across view changes.
 
@@ -726,6 +730,50 @@ lost the tab, returned no WebKit navigation on search and opened two extra windo
 Reopening the same disposable profile with the host fix rendered Google in one window
 without clearing the profile. A useful control is to keep the capability enabled across
 both launches. Changing machines or network routes at the same time obscures the cause.
+
+#### Checking the effective grouping decision independently
+
+On Safari 27.2 (26B131), run the same debug check with
+`LUMEN_TEST_TAB_CLUSTERING=1 LUMEN_TEST_NATIVE_TAB_SORT=1`. This leaves availability
+enabled and lets Safari run its original sorter. The host still skips the incompatible
+manager. This deliberately removes two protections for the experiment. Production builds
+ignore the fixture flags.
+
+In a paired local test with these conditions, omitting the policy override lost the first
+page on both launches. Safari reported a change from one tab to zero and a missing selection.
+WebKit then closed the page. The replacement tab met the same fate. With only the policy
+override protecting the manager, the initial Google page rendered on both launches.
+This isolates the first-page failure. In the wider recovery check with those two
+protections deliberately disabled, the proxy recorded two requests per profile for
+the existing `lumen-restore-tab` page during the simulated stale load. Keep the
+availability and sorter overrides in the ordinary build and keep the exact request
+counts in the regression check. With both protections restored, the same test recorded
+one request per profile. The policy-only experiment is a way to isolate the first-page
+failure. Its wider request-count check can expose the extra load described here.
+
+The eight December support exports reviewed through 0.1.48 span several symptoms.
+The 0.1.31 and 0.1.38 logs show a nil object passed to navigation registration. The 0.1.38,
+0.1.39 and 0.1.44 logs include invalid insertion assertions. The 0.1.48 log on Safari 27.0.1
+records eight corrected insertion indices, six missing navigations and one opening deadline
+with no accepting profile view. These are counts of log lines. The old reports cannot
+establish the grouping decision on any customer's Mac. Use the per-run evidence in
+[the support ZIP](SUPPORT_DIAGNOSTICS.md) for that distinction.
+
+#### Comparing with BlackBird 3.0.8
+
+Two Safari sessions launched on this Mac each ran in a separate BlackBird process with
+Safari, SafariShared and WebKit mapped. The supplied bootstrap log records network admission
+and cookie preparation before navigation. Inspection of this version's executable found
+a path that can report the topic generator available and a path for an in-memory tab
+collection. These observations do not establish which optional paths ran in either
+session or their failure rate on other Macs.
+
+In a disposable Lumen home, making SafariTabs.db inaccessible after store preparation
+produced Safari's tab collection setup error. Google still rendered on both launches.
+Forcing the topic generator to report availability with the normal host protections also
+rendered twice. Keep the profile's existing tab storage. Switching all profiles to an
+in-memory collection would put saved groups at risk without addressing the observed
+loss during sorting.
 
 #### Connecting Safari's pages to a profile
 

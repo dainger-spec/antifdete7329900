@@ -60,7 +60,8 @@ enum SupportReport {
 
     /// The same number as state.json, even if the list was reordered. A removed or
     /// locked profile has no number. Run ids distinguish simultaneous and repeated launches.
-    static func timeline(_ history: SupportRun.History, numbers: [UUID: Int], capture: SupportRun.Capture) throws -> [Payload] {
+    static func timeline(_ history: SupportRun.History, numbers: [UUID: Int], capture: SupportRun.Capture,
+                         tabEvents: Data = Data()) throws -> [Payload] {
         let clock = ISO8601DateFormatter()
         clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let encoder = JSONEncoder()
@@ -134,8 +135,23 @@ enum SupportReport {
             let incident = session["lastIncident"] as? String ?? "none recorded"
             return "Profile \(profile)  \(id.uuidString)  \(stage)  \(page)  last flagged event = \(incident)"
         }.joined(separator: "\n")
+        let losses = tabEvents.split(separator: 10).compactMap { line -> String? in
+            guard let item = try? JSONSerialization.jsonObject(with: Data(line)) as? Object,
+                  item["event"] as? String == "selectedTabLost", let run = item["run"] as? String,
+                  let id = UUID(uuidString: run), let session = sessions[id],
+                  let at = item["at"] as? String, let previous = item["previousCount"] as? Int else { return nil }
+            let profile = (session["profile"] as? Int).map(String.init) ?? "?"
+            return "\(at)  profile \(profile)  run \(id.uuidString)  Safari lost the selected tab (tab count \(previous) to 0)."
+        }
+        let alerts = losses.isEmpty ? "" : """
+        Safari reported an empty tab strip with the selection missing. Compare with the launch timeline.
+        Check logs/tab-events-30m.jsonl for nearby WebKit page closures. A closure alone can be normal.
+        \(losses.suffix(12).reversed().joined(separator: "\n"))
+
+
+        """
         let header = """
-        Recent launches, newest first
+        \(alerts)Recent launches, newest first
         \(latest)
 
         Recent observations worth inspecting, newest first (up to 50). A retry, cancellation,
@@ -276,8 +292,8 @@ extension SupportReport {
     /// Never copy Apple's free-form messages. Limit the query to recent child PIDs,
     /// then require the executable, time interval and subsystem to match. Keep a small
     /// vocabulary of signals. Framework errors can occur during successful browsing.
-    static func frameworkFailures(_ history: SupportRun.History) async -> Payload {
-        let path = "logs/framework-signals-30m.jsonl"
+    static func frameworkFailures(_ history: SupportRun.History, tabsOnly: Bool = false) async -> Payload {
+        let path = tabsOnly ? "logs/tab-events-30m.jsonl" : "logs/framework-signals-30m.jsonl"
         guard !AppEnvironment.isSandboxed else { return Payload(path, Data(), status: "sandbox") }
         var exits: [UUID: Date] = [:]
         var starts: [SupportRun.Row] = []
@@ -293,24 +309,29 @@ extension SupportReport {
         let targets = recent.suffix(48)
         guard !targets.isEmpty else { return Payload(path, Data(), status: "no-recorded-child") }
         let pids = targets.map { "processID == \($0.pid)" }.joined(separator: " OR ")
-        let filter = """
+        // Keep this query separate. A busy WebKit error stream can exhaust the
+        // byte budget, and WebPageProxy::close is normally logged at default level.
+        let filter = tabsOnly ? """
+        (\(pids)) AND ((subsystem == "com.apple.Safari" AND eventMessage CONTAINS "Found mismatched tabs")
+          OR (subsystem == "com.apple.WebKit" AND eventMessage CONTAINS "WebPageProxy::close:"))
+        """ : """
         (\(pids)) AND (messageType == error OR messageType == fault) AND
         (subsystem BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.Safari" OR
          subsystem == "com.apple.CFNetwork" OR subsystem == "com.apple.network")
         """
         let raw = await Diagnostics.run("/usr/bin/log", ["show", "--last", "30m", "--style", "ndjson", "--predicate", filter], timeout: 10)
-        let lines = frameworkLines(raw, starts: Array(targets), exits: exits)
+        let lines = frameworkLines(raw, starts: Array(targets), exits: exits, tabsOnly: tabsOnly)
         var status = lines.isEmpty ? "empty-or-unavailable" : "ok"
         if targets.count < recent.count || raw.contains("Diagnostic output incomplete") { status = "partial-time-or-size-limit" }
         if raw.contains("/usr/bin/log ended with") || raw.hasPrefix("/usr/bin/log did not start") { status = "command-failed" }
         return Payload(path, lines, status: status)
     }
 
-    static func frameworkLines(_ raw: String, starts: [SupportRun.Row], exits: [UUID: Date]) -> Data {
+    static func frameworkLines(_ raw: String, starts: [SupportRun.Row], exits: [UUID: Date], tabsOnly: Bool = false) -> Data {
         let date = DateFormatter() // l10n: not text — macOS log show
         date.locale = Locale(identifier: "en_US_POSIX")
         date.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
-        let categories = Set(["GenerativeIntelligence", "TabGroup", "TabSnapshots", "Reader", "PrivacyProxy",
+        let categories = Set(["Tabs", "GenerativeIntelligence", "TabGroup", "TabSnapshots", "Reader", "PrivacyProxy",
                               "PageLoading", "WebKit2Callbacks", "Sandbox", "Keychain", "OfflineSearchSuggestions",
                               "Process", "ProcessSwapping", "Loading", "Navigation", "Network", "IPC", "GPU", "WebRTC",
                               "ResourceLoadStatistics", "Bindings", "Connection", "DNS", "TLS", "Default"])
@@ -331,12 +352,42 @@ extension SupportReport {
                     .first(where: subsystem.hasPrefix) else { continue }
             let category = r["category"] as? String ?? ""
             let format = (r["formatString"] as? String ?? "").lowercased()
-            let item: Object = ["run": start.run.uuidString, "pid": pid, "at": time.formatted(.iso8601),
+            var item: Object = ["run": start.run.uuidString, "pid": pid, "at": time.formatted(.iso8601),
                                 "msFromChildStart": Int(time.timeIntervalSince(start.at) * 1000),
                                 "subsystem": family, "category": categories.contains(category) ? category : "other",
                                 "fault": r["messageType"] as? String == "Fault", "signals": hints.filter(format.contains)]
+            if tabsOnly {
+                if family == "com.apple.WebKit", format.contains("webpageproxy::close:") {
+                    item["event"] = "pageClosed"
+                } else if family == "com.apple.Safari", format.hasPrefix("found mismatched tabs when updating tab view items"),
+                          let message = r["eventMessage"] as? String {
+                    item["event"] = "tabMismatch"
+                    // Parse only the fixed numeric and boolean suffix. Never keep
+                    // the group UUID, page identifiers or any unrecognized text.
+                    if let counts = tabCounts(message) {
+                        item["previousCount"] = counts.before
+                        item["newCount"] = counts.after
+                        item["selectedMissing"] = counts.missing
+                        if counts.before > 0 && counts.after == 0 && counts.missing { item["event"] = "selectedTabLost" }
+                    }
+                } else { continue }
+            }
             if let data = try? json(item, compact: true) { lines.append(data); lines.append(10) }
         }
         return lines
+    }
+
+    private static func tabCounts(_ message: String) -> (before: Int, after: Int, missing: Bool)? {
+        guard let suffix = message.range(of: ", with previous tab count: ", options: .backwards) else { return nil }
+        let fields = message[suffix.upperBound...].components(separatedBy: ", ")
+        let next = "new tab count: ", selected = "selected item missing: "
+        guard fields.count == 3, fields[1].hasPrefix(next), fields[2].hasPrefix(selected),
+              let before = Int(fields[0]), before >= 0,
+              let after = Int(fields[1].dropFirst(next.count)), after >= 0 else { return nil }
+        switch fields[2].dropFirst(selected.count) {
+        case "YES": return (before, after, true)
+        case "NO": return (before, after, false)
+        default: return nil
+        }
     }
 }

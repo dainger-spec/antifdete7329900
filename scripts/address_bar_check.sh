@@ -19,6 +19,8 @@
 # On Safari 27, LUMEN_TEST_TAB_CLUSTERING=1 in a debug build models a Mac where
 # automatic grouping is available. The real Safari window must retain its first
 # tab and render the fixture. Require proof that both child processes ran it.
+# Add LUMEN_TEST_NATIVE_TAB_SORT=1 to leave the native sorter active and
+# exercise the app policy independently of the capability and sorter hooks.
 # The process-swap fixture submits a missing navigation to the same Safari
 # method as the client stack and verifies that the request is sent once.
 # The 0.1.46 regression keeps isLoading true on the previous document while
@@ -78,6 +80,13 @@ args=(--address-bar-check)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
+if [[ "${LUMEN_TEST_NATIVE_TAB_SORT:-}" == 1 ]]; then
+  policies=$(grep -cF "ADDRESS-BAR fixture testing policy with native Safari sorter" "$OUT/stderr.txt")
+  if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" != 1 || "$policies" -lt 2 ]]; then
+    echo "ADDRESS-BAR FAIL native sorter check needs clustering enabled and both debug profiles"
+    status=1
+  fi
+fi
 if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" == 1 ]]; then
   fixtures=$(grep -cF "ADDRESS-BAR fixture enabled Safari page clustering before host setup" "$OUT/stderr.txt")
   if [[ "$fixtures" -lt 2 ]] || ! grep -Fxq "ADDRESS-BAR PASS cold tab, proxied" "$OUT/check.txt"; then

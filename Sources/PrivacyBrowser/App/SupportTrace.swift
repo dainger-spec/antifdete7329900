@@ -16,7 +16,7 @@ enum SupportEvent: Codable, Sendable {
     case stores(created: Int, permissionsRepaired: Int, setAside: Int, failed: Int)
     case frameworksLoaded, structuralCheckPassed, chromePrepared, nativeWindowReady, ownWindowReady
     case readyWithoutWindow, firstVisibleWebPageCommitted
-    case clustering(availabilityOverride: Bool, managerDisabled: Bool, sorterDisabled: Bool)
+    case clustering(availabilityOverride: Bool, managerDisabled: Bool, sorterDisabled: Bool, policyDisabled: Bool?)
     case invalidInsertion(index: Int, tabs: Int)
     case opening(window: Int, restored: Bool)
     case attachment(window: Int, selected: Bool, tabs: Int?, profilePage: Bool)

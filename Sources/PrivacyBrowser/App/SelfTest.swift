@@ -5542,7 +5542,7 @@ final class SelfTest {
               "\(paths.sorted())")
         let required: Set<String> = ["manifest.json", "summary.txt", "state/launches.json", "state/windows.json",
                                      "state/network.json", "state/network-guard.json", "state/system.json", "state/crashes.json",
-                                     "logs/profile-timeline.jsonl", "logs/framework-signals-30m.jsonl", "logs/failures-6h.txt", "safari-chrome.txt"]
+                                     "logs/profile-timeline.jsonl", "logs/tab-events-30m.jsonl", "logs/framework-signals-30m.jsonl", "logs/failures-6h.txt", "safari-chrome.txt"]
         let files = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0.data) })
         let manifest = try JSONSerialization.jsonObject(with: files["manifest.json"] ?? Data()) as? [String: Any]
         let listed = manifest?["entries"] as? [[String: Any]] ?? []
@@ -5638,6 +5638,20 @@ final class SelfTest {
         }.joined(separator: "\n")
         let start = SupportRun.Row(profile: child.profile, run: child.run, pid: child.pid,
                                    at: Date(timeIntervalSince1970: 1796905200), elapsedMS: 0, event: .childStarted)
+        let tabMessages = try ["1, new tab count: 0, selected item missing: YES",
+                               "2, new tab count: 1, selected item missing: NO", marker].map { suffix in
+            String(decoding: try SupportReport.json(["processImagePath": "/LumenProfile", "processID": 4242,
+                "timestamp": "2026-12-10 15:20:03.123456+0300", "subsystem": "com.apple.Safari", "category": "Tabs",
+                "formatString": "Found mismatched tabs when updating tab view items in tab group with UUID: %{public}@",
+                "eventMessage": marker + ", with previous tab count: " + suffix], compact: true), as: UTF8.self)
+        }.joined(separator: "\n")
+        let tabLines = SupportReport.frameworkLines(tabMessages, starts: [start], exits: [:], tabsOnly: true)
+        let tabText = String(decoding: tabLines, as: UTF8.self)
+        let tabReport = try SupportReport.timeline(history, numbers: [child.profile: 1], capture: .init(), tabEvents: tabLines)
+        let tabSummary = String(decoding: tabReport.first?.data ?? Data(), as: UTF8.self)
+        check("diagnostics: only a confirmed empty strip with a missing selection flags tab loss, without the group identifier",
+              tabLines.split(separator: 10).count == 3 && tabText.components(separatedBy: "selectedTabLost").count == 2
+                && tabSummary.contains("Safari lost the selected tab") && !tabText.contains(marker) && !tabSummary.contains(marker))
         let signals = String(decoding: SupportReport.frameworkLines(simulated, starts: [start], exits: [:]), as: UTF8.self)
         let late = SupportReport.frameworkLines(simulated, starts: [start], exits: [start.run: start.at])
         check("diagnostics: all three Lumen image names match the child, other apps, late events and private text stay out",

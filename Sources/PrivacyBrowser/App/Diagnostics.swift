@@ -318,6 +318,7 @@ enum Diagnostics {
         let capture = await manager?.sampleSupportWindows() ?? SupportRun.Capture()
         let history = await SupportRun.history(root: root)
         async let frameworkSignals = SupportReport.frameworkFailures(history)
+        async let tabSignals = SupportReport.frameworkFailures(history, tabsOnly: true)
         let checks = await checksTask
         let current = await currentLog ?? "Current-process log timed out.\n"
         let readable = !current.hasPrefix("Current-process log timed out") && !current.hasPrefix("The previous log read")
@@ -330,8 +331,10 @@ enum Diagnostics {
             .init("logs/this-run.txt", text: current, status: readable ? "ok" : "unavailable"),
             await frameworkSignals, await recentLog, await failures
         ]
+        let tabs = await tabSignals
         return try await Task.detached(priority: .utility) {
-            var sections = try SupportReport.timeline(history, numbers: numbers, capture: capture)
+            var sections = try SupportReport.timeline(history, numbers: numbers, capture: capture, tabEvents: tabs.data)
+            sections.append(tabs)
             sections.append(try SupportReport.system(root: root, screens: screens, processes: pids))
             sections.append(try SupportReport.network())
             sections.append(try SupportReport.crashes(history: history))
@@ -384,6 +387,8 @@ enum Diagnostics {
     provisionalFailure, webRTCProbe and webRTCDecision in the timeline. UDP alone does not
     prove a WebRTC connection. state/network-guard.json contains aggregate filter counters.
     state/crashes.json contains selected fields of matching LumenProfile crash reports only.
+    logs/tab-events-30m.jsonl records Safari tab count mismatches and WebKit page closures.
+    A page can close normally. Check the same run and time in the timeline.
     logs/framework-signals-30m.jsonl contains only timestamps, categories and known error
     signals from Safari, WebKit and network subsystems in matching profile processes.
     These can also occur in successful sessions. Apple message bodies are excluded.
