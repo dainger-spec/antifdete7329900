@@ -121,6 +121,9 @@ def main():
                         time.sleep(0.1)
                 else:
                     raise RuntimeError("test proxy did not start")
+                run("early-entry", [debug / "Contents/MacOS/Lumen", "--address-bar-check", "--early-entry"],
+                    ["PASS early entry and reopen, direct", "PASS early entry and reopen, proxied", "PASS early search edit and cancel"],
+                    PB_SELFTEST_HTTP_PROXY_PORT=str(port), PB_ADDRESS_BAR_SOCKS="1")
                 for route in ("direct", "socks"):
                     proxied = route == "socks"
                     expected = [f"Google rendered automatically at launch {n} in Safari"

@@ -728,6 +728,7 @@ def sweep_image() -> bytes:
 # Disconnect the first startup load before response headers. A subsequent
 # app retry after the short outage reaches exactly the same endpoint.
 STARTUP_OUTAGES = {}
+EARLY_STARTS = {}
 
 
 def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
@@ -745,6 +746,33 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                             "cookie": header(request, "Cookie"), "userAgent": header(request, "User-Agent"),
                             "language": accept_language})
         served = list(SERVED)
+    # A separate key per disposable profile lets the server prove the two
+    # requests overlapped. Returning a generic successful page cannot pass.
+    if plain_path.startswith(("/lumen-early-start/", "/lumen-early-choice/", "/lumen-early-cancel/")):
+        key = plain_path.rsplit("/", 1)[-1]
+        starting = plain_path.startswith("/lumen-early-start/")
+        with SERVED_LOCK:
+            if starting:
+                pending = EARLY_STARTS.setdefault(key, threading.Event())
+            else:
+                pending = EARLY_STARTS.get(key)
+                if pending:
+                    pending.set()
+        if plain_path.startswith("/lumen-early-cancel/"):
+            time.sleep(8)
+            label = "original"
+        elif starting:
+            pending.wait(60)
+            with SERVED_LOCK:
+                EARLY_STARTS.pop(key, None)
+            time.sleep(0.5)
+            label = "obsolete"
+        else:
+            label = "interrupted" if pending else "reopened"
+        body = f"<html><body><h1>{label}</h1></body></html>".encode()
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n"
+                     + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        return
     if plain_path == "/lumen-startup-disconnect":
         with SERVED_LOCK:
             now = time.monotonic()
@@ -947,6 +975,11 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
                 f'<iframe id="frame" src="{src}" width="480" height="220" style="border:0"></iframe></body></html>').encode()
         content_type = "text/html; charset=utf-8"
     else:
+        if plain_path == "/lumen-pending-image":
+            # Leave the original tab genuinely busy until the profile closes.
+            # Only the loopback test uses this path. Bound the wait on failure.
+            select.select([conn], [], [], 90)
+            return
         # Keep the restored tab's request in flight through several navigation checks.
         if plain_path == "/lumen-restore-tab":
             time.sleep(1.2)
@@ -954,6 +987,8 @@ def answer(conn: socket.socket, via: str, path: str, request: str) -> None:
             f"<html><head><title>PB proxied {path}</title></head>"
             f"<body>PB-PROXY-OK {via} path={path} accept-language={accept_language}</body></html>"
         ).encode()
+        if plain_path == "/lumen-restore-tab":
+            body += b"<img src='/lumen-pending-image'>"
         content_type = "text/html; charset=utf-8"
     conn.sendall(
         f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_headers}".encode()

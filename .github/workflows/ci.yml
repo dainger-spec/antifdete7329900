@@ -1,17 +1,22 @@
-name: Native Safari launch and session checks
+name: Native Safari startup and saved tabs
+
+# Run on the isolated test branch. All profiles are disposable.
+# The first-page checks need access to Google. No signing credentials are used.
 on:
   push:
-    branches: ['codex/safari-startup-validation']
+    branches: [codex/safari-startup-validation]
+
 permissions:
   contents: read
+
 jobs:
-  safari:
+  startup:
     strategy:
       fail-fast: false
       matrix:
         runner: [macos-26, xcode-27]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 80
+    timeout-minutes: 90
     env:
       SANDBOX: '0'
       PB_GEO_SERVICES_OFF: '1'
@@ -20,34 +25,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Record actual operating system and browser
+      - name: Build debug and optimized apps
         run: |
-          sw_vers
-          uname -m
-          xcodebuild -version
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist
-      - name: Build isolated test app
-        run: CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh >build-debug.log 2>&1 || { tail -80 build-debug.log; grep ' error:' build-debug.log | head -30; exit 1; }
-      - name: Verify fast entry, delayed Favorites and encrypted migration
-        run: |
-          failed=0
-          for extra in --deferred-return --fast-switch "" --fast-switch --deferred-return; do
-            python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 $extra || failed=1
-          done
-          exit "$failed"
-      - name: Verify initial rendering and the live support report twice
-        if: always()
-        run: python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native
-      - name: Verify both grouping decisions when supported
+          CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh
+          CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh
+      - name: Check first paint, search, interruption and session migration
+        run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
+      - name: Record the runtime, binary hashes and individual outcomes
         if: always()
         run: |
-          build/debug/Lumen.app/Contents/MacOS/LumenProfile --check-safari-chrome --support-capabilities >capabilities.log
-          if grep -Fq 'absent  stub       +[WBSSharedFeatureAvailability isPageClusteringEnabled]' capabilities.log; then
-            grep -E 'absent .*([Cc]luster|sortTabView)' capabilities.log
-            test "$(grep -Ec 'absent .*(_setUpClusterManagerIfNeeded|isAutoTabClusteringEnabled|isPageClusteringEnabled|_sortTabViewItemsIfNeeded)' capabilities.log)" = 4
-          else
-            python3 scripts/check_first_safari_launch.py build/debug/Lumen.app
+          if test -f build/results/results.txt; then
+            sed 's/^/    /' build/results/results.txt >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Verify typing, suggestions, interrupted startup and SOCKS5
+      # Only test output from the temporary runner. Never collect home directories,
+      # user profiles, support ZIPs or screenshots.
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: PB_ADDRESS_BAR_SOCKS=1 bash scripts/address_bar_check.sh build/debug/Lumen.app build/address google
+        with:
+          name: startup-${{ matrix.runner }}
+          path: |
+            build/results/results.txt
+            build/results/*.log
+          if-no-files-found: warn
+          retention-days: 7

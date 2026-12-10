@@ -23,7 +23,7 @@
 # exercise the app policy independently of the capability and sorter hooks.
 # The process-swap fixture submits a missing navigation to the same Safari
 # method as the client stack and verifies that the request is sent once.
-# The 0.1.46 regression keeps isLoading true on the previous document while
+# The 0.1.46 regression holds an image open on the previous document while
 # WebKit refuses the requested page. A second case refuses both the original
 # and replacement tabs after Return clears the editor. Check rendered content,
 # profile store identity and request counts. A missing alert alone proves nothing.
@@ -115,7 +115,7 @@ counts = Counter(json.load(connection.getresponse()))
 connection.close()
 # One request in each profile (direct and proxied), including the slow response.
 expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-tab": 2,
-            "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
+            "lumen-pending-image": 2, "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
             "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
             "lumen-recovery-window": 2, "lumen-refused-window": 2,
             "lumen-missing-navigation": 2,

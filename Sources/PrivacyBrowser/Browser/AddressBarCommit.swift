@@ -85,13 +85,14 @@ enum AddressBarCommit {
         isInstalled = true
         guardMissingNavigation()
         watchReturn()
+        protectOpeningEdit()
         AddressBarSearchClick.install()
         _ = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
                 guard let editor = note.object as? NSTextView, let window = editor.window,
                       addressBarEditor(in: window) === editor, let event = NSApp.currentEvent,
                       [.keyDown, .leftMouseDown, .leftMouseUp].contains(event.type) else { return }
-                SafariTabs.cancelOpeningAddress(in: window)
+                editedDuringOpening(editor, in: window)
                 guard let intent = current, intent.window === window, event.timestamp > intent.beganUptime,
                       !intent.settled || intent.rescued != nil else { return }
                 intent.editedAfterSubmit = true
@@ -104,6 +105,92 @@ enum AddressBarCommit {
                 MainActor.assumeIsolated { AddressBarCommit.noteThrow("-[\(key)] \(name)", at: caughtAt) }
             }
         }
+    }
+
+    // Safari can publish the first provisional URL on a coalescing timer after
+    // the user has already typed. Safari replaces the editor and selects all
+    // the new text. The next key then erases everything typed so far.
+    private final class OpeningEdit {
+        weak var editor: NSTextView?
+        weak var tab: NSObject?
+        let address: URL
+        var deferred = false
+
+        init(_ editor: NSTextView, _ tab: NSObject, _ address: URL) {
+            self.editor = editor
+            self.tab = tab
+            self.address = address
+        }
+    }
+
+    private static var canProtectOpeningEdit = false
+    private static let openingEdits = NSMapTable<NSWindow, OpeningEdit>.weakToStrongObjects()
+
+    private static func editedDuringOpening(_ editor: NSTextView, in window: NSWindow) {
+        guard let address = SafariTabs.openingAddress(in: window) else { return }
+        if canProtectOpeningEdit, let tab = SafariTabs.selectedItem(in: window) {
+            openingEdits.setObject(OpeningEdit(editor, tab, address), forKey: window)
+        }
+        SafariTabs.cancelOpeningAddress(in: window)
+    }
+
+    #if DEBUG
+    private(set) static var preservedOpeningUpdates = 0
+    #endif
+
+    private static let refreshField = NSSelectorFromString("updateUnifiedFieldTextSoon")
+
+    private static func endOpeningEdit(in window: NSWindow) {
+        let deferred = openingEdits.object(forKey: window)?.deferred == true
+        openingEdits.removeObject(forKey: window)
+        // Ask Safari to read its current tab again on cancellation. Never replay
+        // a stored address, which could now belong to a different page.
+        if deferred, let controller = window.windowController, controller.responds(to: refreshField) {
+            _ = controller.perform(refreshField)
+        }
+    }
+
+    private static func protectOpeningEdit() {
+        let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
+        guard let owner = NSClassFromString("BrowserWindowController"),
+              let refresh = class_getInstanceMethod(owner, refreshField),
+              let refreshTypes = method_getTypeEncoding(refresh),
+              String(cString: refreshTypes).filter({ !$0.isNumber }) == "v@:",
+              let method = class_getInstanceMethod(owner, update),
+              let types = method_getTypeEncoding(method),
+              String(cString: types).filter({ !$0.isNumber }) == "B@:@@B" else { return }
+        _ = NotificationCenter.default.addObserver(forName: NSText.didEndEditingNotification, object: nil, queue: .main) { note in
+            MainActor.assumeIsolated {
+                // AppKit can detach the field editor before posting this notification.
+                guard let editor = note.object as? NSTextView, openingEdits.count > 0 else { return }
+                for case let window as NSWindow in openingEdits.keyEnumerator().allObjects
+                    where openingEdits.object(forKey: window)?.editor === editor {
+                    endOpeningEdit(in: window)
+                }
+            }
+        }
+        typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
+        let original = unsafeBitCast(method_getImplementation(method), to: Update.self)
+        let replacement: @convention(block) (NSObject, AnyObject?, AnyObject?, Bool) -> Bool = { object, item, value, selecting in
+            if Thread.isMainThread, MainActor.assumeIsolated({ () -> Bool in
+                guard let controller = object as? NSWindowController, let window = controller.window,
+                      let edit = openingEdits.object(forKey: window), let editor = edit.editor else { return false }
+                guard !selecting, let tab = edit.tab, item === tab, value as? URL == edit.address,
+                      addressBarEditor(in: window) === editor, SafariTabs.selectedItem(in: window) === tab else {
+                    openingEdits.removeObject(forKey: window)
+                    return false
+                }
+                #if DEBUG
+                preservedOpeningUpdates += 1
+                #endif
+                if !edit.deferred { SupportSample.record(.openingEditPreserved) }
+                edit.deferred = true
+                return true
+            }) { return false }
+            return original(object, update, item, value, selecting)
+        }
+        class_replaceMethod(owner, update, imp_implementationWithBlock(replacement), types)
+        canProtectOpeningEdit = true
     }
 
     /// Safari may receive no WKNavigation when WebKit has not started a request.
@@ -168,11 +255,12 @@ enum AddressBarCommit {
             MainActor.assumeIsolated {
                 if !AddressBarCommit.returnKeyCodes.contains(event.keyCode) {
                     guard let editor = addressBarEditor(in: window) else { original(window, selector, event); return }
+                    if event.keyCode == 53, !editor.hasMarkedText() { endOpeningEdit(in: window) }
                     let intent = current
                     let before = editor.string
                     original(window, selector, event)
                     if editor.string != before || editor.hasMarkedText() {
-                        SafariTabs.cancelOpeningAddress(in: window)
+                        editedDuringOpening(editor, in: window)
                         if intent?.window === window { intent?.editedAfterSubmit = true }
                     }
                     return
@@ -343,6 +431,7 @@ enum AddressBarCommit {
               addressBarEditor(in: window) === editor, !editor.hasMarkedText() else { return false }
         if let event = NSApp.currentEvent, event.type == .keyDown,
            !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+        openingEdits.removeObject(forKey: window)
         guard let website = AddressBarIntent.website(typed: editor.string) else { return false }
         if let intent = dispatchingReturn {
             guard intent.window === window, intent.submittedWebsite == website else { return false }
@@ -408,6 +497,7 @@ enum AddressBarCommit {
     }
 
     private static func begin(typed: String, in window: NSWindow) -> Intent {
+        openingEdits.removeObject(forKey: window)
         SafariTabs.cancelOpeningAddress(in: window)
         let visible = SafariChromeHost.frontPage(in: window)
         let tab = SafariTabs.selectedItem(in: window)

@@ -71,6 +71,7 @@ enum WindowProbeAction: Codable, Equatable {
     case googleStartupPage
     #if DEBUG
     case firstGoogleSearch(String)
+    case earlyEntry(URL, reopening: Bool)
     #endif
     /// Safari's stores in the profile's home as they stand, opened read-only, the files there and
     /// where Safari's path getters pointed, as JSON in `detail` (`SafariStores.Report`).
@@ -183,9 +184,9 @@ enum WindowProbe {
     }
     #endif
 
-    // Only the explicit Google startup test uses this in-memory sample. A committed
+    // Only explicit startup checks use this in-memory sample. A committed
     // URL and a populated DOM can coexist with a white view. Never save or export pixels.
-    private static func hasPaintedGoogle(_ page: WKWebView) async -> Bool {
+    private static func hasPaintedContent(_ page: WKWebView) async -> Bool {
         let config = WKSnapshotConfiguration()
         config.snapshotWidth = 240
         guard let image = try? await page.takeSnapshot(configuration: config),
@@ -200,6 +201,54 @@ enum WindowProbe {
         }
         return false
     }
+
+    #if DEBUG
+    /// Exercise the exact late Safari callback even on machines where its timer
+    /// usually fires before the first key. Escape and leaving the field must
+    /// expose the real page address again. Never open the typed search.
+    private static func checkEarlyCancel(_ start: URL, in window: NSWindow, field: NSTextField) async -> (Bool, String) {
+        let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
+        guard let controller = window.windowController, let item = SafariTabs.selectedItem(in: window),
+              let method = class_getInstanceMethod(type(of: controller), update),
+              let types = method_getTypeEncoding(method),
+              String(cString: types).filter({ !$0.isNumber }) == "B@:@@B",
+              let page = SafariChromeHost.frontPage(in: window) else { return (false, "missing native update callback") }
+        let query = "swift"
+        let typed = await AddressBarTyping.type(query, into: field, in: window, leaveText: true)
+        guard typed.notices == 0, let editor = field.currentEditor() as? NSTextView,
+              editor.string == query, page.isLoading else { return (false, "lost early search input") }
+        typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
+        let refresh = unsafeBitCast(method_getImplementation(method), to: Update.self)
+        let selection = editor.selectedRange()
+        let count = AddressBarCommit.preservedOpeningUpdates
+        _ = refresh(controller, update, item, start as NSURL, false)
+        guard AddressBarCommit.preservedOpeningUpdates == count + 1, editor.string == query,
+              field.currentEditor() === editor, editor.selectedRange() == selection else {
+            return (false, "late update changed the search or selection")
+        }
+        for event in AddressBarTyping.keyEvents(code: 53, characters: "\u{1b}", modifiers: [], in: window) {
+            window.sendEvent(event)
+        }
+        window.makeFirstResponder(page)
+        var rendered = false
+        for _ in 0..<200 {
+            if page.backForwardList.currentItem?.url == start, !page.isLoading,
+               !page.subviews.contains(where: { $0 is SafariTabs.FirstPageDisplay }),
+               (try? await page.evaluateJavaScript("document.body.innerText") as? String) == "original",
+               await hasPaintedContent(page) {
+                rendered = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard rendered, page.backForwardList.currentItem?.url == start, SafariChromeHost.frontPage(in: window) === page,
+              window.attachedSheet == nil, NSApp.modalWindow == nil,
+              SafariTabs.selectedItem(in: window) === item, AddressBarTyping.hasSingleStartupTab(in: window, page: page),
+              window.makeFirstResponder(field), let current = field.currentEditor() as? NSTextView,
+              current.string.contains(start.lastPathComponent) else { return (false, "cancelling did not restore the page address") }
+        return (true, "early search protected and cancelled")
+    }
+    #endif
 
     private static func checkLocalInspector(button: NSButton, settings: NSWindow, session: BrowserSession) async -> Bool {
         guard let page = await SafariChromeHost.openScenarioPage(session: session)?.webView,
@@ -423,6 +472,59 @@ enum WindowProbe {
         }
         switch action {
         #if DEBUG
+        case .earlyEntry(let start, let reopening):
+            look.action = "Submit while the first response is pending"
+            look.detail = "missing native window or profile store"
+            guard let window, SafariChromeHost.isBrowserWindow(window), let store = session?.dataStore,
+                  start.scheme == "http", ["127.0.0.1", "address.selftest.invalid"].contains(start.host ?? ""),
+                  (start.path.hasPrefix("/lumen-early-start/") || start.path.hasPrefix("/lumen-early-cancel/")), UUID(uuidString: start.lastPathComponent) != nil else { break }
+            let target = start.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("lumen-early-choice").appendingPathComponent(start.lastPathComponent)
+            var original: NSObject?
+            if !reopening {
+                for _ in 0..<200 {
+                    if let page = SafariChromeHost.frontPage(in: window), page.configuration.websiteDataStore === store,
+                       page.isLoading, page.subviews.contains(where: { $0 is SafariTabs.FirstPageDisplay }),
+                       AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
+                        original = SafariTabs.selectedItem(in: window)
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                look.detail = "first page was not pending in one attached tab"
+                guard original != nil, let field = addressField(in: window) else { break }
+                if start.path.hasPrefix("/lumen-early-cancel/") {
+                    (look.found, look.detail) = await checkEarlyCancel(start, in: window, field: field)
+                    break
+                }
+                let expected = target.absoluteString
+                let typed = await AddressBarTyping.type(expected, into: field, in: window, leaveText: true)
+                let actual = (field.currentEditor() as? NSTextView)?.string ?? ""
+                let prefix = zip(actual, expected).prefix { $0 == $1 }.count
+                look.detail = "early input differed (length=\(actual.count), expected=\(expected.count), prefix=\(prefix), firstDropped=\(actual == String(expected.dropFirst())))"
+                guard actual == expected else { break }
+                look.detail = "early Return failed or raised a notice"
+                guard typed.notices == 0, typed.caughtByRunLoop == 0, typed.outOfKeyPresses == 0,
+                      AddressBarTyping.sendReturn(in: window) else { break }
+                // Let the late start response and any deferred Safari actions settle.
+                try? await Task.sleep(for: .seconds(3))
+            }
+            look.detail = "the submitted document did not stay visible in the original tab"
+            for _ in 0..<100 {
+                if let page = SafariChromeHost.frontPage(in: window), page.configuration.websiteDataStore === store,
+                   window.attachedSheet == nil, NSApp.modalWindow == nil,
+                   page.backForwardList.currentItem?.url == target,
+                   !page.subviews.contains(where: { $0 is SafariTabs.FirstPageDisplay }),
+                   (try? await page.evaluateJavaScript("document.body.innerText") as? String) == (reopening ? "reopened" : "interrupted"),
+                   await hasPaintedContent(page), SafariChromeHost.frontPage(in: window) === page,
+                   (reopening || SafariTabs.selectedItem(in: window) === original),
+                   AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
+                    look.found = true
+                    look.detail = reopening ? "reopened" : "interrupted"
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         case .firstGoogleSearch(let query):
             look.action = "First search after startup"
             look.detail = "no rendered search document"
@@ -447,7 +549,7 @@ enum WindowProbe {
                     } else { kind = "other destination" }
                     let content = try? await page.evaluateJavaScript(
                         "document.readyState !== 'loading' && !!document.body?.innerText.trim()") as? Bool
-                    let painted = await hasPaintedGoogle(page)
+                    let painted = await hasPaintedContent(page)
                     look.detail = "destination=\(kind) requested=\(matches) content=\(content == true) painted=\(painted) sheet=\(window.attachedSheet != nil)"
                     if matches, content == true, painted,
                        page.backForwardList.currentItem?.url == url, SafariChromeHost.frontPage(in: window) === page,
@@ -780,7 +882,7 @@ enum WindowProbe {
                        (host == "google.com" || host.hasSuffix(".google.com")),
                        markup == true, !hasCover, !hasDialog,
                        AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
-                        if await hasPaintedGoogle(page), SafariChromeHost.frontPage(in: window) === page,
+                        if await hasPaintedContent(page), SafariChromeHost.frontPage(in: window) === page,
                            window.attachedSheet == nil, NSApp.modalWindow == nil,
                            AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
                             look.found = true
@@ -788,7 +890,7 @@ enum WindowProbe {
                         }
                         look.detail = "Google committed but no stable painted page was observed"
                     } else if let issue = AddressBarTyping.startupTabIssue(in: window, page: page) {
-                        let painted = await hasPaintedGoogle(page)
+                        let painted = await hasPaintedContent(page)
                         look.detail += " tab=\(issue) painted=\(painted)"
                     }
                 }
