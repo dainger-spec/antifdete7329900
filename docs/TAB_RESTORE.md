@@ -275,7 +275,10 @@ installs the temporary implementation it verifies that the original was restored
 by the first observed visible layout. On other Safari versions also run the ordinary
 check without either flag. Inspect previews in Tab Overview after a page has loaded.
 
-`slow-front` holds the response headers of the selected page for five seconds.
+`slow-front` holds the response headers of the selected page for five seconds by default.
+The startup matrix passes `--front-delay 12` to exceed the maximum eight-second
+foreground budget even on a busy runner. A five-second response can legitimately
+arrive before that budget expires.
 It requires the selected page to reach the local server first, the background
 queue to open on its deadline, and another request to arrive before the response.
 The ordinary timing check also reports whether a committed page or the deadline
