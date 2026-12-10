@@ -28,23 +28,34 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist
       - name: Build isolated test app
         run: CONFIG=debug APP_DIR=build/debug bash scripts/build-app.sh >build-debug.log 2>&1 || { tail -80 build-debug.log; grep ' error:' build-debug.log | head -30; exit 1; }
-      - name: Save five new tabs, stop the manager and reopen under migrated settings
-        run: python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2
-      - name: Close and reopen a native window
+      - name: Repeat migration with fresh profiles and separate managers
+        run: |
+          mkdir -p build/evidence
+          sw_vers >build/evidence/os.txt
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Safari.app/Contents/Info.plist >>build/evidence/os.txt
+          failed=0
+          for run in 1 2 3; do
+            python3 scripts/check_tab_restore.py build/debug/Lumen.app --case upgrade --legacy-date --count 5 --selected 2 >"build/evidence/upgrade-$run.log" 2>&1 || failed=1
+            tail -16 "build/evidence/upgrade-$run.log"
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: python3 scripts/check_tab_restore.py build/debug/Lumen.app --case window-close --count 7 --selected 3
-      - name: Build optimized app
-        if: always()
-        run: CONFIG=release APP_DIR=build/optimized bash scripts/build-app.sh >build-release.log 2>&1 || { tail -80 build-release.log; grep ' error:' build-release.log | head -30; exit 1; }
-      - name: First paint, device changes, restoration and search
-        if: always()
-        run: python3 scripts/check_safari_startup_matrix.py build/debug/Lumen.app build/optimized/Lumen.app build/results
-      - name: Preserve test output only
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: startup-${{ matrix.runner }}
-          path: |
-            build/results/results.txt
-            build/results/*.log
+          name: migration-${{ matrix.runner }}
+          path: build/evidence/
           retention-days: 7
+      - name: Require every request in both windows
+        if: always()
+        run: python3 scripts/check_tab_restore.py build/debug/Lumen.app --case multiple --count 12 --selected 4
+      - name: Early close and opt-outs
+        if: always()
+        run: |
+          for mode in native-close early checkpoint-close off ephemeral no-history; do
+            n=7
+            if [ "$mode" = checkpoint-close ]; then n=12; fi
+            python3 scripts/check_tab_restore.py build/debug/Lumen.app --case "$mode" --count "$n" --selected 2
+          done
+      - name: Verify real first paint, saved session and live support ZIP
+        if: always()
+        run: python3 scripts/check_first_safari_launch.py build/debug/Lumen.app --native

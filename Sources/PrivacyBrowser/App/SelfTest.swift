@@ -2990,6 +2990,14 @@ final class SelfTest {
     /// with the same tab shown; set off, what was kept is forgotten at the next stop; an ephemeral
     /// profile never keeps any.
     private func restoreTabs(_ repository: ProfileRepository) async throws {
+        let blank = OpenTabs(windows: [.init(tabs: [URL(string: "about:blank")!])])
+        let page = OpenTabs(windows: [.init(tabs: [URL(string: "https://example.invalid/")!])])
+        check("restore tabs: a blank foreground fallback or a partial read cannot erase saved pages",
+              blank.windows.isEmpty && !SafariTabs.Coverage.legacy.canSave(blank, previouslyComplete: false)
+                && !SafariTabs.Coverage.partial.canSave(page, previouslyComplete: false)
+                && !SafariTabs.Coverage.legacy.canSave(page, previouslyComplete: true)
+                && SafariTabs.Coverage.legacy.canSave(page, previouslyComplete: false)
+                && SafariTabs.Coverage.complete.canSave(blank, previouslyComplete: true))
         guard let httpPort = ProcessInfo.processInfo.environment["PB_SELFTEST_HTTP_PROXY_PORT"].flatMap(Int.init) else {
             skip("restore tabs: a profile's tabs come back, an ephemeral one's never", "PB_SELFTEST_HTTP_PROXY_PORT not set: scripts/selftest_proxy.py is not running (it serves the pages)")
             return
