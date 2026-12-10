@@ -709,6 +709,42 @@ unavailable. This leaves manual tab groups, the system Safari preferences and
 saved profile data alone. Startup and Return can still recover in a tab of the same window.
 Neither recovery creates another window. An accepted request is followed across view changes.
 
+There is also a check at the point where the page was lost. In a disposable build with
+the three optional overrides removed, the native sorter passed nil 91 ms after entry to
+the window factory, while the controller still held the only tab. The factory returned
+76 ms later. On reopen we observed the same call with one tab, then with two when
+clicking New Tab. A check after window creation would already be too late.
+
+When the host disables the manager, it also checks the signature of the inherited
+`setTabViewItems:` setter on `BrowserWindowTabViewController`. Only that subclass
+gets the override. If the argument is nil and tabs exist, keep those items attached.
+AppKit declares a nonnull array. Forward all arrays including an explicit empty list,
+so closing or replacing tabs still works. This relies on the argument and controller
+state alone. The stack and timings above were collected in the experiment only.
+
+Exercise this independently in a disposable debug profile on Safari 27.2.
+
+```sh
+python3 scripts/check_first_safari_launch.py build/grouping/Lumen.app --missing-hooks --toolbar
+```
+
+The test lets Safari make its real sorting decision and keeps the original missing
+manager condition. It requires evidence of the rejected nil before window readiness,
+actual rendered content on first launch and reopen, and both tabs after New Tab.
+The normal run must render without this intervention. The separate empty strip fixture
+passes an explicit empty array and checks recovery after actual removal.
+
+For a negative control on 26B131 we built a disposable copy with the single
+source change `let preservesTabs = false` and repeated the same device decision
+with all three optional overrides absent. On both launches the first attachment
+reported zero tabs, no selection and no profile page. Recovery hit an invalid
+insertion and expired. With the setter protection both launches reached first
+non-empty layout. The support timeline recorded one retained tab inside the
+factory on both launches and two retained tabs on New Tab. With the normal
+overrides enabled both device decisions rendered twice without invoking this
+fallback. These observations isolate the loss on this host. The historical ZIPs
+lack the evidence needed to attribute every white window to this mechanism.
+
 Restoring a saved strip has a separate race. The first selected item used to leave the restore
 queue before a window task submitted its address. Switching tabs immediately cancelled that
 task and left the old selection blank. Submit the request to the saved item before revealing
@@ -1006,6 +1042,16 @@ with no accepting profile view. These are counts of log lines. The old reports c
 establish the grouping decision on any customer's Mac. Use the per-run evidence in
 [the support ZIP](SUPPORT_DIAGNOSTICS.md) for that distinction.
 
+The December 6 21:27 export illustrates why the alert alone is ambiguous.
+The system log records window creation at 21:21:18. At 21:21:33 the gesture
+handler reaches New Tab and AppKit rejects insertion. At 21:21:50 the web
+search stack reaches `addNavigationNeedingNewProcess:` with a missing
+navigation. At 21:21:52 address recovery reports refusal. All six insertion
+exceptions caught by the run loop across the three affected reports include
+the New Tab action. The older logs combine processes and do not prove that
+one window produced every line. None of these stacks establishes the time
+or cause of a separate sheet shown without interaction.
+
 #### Comparing with BlackBird 3.0.8 and 3.0.9
 
 Two Safari sessions launched on this Mac each ran in a separate BlackBird process with
@@ -1014,6 +1060,21 @@ and cookie preparation before navigation. Inspection of this version's executabl
 a path that can report the topic generator available and a path for an in-memory tab
 collection. These observations do not establish which optional paths ran in either
 session or their failure rate on other Macs.
+
+In the local arm64 3.0.9 executable the regular session path at `0x10043ee70` reaches
+`0x100c060a0`. The loader at `0x100c023f8` uses `dlopen` on the system Safari framework.
+The session path prepares the application and document controller, including a path
+that changes the existing application object's class to `BrowserApplication`. Lumen
+requests that class's shared application directly. Both reach the native
+`+[BrowserWindowController openEmptyBrowserWindowController]` factory (indirect call at
+`0x100c08dc0` in this BlackBird image). These addresses are before relocation.
+
+The optional setup reached via `0x100c068b4` includes a method replacement at
+`0x100c53898` whose implementation returns true for topic generator availability.
+Another path returns an in-memory tab collection configuration. Copying the availability
+answer alone reproduced the failing branch in the old Lumen host with its manager disabled.
+The useful comparison is whether the first page survives setup through layout. No change
+to customer storage, system preferences or the window type was necessary.
 
 The executable also contains a restore path that delays work for an inactive
 window, native tab-state restoration paths, and a path using the original

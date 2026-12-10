@@ -36,6 +36,7 @@ flow. Treat the ZIP as private and share it only with the intended support team.
 
 | Observation | Next evidence to inspect |
 | --- | --- |
+| missingTabArrangement | Safari passed nil to the tab list setter while tabs existed. Lumen kept the reported number of tabs attached. Check the next frame and live selection. The optional clustering.preservesTabs field records installation of this check. Older reports lack it. |
 | defaultHomeLost | The sole tab disappeared after WebKit accepted the built-in home. Check whether the same window recovered and rendered. |
 | emptyStripRecovery | Lumen attempted to create a tab in the same window after confirming an empty native strip. Check hadSelection, afterReturn, the next submission and the live window. The attempt alone does not prove a rendered page or the cause of the loss. |
 | selectedTabLost | Safari reported a nonempty strip becoming empty and its selection missing. Compare the time with opening, invalidInsertion and any pageClosed events for this run. A normal window close can also close a page. |

@@ -16,7 +16,8 @@ enum SupportEvent: Codable, Sendable {
     case stores(created: Int, permissionsRepaired: Int, setAside: Int, failed: Int)
     case frameworksLoaded, structuralCheckPassed, chromePrepared, nativeWindowReady, ownWindowReady
     case readyWithoutWindow, firstVisibleWebPageCommitted
-    case clustering(availabilityOverride: Bool, managerDisabled: Bool, sorterDisabled: Bool, policyDisabled: Bool?)
+    case clustering(availabilityOverride: Bool, managerDisabled: Bool, sorterDisabled: Bool, policyDisabled: Bool?, preservesTabs: Bool?)
+    case missingTabArrangement(retained: Int)
     case invalidInsertion(index: Int, tabs: Int)
     enum TabDecision: String, Codable, Sendable { case disabled, temporary, historyDisabled, absent, read }
     case tabsRead(decision: TabDecision, windows: Int, tabs: Int)
@@ -170,7 +171,7 @@ enum SupportEvent: Codable, Sendable {
 
     var isIncident: Bool {
         switch self {
-        case .defaultHomeLost, .emptyStripRecovery, .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
+        case .missingTabArrangement, .defaultHomeLost, .emptyStripRecovery, .invalidInsertion, .offProfileStore, .missingNavigation, .exception, .unavailableRequested, .noticeShown, .addressRefused,
              .launchFailed, .profileReportedError, .provisionalFailure, .loadStopped, .deadline, .recoveryRefused,
              .homeBusy, .archiveConflict, .launchReturnedWithoutSession, .frameCheckFailed: return true
         case .tabsReadFailed, .tabsWriteFailed: return true

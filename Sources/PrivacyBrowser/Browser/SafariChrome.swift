@@ -132,13 +132,17 @@ enum SafariChrome {
         // the simulated capability enabled and let Safari run its own sorter.
         let testPolicyOnly = ProcessInfo.processInfo.environment["LUMEN_TEST_NATIVE_TAB_SORT"] == "1"
             && ProcessInfo.processInfo.environment["LUMEN_TEST_TAB_CLUSTERING"] == "1"
+        // Reproduce the 0.1.48 configuration with the real sorter in a disposable child.
+        let testMissingHooks = ProcessInfo.processInfo.environment["LUMEN_TEST_NATIVE_TAB_SORT"] == "missing-hooks"
+            && ProcessInfo.processInfo.environment["LUMEN_TEST_TOPIC_AVAILABLE"] == "1"
         if testPolicyOnly { NSLog("ADDRESS-BAR fixture testing policy with native Safari sorter") }
         #else
         let testPolicyOnly = false
+        let testMissingHooks = false
         #endif
         let availability: AnyClass? = NSClassFromString("WBSSharedFeatureAvailability")
         let unavailable: @convention(block) (AnyObject) -> Bool = { _ in false }
-        let hidden = !testPolicyOnly && replace(object_getClass(availability), "isPageClusteringEnabled",
+        let hidden = !testPolicyOnly && !testMissingHooks && replace(object_getClass(availability), "isPageClusteringEnabled",
                                                 signature: "B@:", block: unavailable as AnyObject)
         let window: AnyClass? = NSClassFromString("BrowserWindowController")
         let skip: @convention(block) (AnyObject) -> Void = { _ in }
@@ -148,12 +152,14 @@ enum SafariChrome {
         // Keep that decision consistent with the missing manager even when
         // availability was cached or a different sorter runs. Leave manual
         // tab groups and the Mac's Safari preferences alone.
-        let policy = disabled && replace(NSClassFromString("AppController"), "isAutoTabClusteringEnabled",
+        let policy = disabled && !testMissingHooks && replace(NSClassFromString("AppController"), "isAutoTabClusteringEnabled",
                                          signature: "B@:", block: unavailable as AnyObject)
-        let guarded = disabled && !testPolicyOnly && replace(window, "_sortTabViewItemsIfNeeded",
+        let guarded = disabled && !testPolicyOnly && !testMissingHooks && replace(window, "_sortTabViewItemsIfNeeded",
                                                             signature: "v@:", block: skip as AnyObject)
+        let preservesTabs = disabled && SafariTabs.preserveTabsOnMissingArrangement
         SupportSample.record(.clustering(availabilityOverride: hidden, managerDisabled: disabled,
-                                        sorterDisabled: guarded, policyDisabled: policy))
+                                        sorterDisabled: guarded, policyDisabled: policy,
+                                        preservesTabs: preservesTabs))
         if disabled {
             if !hidden && !guarded && !policy {
                 log.error("Safari cluster manager disabled without a compatible policy, availability or sorting hook")

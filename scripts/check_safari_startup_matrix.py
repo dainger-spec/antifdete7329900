@@ -149,6 +149,8 @@ def main():
         if not absent:
             run("device-decisions", check + ["--toolbar"], ["PASS topic=0 to 0", "PASS topic=1 to 1"])
             run("device-change", check + ["--transition"], ["PASS topic=0 to 1", "PASS topic=1 to 0"])
+            run("missing-hooks", check + ["--missing-hooks", "--toolbar"],
+                ["PASS intercepted missing arrangement", "PASS New Tab", "PASS topic=1 to 1"])
             # Keep Safari's own sorter active. Its policy alone must preserve the
             # page on first launch, through search, and after a dropped connection.
             run("native-sorter", ["bash", HERE / "address_bar_check.sh", debug, out / "sorter", "google"],

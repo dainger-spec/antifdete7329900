@@ -41,6 +41,32 @@ enum SafariTabs {
     /// How the tabs' pages were last read — for the log and the self-test.
     private(set) static var source = "not read yet"
 
+    /// Safari can sort even when its feature checks change. With no cluster manager
+    /// the result is nil. AppKit accepts that as a reset and releases every live page.
+    /// Its public setter requires an array. Forward every actual array, including []
+    /// for deliberate removal. Limit the override to Safari's own controller.
+    static let preserveTabsOnMissingArrangement: Bool = {
+        let selector = #selector(setter: NSTabViewController.tabViewItems)
+        guard let cls = NSClassFromString("BrowserWindowTabViewController") as? NSTabViewController.Type,
+              let method = class_getInstanceMethod(cls, selector),
+              let encoding = method_getTypeEncoding(method),
+              String(cString: encoding).filter({ !$0.isNumber }) == "v@:@" else { return false }
+        typealias Setter = @convention(c) (NSTabViewController, Selector, NSArray?) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Setter.self)
+        let setItems: @convention(block) (NSTabViewController, NSArray?) -> Void = { controller, items in
+            if items == nil {
+                let count = controller.tabViewItems.count
+                if count > 0 {
+                    SupportSample.record(.missingTabArrangement(retained: count))
+                    return
+                }
+            }
+            original(controller, selector, items)
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(setItems), encoding)
+        return true
+    }()
+
     /// Safari 27.2 can try to insert relative to a tab that AppKit no longer
     /// contains. Append at the controller's actual end in that case, using
     /// Safari's own implementation so it still installs and selects the new tab.
