@@ -915,7 +915,15 @@ The trace reached the editor through Safari's coalesced updates and
 `_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:`. Changing just the
 text replacement left the selection change in place.
 
-The host checks both method signatures before intercepting this update. Once
+Safari 26.0 on build 25A354 reproduced the lost prefix with a delayed
+opening response through SOCKS5. Its controller instead uses
+`_updateUnifiedFieldTextNowIsSelectingNewTab:` with a single Boolean argument.
+If the newer method is absent, check the older signature and the URL getter.
+Read the selected item and the controller's live URL during the edit. Let
+the native update through on a mismatch or an unknown address. The cancellation
+probe exercises the matching native method on each build.
+
+The host checks the method signatures before intercepting this update. Once
 the user edits during opening, defer only the refresh for the opening address,
 the same selected tab and its active editor. Let changes of tab or address through.
 Submitting relinquishes the guard. While this first request is pending, an

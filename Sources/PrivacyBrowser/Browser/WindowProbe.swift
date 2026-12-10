@@ -259,19 +259,25 @@ enum WindowProbe {
     private static func checkEarlyCancel(_ start: URL, in window: NSWindow, field: NSTextField) async -> (Bool, String) {
         let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
         guard let controller = window.windowController, let item = SafariTabs.selectedItem(in: window),
-              let method = class_getInstanceMethod(type(of: controller), update),
-              let types = method_getTypeEncoding(method),
-              String(cString: types).filter({ !$0.isNumber }) == "B@:@@B",
               let page = SafariChromeHost.frontPage(in: window) else { return (false, "missing native update callback") }
         let query = "swift"
         let typed = await AddressBarTyping.type(query, into: field, in: window, leaveText: true)
         guard typed.notices == 0, let editor = field.currentEditor() as? NSTextView,
               editor.string == query, page.isLoading else { return (false, "lost early search input") }
-        typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
-        let refresh = unsafeBitCast(method_getImplementation(method), to: Update.self)
         let selection = editor.selectedRange()
         let count = AddressBarCommit.preservedOpeningUpdates
-        _ = refresh(controller, update, item, start as NSURL, false)
+        let legacy = NSSelectorFromString("_updateUnifiedFieldTextNowIsSelectingNewTab:")
+        if let method = class_getInstanceMethod(type(of: controller), update),
+           let types = method_getTypeEncoding(method), String(cString: types).filter({ !$0.isNumber }) == "B@:@@B" {
+            typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
+            let refresh = unsafeBitCast(method_getImplementation(method), to: Update.self)
+            _ = refresh(controller, update, item, start as NSURL, false)
+        } else if let method = class_getInstanceMethod(type(of: controller), legacy),
+                  let types = method_getTypeEncoding(method), String(cString: types).filter({ !$0.isNumber }) == "B@:B" {
+            typealias Update = @convention(c) (NSObject, Selector, Bool) -> Bool
+            let refresh = unsafeBitCast(method_getImplementation(method), to: Update.self)
+            _ = refresh(controller, legacy, false)
+        } else { return (false, "missing native update callback") }
         guard AddressBarCommit.preservedOpeningUpdates == count + 1, editor.string == query,
               field.currentEditor() === editor, editor.selectedRange() == selection else {
             return (false, "late update changed the search or selection")
