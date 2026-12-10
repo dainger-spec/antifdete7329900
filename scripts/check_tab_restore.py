@@ -129,7 +129,9 @@ def main():
                                        timeout=150, stdout=subprocess.PIPE, text=True)
                 print(first.stdout, end="", flush=True)
                 if first.returncode or "TABS saved upgrade fixture" not in first.stdout:
-                    raise SystemExit("Older build did not save the expected tabs")
+                    with lock:
+                        print(f"Requests before stop {requests[:32]}")
+                    raise SystemExit("Writing build did not save the expected tabs")
                 with lock:
                     if set(requests) != {f"/tab/{i}" for i in range(args.count)}:
                         raise SystemExit("Older build did not load every fixture page")

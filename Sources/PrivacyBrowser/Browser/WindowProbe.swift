@@ -540,6 +540,18 @@ enum WindowProbe {
                 look.tabs = own.count
                 look.selected = own.firstIndex(where: \.isSelected) ?? -1
                 look.urls = own.map { $0.url?.absoluteString ?? "" }
+                // Debug fixture only. Distinguish an incorrect Safari label from
+                // WebKit committing a different tab. Never log arbitrary URLs.
+                if own.count <= 16, own.contains(where: { $0.url?.host == "127.0.0.1" }) {
+                    func slot(_ url: URL?) -> String {
+                        guard let url else { return "-" }
+                        guard url.host == "127.0.0.1", url.deletingLastPathComponent().path == "/tab",
+                              let number = Int(url.lastPathComponent) else { return "other" }
+                        return String(number)
+                    }
+                    let committed = own.map { slot(SafariTabs.webView(of: $0.item)?.backForwardList.currentItem?.url) }
+                    look.action += " committed=" + committed.joined(separator: ",")
+                }
             }
             // Reading Safari's strip can service AppKit events. Report the
             // first visible layout and its timings from the same observation.

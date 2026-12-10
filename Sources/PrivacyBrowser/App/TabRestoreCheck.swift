@@ -188,11 +188,20 @@ enum TabRestoreCheck {
             }
             var visible = false, finished = false, closing = false, sawFront = false
             var sawAddresses = false
+            var lastLayout = ""
             var selectionAtInterruption: Int?
             while elapsed() < 60_000 {
                 let look = try await observe()
                 guard look.found else { try await Task.sleep(for: .milliseconds(30)); continue }
                 guard look.hostsSafariChrome == safari else { throw Failure(reason: "Unexpected window type") }
+                if upgrade {
+                    let slots = look.urls.map { text in urls.firstIndex(where: { $0.absoluteString == text }) ?? -1 }
+                    let layout = "selected=\(look.selected) slots=\(slots) " + (look.action.split(separator: " ").last.map(String.init) ?? "")
+                    if layout != lastLayout {
+                        print("TABS observed at \(elapsed()) ms \(layout)")
+                        lastLayout = layout
+                    }
+                }
                 if closing && look.tabs == count { try await Task.sleep(for: .milliseconds(30)); continue }
                 if closing {
                     expected[0].selected = look.selected
@@ -423,6 +432,10 @@ enum TabRestoreCheck {
             try FileManager.default.removeItem(at: root)
         } catch {
             if manager.isRunning(id) { try? await manager.stop(id) }
+            if upgrade {
+                let kept = try? repository.openTabs(for: id)
+                print("TABS after stop slots=\(kept?.windows.flatMap { $0.tabs }.map { urls.firstIndex(of: $0) ?? -1 } ?? [])")
+            }
             print("TABS fixture retained at \(root.path)")
             throw error
         }
