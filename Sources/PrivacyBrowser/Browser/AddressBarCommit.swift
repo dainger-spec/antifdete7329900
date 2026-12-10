@@ -588,7 +588,7 @@ enum AddressBarCommit {
             var offeredTab: NSObject?
             if selected != nil {
                 log.notice("Retrying the address in a new Safari tab after the selected tab refused navigation")
-                let result = await SafariTabs.openTabResult(url, in: window, while: { tab in
+                let result = await SafariTabs.openTabResult(url, in: window, recovering: true, while: { tab in
                     if let tab { offeredTab = tab }
                     return current === intent && !intent.editedAfterSubmit && !intent.navigationStarted && !SafariTabs.isLeaving
                         && !hasNavigation(page, for: intent) && !hasNavigation(intent.page, for: intent)
@@ -612,8 +612,7 @@ enum AddressBarCommit {
             } else {
                 guard !started(intent), SafariTabs.selectedItem(in: window) === selected else { return }
             }
-            // No tab accepted the request. Bypass this window's controllers once.
-            if SafariTabs.openRecoveryWindow(url) == nil { failedToLoad(place) }
+            failedToLoad(place)
         }
     }
 

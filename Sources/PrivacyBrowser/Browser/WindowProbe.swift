@@ -666,7 +666,8 @@ enum WindowProbe {
                     look.detail = "host=\(committed?.host ?? "none") content=\(markup == true) cover=\(hasCover) dialog=\(hasDialog)"
                     if let host = committed?.host, committed?.scheme == "https",
                        (host == "google.com" || host.hasSuffix(".google.com")),
-                       markup == true, !hasCover, !hasDialog {
+                       markup == true, !hasCover, !hasDialog,
+                       AddressBarTyping.hasSingleStartupTab(in: window, page: page) {
                         look.found = true
                         break
                     }

@@ -263,6 +263,9 @@ final class ProfileProcess {
                                  systemCameraActive: Bool = false) throws -> [String: String] {
         var environment = parent.filter { inheritedEnvironment.contains($0.key) }
         #if DEBUG
+        if vaultRoot.lastPathComponent.hasPrefix("pb-address-bar-") || parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
+            environment["LUMEN_TEST_TAB_CLUSTERING"] = parent["LUMEN_TEST_TAB_CLUSTERING"]
+        }
         if parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
             environment["LUMEN_WATCH_FIRST_TABS"] = "1"
             environment["LUMEN_TEST_NATIVE_PREVIEWS"] = parent["LUMEN_TEST_NATIVE_PREVIEWS"]

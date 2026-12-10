@@ -566,7 +566,8 @@ blockers, each named by its own crash:
 4. **Swift preconditions in features that need Safari's services.** Past layout,
    `-windowDidLoad` calls `autoTabClusteringEnabledDidChange` →
    `_setUpClusterManagerIfNeeded`, whose Swift code traps (SIGTRAP, `__swift__destructor` in the
-   frames). Stubbing that method got the window on screen.
+   frames). Stubbing that method alone left a second failure on Macs where Safari enables
+   automatic grouping. See §9.2 below.
 
 5. **A delayed trap, after the window is already up.** About five seconds after the page loads, a
    timer in `-[BrowserNavigationDelegate _cachePageTextSoon]` donates the page's text to Siri
@@ -682,6 +683,51 @@ with its own patch dylib and its `BB_FULLGRAPH_*` switches, and it is the reason
 "what is worth taking" do not depend on any of this.
 
 ### 9.2 A profile in Safari's chrome: how the two halves join
+
+#### Keeping the first tab on Macs with automatic grouping
+
+Safari 27 decides whether to group tabs using the availability of its topic generator and a
+policy. With grouping available and the normal enabled policy, the old host skipped creating
+Safari's cluster manager but still let Safari sort tabs. During window creation,
+`-[BrowserWindowController _sortTabViewItemsIfNeeded]` asked that missing manager for an
+arrangement. We observed `setTabViewItems:nil` on a controller that already held one item.
+Deallocating the item closed its WebKit page. The window and address field survived. New Tab
+then tried to insert at `NSNotFound` in an empty controller and sorting discarded that tab too.
+This happens before an HTTP response. A proxy retry or a second window repeats the same setup.
+
+`SafariChrome.disableHostedTabClustering` runs before creating Safari's application object.
+The hosted process reports automatic grouping unavailable and skips the incompatible manager
+and its dependent sorter. This leaves manual tab groups, the system Safari preferences and
+saved profile data alone. Startup and Return can still recover in a tab of the same window.
+Neither recovery creates another window. An accepted request is followed across view changes.
+
+Restoring a saved strip has a separate race. The first selected item used to leave the restore
+queue before a window task submitted its address. Switching tabs immediately cancelled that
+task and left the old selection blank. Submit the request to the saved item before revealing
+the strip. The window still tracks the first paint and transport errors for the selected page.
+The switch check counts requests by address even when responses arrive out of order.
+
+To exercise the device-dependent branch on Safari 27, run the following in a GUI session.
+
+```sh
+CONFIG=debug SANDBOX=0 APP_DIR=build/grouping scripts/build-app.sh
+LUMEN_TEST_TAB_CLUSTERING=1 COLD_TAB_ONLY=1 scripts/address_bar_check.sh build/grouping/Lumen.app build/grouping/check google
+LUMEN_TEST_TAB_CLUSTERING=1 python3 scripts/check_tab_restore.py build/grouping/Lumen.app --case switch --count 12 --selected 4
+```
+
+The debug fixture changes only Safari's availability answer before normal host setup. The
+window, tab controller and navigation are real. The check requires a selected, attached tab,
+one window, rendered content and the profile store. It exercises direct and proxy connections.
+Run again without the environment variable for the machine's normal capabilities. The older
+customer archives show the navigation and insertion failures but do not record feature availability.
+
+In a local comparison on Safari 27.2, the 0.1.48 startup code with the capability enabled
+lost the tab, returned no WebKit navigation on search and opened two extra windows.
+Reopening the same disposable profile with the host fix rendered Google in one window
+without clearing the profile. A useful control is to keep the capability enabled across
+both launches. Changing machines or network routes at the same time obscures the cause.
+
+#### Connecting Safari's pages to a profile
 
 Hosting Safari's window is one thing; making the pages in it belong to a profile is another, and the
 way that looked obvious is the wrong one. Putting a `WKWebView` of ours into Safari's tab works

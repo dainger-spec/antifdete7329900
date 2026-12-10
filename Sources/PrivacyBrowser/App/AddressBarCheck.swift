@@ -29,6 +29,27 @@ enum AddressBarCheck {
     private static let tag = "ADDRESS-BAR"
     static let text = "google"
 
+    #if DEBUG
+    /// Model a Mac with Safari's topic generator available. Only change the
+    /// capability before the host installs its normal policy. Safari itself
+    /// creates, sorts, selects and navigates the tabs throughout the check.
+    static func simulateAvailableTabClusteringIfRequested() {
+        guard ProcessInfo.processInfo.environment["LUMEN_TEST_TAB_CLUSTERING"] == "1" else { return }
+        let selector = NSSelectorFromString("isPageClusteringEnabled")
+        guard let cls = NSClassFromString("WBSSharedFeatureAvailability"),
+              let owner = object_getClass(cls),
+              let method = class_getClassMethod(cls, selector),
+              let types = method_getTypeEncoding(method),
+              String(cString: types).filter({ !$0.isNumber }) == "B@:" else {
+            NSLog("ADDRESS-BAR FAIL missing Safari clustering capability for this fixture")
+            exit(1)
+        }
+        let available: @convention(block) (AnyObject) -> Bool = { _ in true }
+        class_replaceMethod(owner, selector, imp_implementationWithBlock(available), types)
+        NSLog("ADDRESS-BAR fixture enabled Safari page clustering before host setup")
+    }
+    #endif
+
     private final class Seen {
         var hostsChrome: Bool?
         var exited: Int32?

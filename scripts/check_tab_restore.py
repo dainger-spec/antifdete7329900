@@ -172,7 +172,13 @@ def main():
         # checks the front window and every saved position independently.
         if args.case not in ("focus-pair", "checkpoint-pair") and later[0] != selected:
             raise SystemExit("The recovered selection was not requested first on relaunch")
-    elif args.case not in ("close", "switch", "multiple", "focus"):
+    elif args.case == "switch":
+        # The user can select another tab before the first response. Both tabs
+        # still own their saved requests, regardless of network arrival order.
+        expected = {f"/tab/{i}" for i in range(args.count)}
+        if set(requests) != expected or len(requests) != len(expected):
+            raise SystemExit(f"Expected one request per restored tab after switching, got {requests}")
+    elif args.case not in ("close", "multiple", "focus"):
         count = min(4, args.count) if args.case == "duplicates" else args.count
         if set(requests) != {f"/tab/{i}" for i in range(count)}:
             raise SystemExit("Some page requests did not reach the fixture")

@@ -99,12 +99,51 @@ enum SafariChrome {
         guard isAvailable, missingStructuralPieces().isEmpty, let applicationClass = NSClassFromString("BrowserApplication") else { return false }
         let shared = NSSelectorFromString("sharedApplication")
         guard (applicationClass as AnyObject).responds(to: shared) else { return false }
+        disableHostedTabClustering()
         _ = (applicationClass as AnyObject).perform(shared)
         let installed = NSApp?.isKind(of: applicationClass) ?? false
         log.notice("NSApp is \(String(describing: NSApp.map { type(of: $0) }), privacy: .public), Safari's own: \(installed, privacy: .public)")
         // An exception AppKit's run loop catches is reported through NSApp, which is Safari's now.
         if let application = NSApp { ExceptionLog.watchReportException(of: type(of: application)) }
         return installed
+    }
+
+    /// Safari 27 enables automatic grouping on some Macs. Its cluster manager cannot
+    /// run in a hosted process. Skipping just its setup leaves the sorter running:
+    /// it asks the missing manager for an arrangement and passes nil to setTabViewItems:.
+    /// Releasing the last BrowserTabViewItem closes its WebKit page, even on a new window.
+    /// Keep availability, setup and sorting consistent before Safari creates NSApp.
+    /// These overrides live only in the host process. Manual tab groups use other paths.
+    private static func disableHostedTabClustering() {
+        func replace(_ owner: AnyClass?, _ name: String, signature: String, block: AnyObject) -> Bool {
+            let selector = NSSelectorFromString(name)
+            guard let owner, let method = class_getInstanceMethod(owner, selector) else { return false }
+            guard let types = method_getTypeEncoding(method),
+                  String(cString: types).filter({ !$0.isNumber }) == signature else {
+                log.error("Skipping incompatible Safari clustering method \(name, privacy: .public)")
+                return false
+            }
+            class_replaceMethod(owner, selector, imp_implementationWithBlock(block), types)
+            return true
+        }
+
+        let availability: AnyClass? = NSClassFromString("WBSSharedFeatureAvailability")
+        let unavailable: @convention(block) (AnyObject) -> Bool = { _ in false }
+        let hidden = replace(object_getClass(availability), "isPageClusteringEnabled",
+                             signature: "B@:", block: unavailable as AnyObject)
+        let window: AnyClass? = NSClassFromString("BrowserWindowController")
+        let skip: @convention(block) (AnyObject) -> Void = { _ in }
+        let disabled = replace(window, "_setUpClusterManagerIfNeeded", signature: "v@:", block: skip as AnyObject)
+        // This sorter only arranges automatic clusters. Keep it off with the manager
+        // even if a later availability change or a cached policy requests a sort.
+        if disabled {
+            let guarded = replace(window, "_sortTabViewItemsIfNeeded", signature: "v@:", block: skip as AnyObject)
+            if !hidden && !guarded {
+                log.error("Safari cluster manager disabled without a compatible availability or sorting hook")
+            } else {
+                log.notice("Automatic Safari tab clustering disabled in this profile process")
+            }
+        }
     }
 
     // MARK: What this file expects of Safari
@@ -199,6 +238,8 @@ enum SafariChrome {
         Piece(className: "WBSSearchProvidersController", selector: "shared", kind: .classMethod, role: .stub),
         Piece(className: "WebKitPreferencesManager", selector: nil, kind: .type, role: .stub),
         Piece(className: "BrowserWindowController", selector: "_setUpClusterManagerIfNeeded", kind: .instanceMethod, role: .stub),
+        Piece(className: "WBSSharedFeatureAvailability", selector: "isPageClusteringEnabled", kind: .classMethod, role: .stub),
+        Piece(className: "BrowserWindowController", selector: "_sortTabViewItemsIfNeeded", kind: .instanceMethod, role: .stub),
         Piece(className: "BrowserNavigationDelegate", selector: "donatePageTextMetadata:allowingDonationWithoutReaderText:", kind: .instanceMethod, role: .stub),
         Piece(className: "WKWebViewConfiguration", selector: "_setShouldRelaxThirdPartyCookieBlocking:", kind: .instanceMethod, role: .stub),
         Piece(className: "WBSWebExtensionSQLiteStoreMigrator", selector: "_migrateExtensionSQLiteStoresForDefaultProfile", kind: .instanceMethod, role: .stub),
@@ -1095,7 +1136,6 @@ enum SafariChrome {
     /// Features of Safari's chrome that need services only Safari has, and take the process down
     /// when they do not find them. None of them is wanted here.
     ///
-    ///   * automatic tab clustering: Swift code that traps while the window loads.
     ///   * the address bar's assistant button: its icon comes from somewhere we cannot serve, and
     ///     an array built from the nil throws.
     ///   * donating the page's text to Siri intelligence: a timer about five seconds after a page
@@ -1105,7 +1145,6 @@ enum SafariChrome {
     ///     already up and rendering, so it has to be stubbed even though nothing visible uses it.
     private static func stubChromeFeatures() {
         let nothing: [(String, String)] = [
-            ("BrowserWindowController", "_setUpClusterManagerIfNeeded"),
             ("BrowserNavigationDelegate", "donatePageTextMetadata:allowingDonationWithoutReaderText:"),
             // WebKit gates a few of its private setters on the caller being Safari itself and
             // throws NSObjectNotAvailableException otherwise ("may only be used by Safari"). The

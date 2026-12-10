@@ -101,6 +101,9 @@ enum SafariChromeHost {
         if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 {
             UserDefaults.standard.register(defaults: ["com.apple.SwiftUI.IgnoreSolariumLinkedOnCheck": true])
         }
+        #if DEBUG
+        AddressBarCheck.simulateAvailableTabClusteringIfRequested()
+        #endif
         guard SafariChrome.installApplication() else {
             log.error("NSApp is not Safari's application object: Safari's chrome is not hosted here")
             failure = .notSafarisApplication

@@ -53,7 +53,7 @@ the row says what would show it.
 |---|---|---|---|
 | Safari's AutoFill — passwords, cards, forms (`FormAutoFillController`, `AutoFillLocalAuthenticationManager`, `SFAutoFillFeatureManager`, `WBSAutoFillJavaScriptInjectionController`, `AutomaticPasswordChangeWebBrowserSessionManager`) | its store is the Mac's keychain, shared by every profile and the real Safari | form submissions kept from it, offers to save stubbed, insert actions off | self-test (form submitted, nothing reached) |
 | App-link banner's tracker (`WBSAppLinkBannerTracker`) | — | `-load` and `-_saveOnInteralQueue` do nothing (17e0500): its path is nil here and its read ended the process | self-test "Safari's app-link banner tracker" (fails without the change: CI 571) |
-| Tab clustering (`_setUpClusterManagerIfNeeded`) | Swift traps without Safari's services | stubbed | Safari's window opens (self-test) |
+| Automatic tab clustering | The manager traps without Safari’s services. Sorting without it discards tabs | Disabled in the host before the first window | First tab, navigation and restoration with grouping available (SAFARI_PROCESS §9.2) |
 | Page text donated to Siri (`donatePageTextMetadata…`) | traps five seconds after a page | stubbed | — |
 | Start page onboarding | traps on a new tab | stubbed | menu walk (⌘T) |
 | Web-extension store migration (`WBSWebExtensionSQLiteStoreMigrator`) | extensions of the real Safari have no place in a profile | stubbed; Safari Extensions… disabled | menu walk |

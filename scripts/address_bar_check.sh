@@ -16,6 +16,9 @@
 # PB_ADDRESS_BAR_SOCKS=1 uses the SOCKS5 listener for the proxied profiles.
 # COLD_TAB_ONLY=1 runs the recovery checks and request counts without the search engine sweep.
 # Combine it with PB_ADDRESS_BAR_STARTUP_TIMEOUT=1 to check a silent connection through the request deadline.
+# On Safari 27, LUMEN_TEST_TAB_CLUSTERING=1 in a debug build models a Mac where
+# automatic grouping is available. The real Safari window must retain its first
+# tab and render the fixture. Require proof that both child processes ran it.
 # The process-swap fixture submits a missing navigation to the same Safari
 # method as the client stack and verifies that the request is sent once.
 # The 0.1.46 regression keeps isLoading true on the previous document while
@@ -75,6 +78,13 @@ args=(--address-bar-check)
 PRIVACYBROWSER_LANG="${PRIVACYBROWSER_LANG:-en}" PB_SELFTEST_HTTP_PROXY_PORT="$PORT" "$APP/Contents/MacOS/Lumen" "${args[@]}" \
   2> "$OUT/stderr.txt" | tee "$OUT/check.txt"
 status=${PIPESTATUS[0]}
+if [[ "${LUMEN_TEST_TAB_CLUSTERING:-}" == 1 ]]; then
+  fixtures=$(grep -cF "ADDRESS-BAR fixture enabled Safari page clustering before host setup" "$OUT/stderr.txt")
+  if [[ "$fixtures" -lt 2 ]] || ! grep -Fxq "ADDRESS-BAR PASS cold tab, proxied" "$OUT/check.txt"; then
+    echo "ADDRESS-BAR FAIL clustering regression needs a debug build and both cold profiles on Safari 27"
+    status=1
+  fi
+fi
 if [[ "${COLD_TAB_ONLY:-}" == 1 && "$status" == 0 ]]; then
   for mode in direct proxied; do
     if ! grep -Fxq "ADDRESS-BAR PASS cold tab, $mode" "$OUT/check.txt"; then

@@ -86,6 +86,9 @@ enum AddressBarTyping {
             return false
         }
         guard await rendered(base.appendingPathComponent("lumen-cold-start")) else { return (false, "startup document missing") }
+        guard hasSingleStartupTab(in: window, page: page) else {
+            return (false, "startup must render in the original, selected Safari tab without a notice or extra window")
+        }
         let disconnected = base.appendingPathComponent("lumen-startup-disconnect")
         let lateDisconnection = disconnected.appending(queryItems: [
             URLQueryItem(name: waitForTimeout ? "timeout" : "late", value: "1")
@@ -135,11 +138,13 @@ enum AddressBarTyping {
         let native = unsafeBitCast(original, to: Load.self)
         let missingNavigation = base.appendingPathComponent("lumen-missing-navigation")
         var nativeReplays = 0
+        weak var refusingNativeTab: NSObject?
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
+            if item === refusingNativeTab, url.path == "/lumen-recovery-window" { return }
             if url as URL == missingNavigation { nativeReplays += 1; return }
             if url.host == base.host,
                item === tab || url.path?.hasPrefix("/lumen-restore-") == true
-                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip", "/lumen-recovery-window", "/lumen-edited-start", "/lumen-refused-window"].contains(url.path ?? "") { return }
+                || ["/lumen-delayed-start", "/lumen-replaced-empty-tab", "/lumen-replaced-startup-tab", "/lumen-replaced-busy-strip", "/lumen-edited-start"].contains(url.path ?? "") { return }
             native(item, selector, url)
         }
         let replacement = imp_implementationWithBlock(ignoreFixture)
@@ -372,36 +377,27 @@ enum AddressBarTyping {
             let intent = AddressBarCommit.current
             return (false, "multi-tab recovery failed (started=\(intent?.navigationStarted == true), edited=\(intent?.editedAfterSubmit == true), rescued=\(intent?.rescued == multi), refusals=\(refused - before), switched=\(SafariTabs.selectedItem(in: other) !== oldTab), notices=\(SafariChrome.noticesPresented - notices))")
         }
-        // Refuse both the selected page and its replacement. Exercise the
-        // complete user submission path, including the decision to open a window.
+        // Refuse the original tab's native navigation and both web views' direct
+        // loads. Only the replacement tab's native load can reach the server.
         guard let keptPage = SafariChromeHost.frontPage(in: other) else { return (false, "missing recovered page") }
+        refusingNativeTab = SafariTabs.selectedItem(in: other)
         let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
         other.makeKeyAndOrderFront(nil)
         guard let addressField = WindowProbe.addressField(in: other), other.makeFirstResponder(addressField),
               let editor = AddressBarCommit.addressBarEditor(in: other) else {
-            return (false, "no address editor for window recovery")
+            return (false, "no address editor for same-window recovery")
         }
         editor.string = separate.absoluteString
         AddressBarCommit.dispatchReturn(in: other, modifiers: [], providers: nil) {
             // Safari clears the field without starting a navigation.
             editor.string = ""
         }
-        var opened: NSWindow?
-        for _ in 0..<180 {
-            opened = NSApp.windows.first { !existing.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }
-            if opened != nil { break }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard let replacementWindow = opened else {
-            let intent = AddressBarCommit.current
-            return (false, "no recovery window (submitted=\(intent?.submittedWebsite == separate), edited=\(intent?.editedAfterSubmit == true), started=\(intent?.navigationStarted == true), rescued=\(intent?.rescued == separate), refused pages=\(refusedPages.count))")
-        }
-        defer { replacementWindow.close() }
-        guard refusedPages.count >= 2, await rendered(separate, in: replacementWindow),
+        let recoveredInPlace = await rendered(separate, in: other, attempts: 180)
+        guard recoveredInPlace, refusedPages.count == 2,
+              !NSApp.windows.contains(where: { !existing.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }),
               keptPage.backForwardList.currentItem?.url == multi, SafariChrome.noticesPresented == notices else {
-            return (false, "the recovery window did not preserve the profile and original page")
+            return (false, "same-window address recovery failed (rendered=\(recoveredInPlace), refused pages=\(refusedPages.count), original retained=\(keptPage.backForwardList.currentItem?.url == multi), notices=\(SafariChrome.noticesPresented - notices))")
         }
-        // Typing a replacement before Return must also retire startup retries.
         guard let editing = SafariChrome.openWindow(address: abandonedStart), let editingWindow = editing.window else {
             return (false, "missing startup edit window")
         }
@@ -441,16 +437,22 @@ enum AddressBarTyping {
         defer { brokenWindow.close() }
         broken.showWindow(nil)
         let beforeRetry = Set(NSApp.windows.map(ObjectIdentifier.init))
-        for _ in 0..<200 {
-            if let fresh = NSApp.windows.first(where: { !beforeRetry.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }) {
-                defer { fresh.close() }
-                guard refusedStartViews.count == 2, await rendered(refusedStart, in: fresh),
-                      SafariChrome.noticesPresented == notices else { return (false, "startup recovery window failed") }
-                return (true, "startup and address recovery rendered after stale loading and double refusal. New edits and existing pages survived")
-            }
-            try? await Task.sleep(for: .milliseconds(100))
+        guard await rendered(refusedStart, in: brokenWindow, attempts: 200), refusedStartViews.count == 2,
+              !NSApp.windows.contains(where: { !beforeRetry.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }),
+              SafariChrome.noticesPresented == notices else {
+            return (false, "startup recovery did not render in the same window")
         }
-        return (false, "startup did not recover after both tabs refused the request")
+        return (true, "startup and address recovery stayed in the same window. New edits and existing pages survived")
+    }
+
+    static func hasSingleStartupTab(in window: NSWindow, page: WKWebView) -> Bool {
+        let visible = NSApp.windows.filter { ($0.isVisible || $0.isMiniaturized) && SafariChromeHost.isBrowserWindow($0) }
+        guard visible.count == 1, visible.first === window, page.window === window,
+              window.attachedSheet == nil, NSApp.modalWindow == nil, SafariChrome.noticesPresented == 0,
+              let item = SafariTabs.selectedItem(in: window) as? NSTabViewItem,
+              let strip = item.tabView, strip.window === window, strip.numberOfTabViewItems == 1,
+              strip.selectedTabViewItem === item else { return false }
+        return SafariTabs.webView(of: item) === page
     }
 
     private static func showPendingAddress(_ address: URL, on page: WKWebView, in window: NSWindow,

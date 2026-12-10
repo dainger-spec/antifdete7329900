@@ -232,18 +232,6 @@ enum SafariTabs {
         return preparePage(in: window)
     }
 
-    static func openRecoveryWindow(_ url: URL) -> NSWindow? {
-        guard OpenTabs.isRestorable(url), ProfileNetworkGuard.session != nil,
-              let controller = SafariChrome.openWindow(address: nil), let window = controller.window,
-              SafariChromeHost.isBrowserWindow(window) else { return nil }
-        controller.showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
-        SafariProfileMarker.mark(window)
-        log.notice("No usable Safari tab. Opening the address in another window of this profile")
-        startWebPage(url, in: window, allowAnotherWindow: false)
-        return window
-    }
-
     private static var observedFailureDelegates: Set<ObjectIdentifier> = []
 
     /// Install this before WebKit caches the delegate's supported callbacks.
@@ -282,22 +270,30 @@ enum SafariTabs {
         openings.removeObject(forKey: window)
     }
 
-    static func startWebPage(_ address: URL, in window: NSWindow, allowAnotherWindow: Bool = true) {
+    static func startWebPage(_ address: URL, in window: NSWindow,
+                             restored: (item: NSTabViewItem, page: WKWebView, navigation: WKNavigation)? = nil) {
         // Some windows are still being constructed. Their first temporary
         // item is replaced before AppKit attaches the selected tab.
-        let firstTab = window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil
+        let firstTab = restored.map { ObjectIdentifier($0.item) }
+            ?? (window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil)
         let display = FirstPageDisplay()
         openings.setObject(display, forKey: window)
         let requested = NSHashTable<WKWebView>.weakObjects()
+        if let restored {
+            requested.add(restored.page)
+            display.track(restored.navigation, on: restored.page)
+            if restored.page.window === window { display.attach(to: restored.page) }
+        }
+        let alreadyStarted = restored != nil
         Task { @MainActor [weak window] in
             defer {
                 display.removeFromSuperview()
                 if let window, openings.object(forKey: window) === display { cancelOpeningAddress(in: window) }
             }
-            var acceptedRequest = false
+            var acceptedRequest = alreadyStarted
             var target = firstTab
             let attachmentDeadline = ContinuousClock.now.advanced(by: .seconds(10))
-            var deadline = attachmentDeadline
+            var deadline = alreadyStarted ? ContinuousClock.now.advanced(by: .seconds(65)) : attachmentDeadline
             while ContinuousClock.now < deadline {
                 guard !Task.isCancelled, !isLeaving, let window,
                       openings.object(forKey: window) === display else { return }
@@ -373,13 +369,11 @@ enum SafariTabs {
             }
             guard stillEmpty() else { return }
             var expected = original
-            let result = await openTabResult(address, in: window, while: { tab in
+            let result = await openTabResult(address, in: window, recovering: true, while: { tab in
                 if let tab { expected = tab }
                 return active() && stillEmpty() && (tab == nil || selectedItem(in: window) === tab)
             })
             guard result == .refused, active(), stillEmpty(), selectedItem(in: window) === expected else { return }
-            // A recovery window gets one attempt of its own. Never open a chain.
-            if allowAnotherWindow, openRecoveryWindow(address) != nil { return }
             log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
         }
     }
@@ -904,7 +898,7 @@ enum SafariTabs {
 
     enum TabLoad { case started, refused, cancelled, unconfirmed }
 
-    static func openTabResult(_ address: URL, in window: NSWindow,
+    static func openTabResult(_ address: URL, in window: NSWindow, recovering: Bool = false,
                               while shouldContinue: (NSObject?) -> Bool) async -> TabLoad {
         guard shouldContinue(nil) else { return .cancelled }
         let before = Set(items().map { ObjectIdentifier($0) })
@@ -919,7 +913,7 @@ enum SafariTabs {
             if let tab = items().last(where: { item in
                 !before.contains(ObjectIdentifier(item)) && (item === selected || Self.window(of: item) === window)
             }) {
-                return await send(tab, to: address, in: window, while: { shouldContinue(tab) })
+                return await send(tab, to: address, in: window, recovering: recovering, while: { shouldContinue(tab) })
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -929,7 +923,7 @@ enum SafariTabs {
 
     /// Wait for the new tab's WebKit page. The URL on the tab item can change while the
     /// document still shows Favorites, even if the previous and requested paths share a host.
-    private static func send(_ tab: NSObject, to address: URL, in window: NSWindow,
+    private static func send(_ tab: NSObject, to address: URL, in window: NSWindow, recovering: Bool,
                              while shouldContinue: () -> Bool) async -> TabLoad {
         var submittedPage: WKWebView?
         var nativeRequested = false
@@ -944,19 +938,26 @@ enum SafariTabs {
             if nativeRequested, page.isLoading {
                 // The pending request was handed from Safari to the tab's newly attached view.
                 submittedPage = page
-                nativeRequested = false
             }
             // A provisional URL may already match on a view that has never loaded.
             if page.isLoading && page.url == address { return .started }
             let committed = page.backForwardList.currentItem?.url
             if let committed {
                 if committed == address { return .started }
-                if (page === submittedPage || nativeRequested), committed != initialURL,
+                if (submittedPage != nil || nativeRequested), committed != initialURL,
                    OpenTabs.isRestorable(committed) { return .started }
             }
-            if page !== submittedPage {
-                initialURL = committed
-                if load(address, in: page) { submittedPage = page }
+            // Safari can swap views while navigating. Follow the tab without submitting
+            // the request again once either path has accepted it.
+            guard submittedPage == nil, !nativeRequested else { continue }
+            initialURL = committed
+            if load(address, in: page) {
+                submittedPage = page
+            } else if recovering, page.window === window, selectedItem(in: window) === tab, shouldContinue() {
+                // WebKit refused the request outright. Use Safari's native navigation
+                // in this same profile tab once, without opening another window.
+                nativeRequested = SafariChrome.load(address, in: tab)
+                if !nativeRequested { return .refused }
             }
         }
         if submittedPage?.isLoading == true { return .started }
@@ -1287,14 +1288,20 @@ enum SafariTabs {
     private static func submit(_ entry: PendingPage, tracking loading: NSHashTable<WKWebView>) {
         guard let item = entry.item, let window = item.tabView?.window, isOpen(window),
               canLoadRestoredAddress(entry, in: item) else { return }
-        if entry.selected {
-            startWebPage(entry.address, in: window)
-            return
-        }
-        if let page = openingPage(in: window, tab: item) {
-            guard page.url.map(OpenTabs.isRestorable) != true else { return }
-            if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
-            else { _ = SafariChrome.load(entry.address, in: item) }
+        // Submit to the saved item before revealing the strip. A quick switch can
+        // otherwise cancel the window's startup task before it submits anything,
+        // after the selected item has already left the background queue.
+        guard let store = ProfileNetworkGuard.session?.dataStore else { return }
+        if let page = existingProfilePage(of: item, in: store) {
+            if let live = page.url, OpenTabs.isRestorable(live),
+               live != entry.address || page.isLoading || page.backForwardList.currentItem?.url == live { return }
+            if let navigation = startLoad(entry.address, in: page) {
+                loading.add(page)
+                if entry.selected {
+                    startWebPage(entry.address, in: window, restored: (item, page, navigation))
+                    return
+                }
+            } else { _ = SafariChrome.load(entry.address, in: item) }
         } else {
             _ = SafariChrome.load(entry.address, in: item)
         }
@@ -1307,12 +1314,12 @@ enum SafariTabs {
                 try? await Task.sleep(for: .milliseconds(400))
                 guard !Task.isCancelled, !isLeaving, let item, let window, item.tabView?.window === window,
                       isOpen(window), canLoadRestoredAddress(entry, in: item) else { return }
-                guard let page = openingPage(in: window, tab: item) else { continue }
+                guard let page = existingProfilePage(of: item, in: store) else { continue }
                 if page.url.map(OpenTabs.isRestorable) == true ||
                     (page.backForwardList.currentItem?.url).map(OpenTabs.isRestorable) == true { return }
                 if page.isLoading { continue }
                 if loading.allObjects.lazy.filter({ $0.isLoading }).prefix(3).count >= 3 { continue }
-                if page.load(URLRequest(url: entry.address)) != nil { loading.add(page) }
+                if startLoad(entry.address, in: page) != nil { loading.add(page) }
             }
         }
     }
