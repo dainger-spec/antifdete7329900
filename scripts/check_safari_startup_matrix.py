@@ -163,8 +163,12 @@ def main():
                 ["TABS saved upgrade fixture", "TABS PASS"] + (["held=true submittedToOriginalTab=true"] if label == "held" else []),
                 timeout=360)
         for case in ("switch", "multiple", "slow-front"):
+            # A busy runner can use the full eight-second foreground budget.
+            # Keep the response outstanding past that budget so the test can
+            # require an actual background request before the response arrives.
+            extra = ["--front-delay", "12"] if case == "slow-front" else []
             run("restore-" + case, [sys.executable, HERE / "check_tab_restore.py", debug, "--case", case,
-                "--count", "12", "--selected", "4"], timeout=360)
+                "--count", "12", "--selected", "4", *extra], timeout=360)
         for name, options in [("address", {}), ("silent-server", {"COLD_TAB_ONLY": "1", "PB_ADDRESS_BAR_STARTUP_TIMEOUT": "1"})]:
             run(name, ["bash", HERE / "address_bar_check.sh", debug, out / name, "google"],
                 ["PASS cold tab, direct", "PASS cold tab, proxied"] + (["PASS Google:"] if name == "address" else []),
