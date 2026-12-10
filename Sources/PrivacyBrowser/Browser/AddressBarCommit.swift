@@ -163,13 +163,9 @@ enum AddressBarCommit {
         let abort = NSSelectorFromString("_abortUnifiedFieldCompletion")
         let currentURL = NSSelectorFromString("_unifiedFieldURL")
         let reflect = NSSelectorFromString("setReflectedURL:")
-        func supports(_ target: NSObject, _ action: Selector, _ signature: String) -> Bool {
-            guard let method = class_getInstanceMethod(type(of: target), action),
-                  let types = method_getTypeEncoding(method) else { return false }
-            return String(cString: types).filter({ !$0.isNumber }) == signature
-        }
-        guard supports(controller, abort, "v@:"), supports(controller, currentURL, "@@:"),
-              supports(field, reflect, "v@:@") else { return false }
+        guard method(type(of: controller), abort, "v@:") != nil,
+              method(type(of: controller), currentURL, "@@:") != nil,
+              method(type(of: field), reflect, "v@:@") != nil else { return false }
         openingEdits.removeObject(forKey: window)
         if let exception = PBCatchException({
             _ = controller.perform(abort)
@@ -197,15 +193,81 @@ enum AddressBarCommit {
         return true
     }
 
+    private static func method(_ owner: AnyClass, _ selector: Selector, _ signature: String) -> Method? {
+        guard let method = class_getInstanceMethod(owner, selector), let types = method_getTypeEncoding(method),
+              String(cString: types).filter({ !$0.isNumber }) == signature else { return nil }
+        return method
+    }
+
+    private enum FieldUpdate {
+        case tab(AnyObject?, AnyObject?)
+        case selection
+    }
+
+    private static func deferOpeningUpdate(_ object: NSObject, selecting: Bool, update: FieldUpdate) -> Bool {
+        guard openingEdits.count > 0, let controller = object as? NSWindowController,
+              let window = controller.window, let edit = openingEdits.object(forKey: window),
+              let editor = edit.editor else { return false }
+        guard !selecting, let tab = edit.tab, addressBarEditor(in: window) === editor,
+              SafariTabs.selectedItem(in: window) === tab else {
+            openingEdits.removeObject(forKey: window)
+            return false
+        }
+        let matches: Bool
+        switch update {
+        case .tab(let item, let value):
+            matches = item === tab && (value as? URL) == edit.address
+        case .selection:
+            // Safari 26 supplies only the selection-change flag. Read the
+            // controller's live URL and allow the refresh if it is unknown.
+            var address: URL?
+            if let exception = PBCatchException({
+                address = controller.perform(NSSelectorFromString("_unifiedFieldURL"))?.takeUnretainedValue() as? URL
+            }) {
+                SupportSample.exception(exception)
+            }
+            matches = address == edit.address
+        }
+        guard matches else {
+            openingEdits.removeObject(forKey: window)
+            return false
+        }
+        #if DEBUG
+        preservedOpeningUpdates += 1
+        #endif
+        if !edit.deferred { SupportSample.record(.openingEditPreserved) }
+        edit.deferred = true
+        return true
+    }
+
     private static func protectOpeningEdit() {
-        let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
         guard let owner = NSClassFromString("BrowserWindowController"),
-              let refresh = class_getInstanceMethod(owner, refreshField),
-              let refreshTypes = method_getTypeEncoding(refresh),
-              String(cString: refreshTypes).filter({ !$0.isNumber }) == "v@:",
-              let method = class_getInstanceMethod(owner, update),
-              let types = method_getTypeEncoding(method),
-              String(cString: types).filter({ !$0.isNumber }) == "B@:@@B" else { return }
+              method(owner, refreshField, "v@:") != nil else { return }
+        let update = NSSelectorFromString("_updateUnifiedFieldTextNowForTab:url:isSelectingNewTab:")
+        let legacy = NSSelectorFromString("_updateUnifiedFieldTextNowIsSelectingNewTab:")
+        if let callback = method(owner, update, "B@:@@B") {
+            typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
+            let original = unsafeBitCast(method_getImplementation(callback), to: Update.self)
+            let replacement: @convention(block) (NSObject, AnyObject?, AnyObject?, Bool) -> Bool = { object, item, value, selecting in
+                if Thread.isMainThread, MainActor.assumeIsolated({
+                    deferOpeningUpdate(object, selecting: selecting, update: .tab(item, value))
+                }) { return false }
+                return original(object, update, item, value, selecting)
+            }
+            class_replaceMethod(owner, update, imp_implementationWithBlock(replacement), method_getTypeEncoding(callback))
+        } else if class_getInstanceMethod(owner, update) == nil,
+                  let callback = method(owner, legacy, "B@:B"),
+                  method(owner, NSSelectorFromString("_unifiedFieldURL"), "@@:") != nil {
+            typealias Update = @convention(c) (NSObject, Selector, Bool) -> Bool
+            let original = unsafeBitCast(method_getImplementation(callback), to: Update.self)
+            let replacement: @convention(block) (NSObject, Bool) -> Bool = { object, selecting in
+                if Thread.isMainThread, MainActor.assumeIsolated({
+                    deferOpeningUpdate(object, selecting: selecting, update: .selection)
+                }) { return false }
+                return original(object, legacy, selecting)
+            }
+            class_replaceMethod(owner, legacy, imp_implementationWithBlock(replacement), method_getTypeEncoding(callback))
+        } else { return }
         // BrowserWindow can consume Escape before NSWindow.sendEvent.
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
@@ -229,27 +291,6 @@ enum AddressBarCommit {
                 }
             }
         }
-        typealias Update = @convention(c) (NSObject, Selector, AnyObject?, AnyObject?, Bool) -> Bool
-        let original = unsafeBitCast(method_getImplementation(method), to: Update.self)
-        let replacement: @convention(block) (NSObject, AnyObject?, AnyObject?, Bool) -> Bool = { object, item, value, selecting in
-            if Thread.isMainThread, MainActor.assumeIsolated({ () -> Bool in
-                guard let controller = object as? NSWindowController, let window = controller.window,
-                      let edit = openingEdits.object(forKey: window), let editor = edit.editor else { return false }
-                guard !selecting, let tab = edit.tab, item === tab, value as? URL == edit.address,
-                      addressBarEditor(in: window) === editor, SafariTabs.selectedItem(in: window) === tab else {
-                    openingEdits.removeObject(forKey: window)
-                    return false
-                }
-                #if DEBUG
-                preservedOpeningUpdates += 1
-                #endif
-                if !edit.deferred { SupportSample.record(.openingEditPreserved) }
-                edit.deferred = true
-                return true
-            }) { return false }
-            return original(object, update, item, value, selecting)
-        }
-        class_replaceMethod(owner, update, imp_implementationWithBlock(replacement), types)
         canProtectOpeningEdit = true
     }
 
