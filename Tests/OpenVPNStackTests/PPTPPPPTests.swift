@@ -42,13 +42,23 @@ final class PPTPPPPTests: XCTestCase {
             acknowledgement[0] = 2
             peer.feed(lcp, acknowledgement)
             let login = try peer.last(pap, code: 1)
-            XCTAssertEqual(Array(login.dropFirst(6)), [4] + Array("user".utf8) + [6] + Array("secret".utf8))
+            var expectedLogin: [UInt8] = [4]
+            expectedLogin.append(contentsOf: "user".utf8)
+            expectedLogin.append(6)
+            expectedLogin.append(contentsOf: "secret".utf8)
+            XCTAssertEqual(Array(login.dropFirst(6)), expectedLogin)
             peer.feed(pap, [2, login[3], 0, 5, 0])
 
             let initial = try peer.last(ipcp, code: 1)
             let address: [UInt8] = [10, 8, 0, 2], dns: [UInt8] = [10, 8, 0, 1]
             peer.feed(ipcp, [1, 14, 0, 10, 3, 6, 10, 8, 0, 1])
-            peer.feed(ipcp, [3, initial[3], 0, 22, 3, 6] + address + [129, 6] + dns + [131, 6] + dns)
+            var configureNak: [UInt8] = [3, initial[3], 0, 22, 3, 6]
+            configureNak.append(contentsOf: address)
+            configureNak.append(contentsOf: [129, 6])
+            configureNak.append(contentsOf: dns)
+            configureNak.append(contentsOf: [131, 6])
+            configureNak.append(contentsOf: dns)
+            peer.feed(ipcp, configureNak)
             let configured = try peer.last(ipcp, code: 1)
             var configuredAck = Array(configured.dropFirst(2))
             configuredAck[0] = 2
