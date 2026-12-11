@@ -49,13 +49,13 @@ final class WebRTCRelays {
     /// client whose socket neither this process nor a guard can read is let in (the self-test's
     /// stand-in for the guard, the capture harness); never for a launch the person makes.
     func start(profile id: UUID, proxy: ProxySettings, exit: IPAddr, clientPID: pid_t,
-               factory: SOCKS5RelayFactory? = nil, admitsUnread: Bool = false) throws -> WebRTCRelay {
+               factory: SOCKS5RelayFactory? = nil, allowsSeparateExit: Bool, admitsUnread: Bool = false) throws -> WebRTCRelay {
         stop(profile: id)
         guard proxy.kind == .socks5, let port = UInt16(exactly: proxy.port) else { throw RelayError.notSOCKS5 }
         let route = TunnelRoute(id: UUID().uuidString, relayIPv4: Self.loopback, relayIPv6: IPAddr("::1")!,
                                 username: Self.randomToken(8), password: Self.randomToken(16),
                                 proxy: SOCKSProxy(host: proxy.host, port: port, username: proxy.username, password: proxy.password),
-                                exit: exit, rotatingWebRTCExit: proxy.allowsRotatingWebRTCExit ? true : nil)
+                                exit: exit, rotatingWebRTCExit: allowsSeparateExit ? true : nil)
         let log = self.log
         let queue = self.queue
         let host = try TURNUDPHost(route: route, bindTo: Self.loopback, queue: queue,

@@ -2408,16 +2408,12 @@ final class SelfTest {
                   let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return nil }
             return (object["reports"] as? [[String: Any]])?.first { $0["rtcPage"] != nil }
         }
-        // Whether the last launch kept WebRTC in the pages, connecting nowhere (`WebRTCGate.silence`).
-        var lastSilenced = false
         // One launch of the proxied profile in its own process, on the WebRTC page in `mode`.
-        func launch(mode: String, rotatingExit: Bool = false) async throws -> (report: [String: Any], refusals: [WebRTCRefusal], messages: [String], started: Bool) {
+        func launch(mode: String) async throws -> (report: [String: Any], refusals: [WebRTCRefusal], messages: [String], started: Bool) {
             let run = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
-            var proxy = socks
-            proxy.rotatingWebRTCExit = rotatingExit ? true : nil
             let profile = try repository.create(name: "WebRTC \(mode)", configuration: ProfileConfiguration(
                 startURL: URL(string: "http://127.0.0.1:\(httpPort)/pb-rtc?run=\(run)&mode=\(mode)"),
-                proxy: proxy, webRTCPolicy: .unrestricted, matchProxyLocation: false))
+                proxy: socks, webRTCPolicy: .unrestricted, matchProxyLocation: false))
             defer { try? repository.delete(profile.id) }
             let manager = ProfileManager(repository: repository)
             var messages: [String] = []
@@ -2444,7 +2440,6 @@ final class SelfTest {
                 if report.isEmpty { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             }
             let refusals = Array(manager.webRTCRefusals.values)
-            lastSilenced = manager.webRTCSilenced.contains(profile.id)
             await manager.shutDown()
             info("egress-window end \(Date().timeIntervalSince1970)")
             return (report, refusals, messages, started)
@@ -2531,35 +2526,10 @@ final class SelfTest {
         let unknown = await ProfileManager.proxyUDP(socks, userAgent: userAgent)
         check("WebRTC through the proxy, one address: UDP that leaves from the proxy's TCP exit gives the relay, held to that address",
               same.support == .supported && same.exit?.description == "203.0.113.77", "\(same.support) \(same.exit?.description ?? "no exit")")
-        check("WebRTC through the proxy, one address: UDP that leaves from another address than the proxy's TCP gives no relay",
-              elsewhere.support == .elsewhere && elsewhere.exit == nil, "\(elsewhere.support) \(elsewhere.exit?.description ?? "no exit")")
+        check("WebRTC through the proxy, one address: SOCKS5 UDP can use a different public address",
+              elsewhere.support == .elsewhere && elsewhere.exit?.description == "203.0.113.78", "\(elsewhere.support) \(elsewhere.exit?.description ?? "no exit")")
         check("WebRTC through the proxy, one address: a TCP exit that cannot be found out gives no relay",
               unknown.support == .exitUnknown && unknown.exit == nil, "\(unknown.support) \(unknown.exit?.description ?? "no exit")")
-
-        // One address, a launch: the guard standing in as for the call, a proxy whose UDP leaves from
-        // another address than its TCP leaves the profile without WebRTC, and says why.
-        ProxyExitLookup.endpoints = [URL(string: exitTrace + "?ip=203.0.113.78")!]
-        NetworkGuard.shared.selfTestStandIn = true
-        let apart: (report: [String: Any], refusals: [WebRTCRefusal], messages: [String], started: Bool)
-        do {
-            apart = try await launch(mode: "presence")
-        } catch {
-            NetworkGuard.shared.selfTestStandIn = false
-            throw error
-        }
-        NetworkGuard.shared.selfTestStandIn = false
-        ProxyExitLookup.endpoints = [URL(string: exitTrace)!]
-        info("WebRTC through the proxy, one address, a launch: \(apart.report), refusals \(apart.refusals), messages \(apart.messages)")
-        // The guard (its stand-in) holds the process: WebRTC that must not connect stays in the pages
-        // as Safari has it, and connects nowhere.
-        let apartSilenced = lastSilenced
-        check("WebRTC through the proxy, one address: a proxy whose UDP leaves from elsewhere — WebRTC present as in Safari, in the page and an about:blank frame, connecting nowhere (no candidate, the page's own policy), the process held",
-              apart.started && apartSilenced && apart.report["rtc"] as? String == "function" && apart.report["rtcFrame"] as? String == "function"
-                && apart.report["gathered"] as? Int == 0 && apart.report["offer"] as? Bool == true && apart.report["policySeen"] as? String == "all",
-              apart.report.isEmpty ? "no report from the page (started \(apart.started))" : "silenced \(apartSilenced), \(apart.report)")
-        check("WebRTC through the proxy, one address: the profile is told why, in words",
-              apart.refusals == [.proxyUDPElsewhere] && apart.messages.contains(ProfileManager.webRTCOffText(.proxyUDPElsewhere)),
-              "refusals \(apart.refusals), messages \(apart.messages)")
 
         // Exercise a fresh mobile profile against different web and UDP exits. Use Safari's actual
         // WebRTC stack so that gathering a candidate alone cannot pass for a working call.
@@ -2570,7 +2540,7 @@ final class SelfTest {
                 NetworkGuard.shared.selfTestStandIn = false
                 ProxyExitLookup.endpoints = [URL(string: exitTrace)!]
             }
-            let mobile = try await launch(mode: "call", rotatingExit: true)
+            let mobile = try await launch(mode: "call")
             let inbound = mobile.report["inbound"] as? [String: Any]
             let frames = (inbound?["framesDecoded"] as? NSNumber)?.intValue ?? 0
             check("WebRTC through the mobile proxy: a call with different TCP and UDP exits uses only the verified UDP address",
@@ -4080,7 +4050,7 @@ final class SelfTest {
             check("proxy checker, UDP: a dropped first control connection is retried on a fresh association",
                   retriedControl.support == .supported && retriedControl.exit?.description == "203.0.113.77")
             let rotated = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test",
-                                                       stunServers: ["rotating-stun.selftest.invalid:3478"])
+                                                       stunServers: ["rotating-stun.selftest.invalid:3478"], requiresMatchingExit: true)
             check("proxy checker, UDP: a third association can match the original TCP exit",
                   rotated.support == .supported && rotated.exit?.description == "203.0.113.77")
             let wholeStarted = Date()
@@ -4094,8 +4064,8 @@ final class SelfTest {
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/cdn-cgi/trace?ip=203.0.113.78")!]
             let apart = await ProxyChecker.check(withUDP)
             let mismatch = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test")
-            check("proxy checker, UDP: a persistent mismatch still prevents WebRTC",
-                  mismatch.support == .elsewhere && mismatch.exit == nil)
+            check("proxy checker, UDP: a separate verified UDP exit is allowed automatically",
+                  mismatch.support == .elsewhere && mismatch.exit?.description == "203.0.113.78")
             check("proxy checker, UDP: UDP that leaves from another address than the pages is reported separately",
                   apart.isAlive && apart.udp == .elsewhere && apart.udpLabel == .elsewhere, String(describing: apart))
             ProxyExitLookup.endpoints = [URL(string: "http://exit.selftest.invalid/pb-no-trace")!]

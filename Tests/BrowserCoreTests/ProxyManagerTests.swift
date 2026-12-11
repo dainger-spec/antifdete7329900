@@ -163,25 +163,6 @@ final class ProxyManagerTests: XCTestCase {
         XCTAssertEqual(Set(repository.follow(try XCTUnwrap(list.entry(entry.id)), previous: changed).unchanged), [a.id, b.id])
     }
 
-    func testRotatingProxyOptInFollowsExistingProfilesAndSurvivesReload() throws {
-        let repository = try ProfileRepository(vault: MasterVault.create(in: root, password: "pw", iterations: 1_000))
-        var list = ProxyList()
-        let id = try XCTUnwrap(list.add(ProxyListImport.read("socks5://gw.example:1080").proxies).added.first)
-        let original = try XCTUnwrap(list.entry(id)).proxy
-        XCTAssertNil(original.rotatingWebRTCExit)
-        let profile = try repository.create(name: "Mobile", configuration: ProfileConfiguration(proxy: original))
-        var mobile = original
-        mobile.rotatingWebRTCExit = true
-        for updated in [mobile, original] {
-            let previous = try list.update(id, label: "Mobile", proxy: updated)
-            let entry = try XCTUnwrap(list.entry(id))
-            XCTAssertEqual(repository.follow(entry, previous: previous).changed, [profile.id])
-            XCTAssertEqual(try repository.loadConfiguration(profile.id).proxy, updated)
-            let reloaded = try JSONDecoder().decode(ProxySettings.self, from: JSONEncoder().encode(entry.proxy))
-            XCTAssertEqual(reloaded.allowsRotatingWebRTCExit, updated.rotatingWebRTCExit == true)
-        }
-    }
-
     func testEditingAnEntry() throws {
         var list = ProxyList()
         let ids = list.add(ProxyListImport.read("socks5://u:p@a.example:1\nsocks5://u:p@b.example:2").proxies).added

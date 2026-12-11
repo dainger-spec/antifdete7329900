@@ -136,7 +136,7 @@ public enum WebRTCGate {
         switch udp {
         case .supported: return .relay
         case .unsupported: return .off(.proxyWithoutUDP)
-        case .elsewhere: return proxy.allowsRotatingWebRTCExit ? .relay : .off(.proxyUDPElsewhere)
+        case .elsewhere: return proxy.allowsSeparateUDPExit ? .relay : .off(.proxyUDPElsewhere)
         case .exitUnknown: return .off(.proxyExitUnknown)
         case .unknown: return .off(.proxyUDPUnknown)
         }

@@ -375,7 +375,6 @@ public struct ProxyList: Codable, Equatable, Sendable {
         if let found = kinds.first, before.localRelay == nil, !entries[index].kindKnown || !kinds.contains(before.kind) {
             result.kindFinding = entries[index].kindKnown ? .corrected(from: before.kind) : .found
             entries[index].proxy.kind = found
-            if found != .socks5 { entries[index].proxy.rotatingWebRTCExit = nil }
             if found == .socks5 { entries[index].proxy.tlsToProxy = false }
             entries[index].kindKnown = true
         }
@@ -464,7 +463,6 @@ public struct ProxyList: Codable, Equatable, Sendable {
     public static func sameConnection(_ a: ProxySettings, _ b: ProxySettings) -> Bool {
         identity(of: a) == identity(of: b) && a.kind == b.kind && a.tlsToProxy == b.tlsToProxy
             && (a.password ?? "") == (b.password ?? "") && a.openVPN == b.openVPN && a.link == b.link
-            && a.allowsRotatingWebRTCExit == b.allowsRotatingWebRTCExit
             && (a.pptpAllowsUnencrypted == true) == (b.pptpAllowsUnencrypted == true)
     }
 

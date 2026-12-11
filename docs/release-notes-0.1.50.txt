@@ -1,0 +1,5 @@
+• WebRTC now automatically uses the verified UDP route of a SOCKS5 proxy, including mobile proxies that rotate their IP or use separate addresses for browsing and calls. Existing profiles pick this up on their next launch.
+• Improved SOCKS5 connection recovery and fixed how the network extension is packaged for macOS.
+• More reliable Safari profiles. Fixed a first-launch issue that could leave a profile window blank, improved address-bar navigation, and fixed saved-tab restoration for existing profiles.
+• OpenVPN for virtual machines. Select an imported OpenVPN connection as the VM’s network exit so its traffic goes through that connection.
+• PPTP support. Add a PPTP connection for a compatible VPN server and use it as the network exit for a browser profile or virtual machine.

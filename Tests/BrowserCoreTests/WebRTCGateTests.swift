@@ -7,17 +7,16 @@ final class WebRTCGateTests: XCTestCase {
 
     /// Every combination: the relay only when each condition holds, and never otherwise.
     func testRelayOnlyWhenEveryConditionHolds() {
-        var mobile = socks
-        mobile.rotatingWebRTCExit = true
+        let vpn = ProxySettings(kind: .pptp, host: "vpn.example", port: 1723)
         for policy in WebRTCPolicy.allCases {
-            for proxy in [nil, socks, http, mobile] {
+            for proxy in [nil, socks, http, vpn] {
                 for ownProcess in [false, true] {
                     for guardState in NetworkGuardState.allCases {
                         for udp in ProxyUDPSupport.allCases {
                             let decision = WebRTCGate.decide(policy: policy, proxy: proxy, ownProcess: ownProcess,
                                                              guardState: guardState, udp: udp)
-                            let all = policy != .disabled && proxy?.kind == .socks5 && ownProcess
-                                && guardState == .ready && (udp == .supported || (proxy == mobile && udp == .elsewhere))
+                            let all = policy != .disabled && proxy?.carriesUDP == true && ownProcess
+                                && guardState == .ready && (udp == .supported || (proxy == socks && udp == .elsewhere))
                             let label = "\(policy) \(proxy?.kind.rawValue ?? "none") own \(ownProcess) \(guardState) \(udp)"
                             XCTAssertEqual(decision == .relay, all, label)
                             if proxy == nil {
@@ -54,7 +53,7 @@ final class WebRTCGateTests: XCTestCase {
         XCTAssertEqual(reason(socks, udp: .unknown), .off(.proxyUDPUnknown))
         // One address: UDP that leaves from elsewhere than the proxy's TCP, or a TCP exit that is
         // not known, is no relay.
-        XCTAssertEqual(reason(socks, udp: .elsewhere), .off(.proxyUDPElsewhere))
+        XCTAssertEqual(reason(socks, udp: .elsewhere), .relay)
         XCTAssertEqual(reason(socks, udp: .exitUnknown), .off(.proxyExitUnknown))
         XCTAssertEqual(reason(socks, own: false, udp: .elsewhere), .off(.notOwnProcess))
         XCTAssertEqual(reason(socks, guardState: .off, udp: .elsewhere), .off(.guardOff))

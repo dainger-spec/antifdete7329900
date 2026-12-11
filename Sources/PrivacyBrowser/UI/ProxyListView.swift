@@ -921,11 +921,11 @@ struct ProxyEditView: View {
     // A pending Save belongs to the exact draft the user submitted.
     private struct Draft: Equatable {
         let address, name, link: String
-        let onLaunch, rotatingWebRTCExit: Bool
+        let onLaunch: Bool
     }
 
     private var draft: Draft {
-        Draft(address: line.text, name: label, link: changeLink, onLaunch: changesOnLaunch, rotatingWebRTCExit: line.rotatingWebRTCExit)
+        Draft(address: line.text, name: label, link: changeLink, onLaunch: changesOnLaunch)
     }
 
     /// `line`: what the field starts with (the screenshots' samples); by default the entry's proxy.

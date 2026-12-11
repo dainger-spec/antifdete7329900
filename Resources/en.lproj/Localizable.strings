@@ -593,7 +593,7 @@
 "launch.webrtcOff.guardNotAnswering" = "WebRTC is off: the network guard does not answer. Start the profile again in a minute.";
 "launch.webrtcOff.guardUnproven" = "WebRTC is off: the network guard is still being checked on this Mac. The result is in Settings → WebRTC through proxies.";
 "launch.webrtcOff.proxyWithoutUDP" = "WebRTC is off: the proxy carries no UDP. It needs a SOCKS5 proxy with UDP.";
-"launch.webrtcOff.proxyUDPElsewhere" = "WebRTC is off because the proxy uses different IPs for pages and WebRTC. For a mobile SOCKS5 proxy, turn on “Mobile proxy with IP rotation” in its settings.";
+"launch.webrtcOff.proxyUDPElsewhere" = "WebRTC is off because this connection uses a different UDP exit IP.";
 "launch.webrtcOff.proxyExitUnknown" = "WebRTC is off: the proxy's exit address could not be found. Start the profile again.";
 "launch.webrtcOff.proxyUDPUnknown" = "WebRTC is off: the proxy's UDP could not be checked. Check the proxy in the Proxies section.";
 "launch.webrtcOff.notOwnProcess" = "WebRTC is off: this build runs profiles inside the app.";
@@ -1108,7 +1108,7 @@
 "proxies.udp.exitUnknown.help" = "UDP answered. The TCP exit IP could not be verified.";
 "proxies.udp.supported.help" = "UDP answered with the same exit IP as TCP.";
 "proxies.udp.unsupported.help" = "The proxy doesn't carry UDP — WebRTC won't work with it.";
-"proxies.udp.elsewhere.help" = "This proxy uses different IPs for pages and UDP. WebRTC can use this UDP address when “Mobile proxy with IP rotation” is enabled.";
+"proxies.udp.elsewhere.help" = "This proxy uses different IPs for pages and UDP. SOCKS5 profiles automatically use the verified UDP address.";
 "proxies.udp.unchecked.help" = "UDP couldn't be checked. Check the proxy again.";
 "proxies.origin.service.since" = "Given by Lumen's service on %@";
 "proxies.origin.user" = "Added by you";
@@ -1913,8 +1913,6 @@
 
 /* One proxy, one line (the profile editor, the list's Add and Edit) */
 "proxyLine.field" = "Proxy";
-"proxyLine.rotatingWebRTC" = "Mobile proxy with IP rotation";
-"proxyLine.rotatingWebRTC.detail" = "Allow WebRTC through this SOCKS5 proxy when the provider changes IPs between connections. A site may see different IPs for the page and WebRTC.";
 "proxyLine.example" = "IP:port:user:password or a link";
 "proxyLine.check" = "Check";
 "proxyLine.check.help" = "Asks the proxy itself, step by step — its name, a connection, the SOCKS5 and HTTP handshakes, the login, a tunnel — then makes a request through it to see where it exits. Nothing goes around the proxy.";

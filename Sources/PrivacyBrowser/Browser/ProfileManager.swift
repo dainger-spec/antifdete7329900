@@ -1040,10 +1040,11 @@ final class ProfileManager: ObservableObject {
         var udp = ProxyUDPSupport.unknown
         var exit: IPAddr?
         if guardState == .ready, WebRTCGate.wantsRelay(policy: policy, proxy: proxy) {
-            (udp, exit) = await Self.proxyUDP(proxy, userAgent: userAgent, preservingFor: factory)
+            (udp, exit) = await Self.proxyUDP(proxy, userAgent: userAgent, preservingFor: factory,
+                                              requiresMatchingExit: !storedProxy.allowsSeparateUDPExit)
         }
         child.support.record(.webRTCProbe(guardState: guardState, udp: udp), pid: child.processIdentifier)
-        var decision = WebRTCGate.decide(policy: policy, proxy: proxy, ownProcess: true, guardState: guardState, udp: udp)
+        var decision = WebRTCGate.decide(policy: policy, proxy: storedProxy, ownProcess: true, guardState: guardState, udp: udp)
         var relay: WebRTCRelay?
         if decision == .relay {
             let pid = child.processIdentifier
@@ -1055,6 +1056,7 @@ final class ProfileManager: ObservableObject {
                     // Its allocations only from this process's sockets; where the kernel's table
                     // cannot be read, only the self-test's stand-in for the guard lets them in.
                     relay = try WebRTCRelays.shared.start(profile: id, proxy: proxy, exit: exit, clientPID: pid, factory: factory,
+                                                          allowsSeparateExit: storedProxy.allowsSeparateUDPExit,
                                                           admitsUnread: NetworkGuard.shared.selfTestStandIn)
                 } catch {
                     log.error("The WebRTC relay of \(id.uuidString, privacy: .public) did not start: \(error.logKind, privacy: .public)")
@@ -1115,7 +1117,7 @@ final class ProfileManager: ObservableObject {
     /// A mobile proxy may use a separate public IPv4 for UDP. The relay checks each association.
     static func proxyUDP(_ proxy: ProxySettings, userAgent: String,
                          stunServers: [String] = TunnelAddressing.defaultSTUNServers,
-                         preservingFor factory: SOCKS5RelayFactory? = nil) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
+                         preservingFor factory: SOCKS5RelayFactory? = nil, requiresMatchingExit: Bool = false) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
         guard proxy.kind == .socks5 else { return (.unsupported, nil) }
         guard let port = UInt16(exactly: proxy.port), port != 0 else { return (.unknown, nil) }
         let socks = SOCKSProxy(host: proxy.host, port: port, username: proxy.username, password: proxy.password)
@@ -1135,7 +1137,7 @@ final class ProfileManager: ObservableObject {
             case let .supported(address):
                 guard let exit = await tcpLookup else { return (.exitUnknown, nil) }
                 guard address.port != 0 else { return (.unknown, nil) }
-                if proxy.allowsRotatingWebRTCExit {
+                if !requiresMatchingExit {
                     guard address.family == .v4, address.ip.isGlobalUnicast else { return (.unknown, nil) }
                     return (address.ip == exit ? .supported : .elsewhere, exit)
                 }

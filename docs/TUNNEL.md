@@ -28,7 +28,7 @@ words, with what they can do (with Automatic, an HTTP proxy is not said: nothing
 | WebRTC: STUN, TURN, media, data channels (UDP) | **the relay** on 127.0.0.1 → the profile's SOCKS5 UDP association; the page's own ICE servers are never contacted | self-test (a video call inside a capture of every packet of the runner), leak check, unit tests |
 | A peer's candidate named by a host name (FQDN, mDNS `.local`) | dropped before the engine sees it: nothing is resolved | shim tests, self-test (no packet carries the name) |
 | Anything else a held profile's process or WebKit's processes for it open | dropped by the network guard | unit tests of its rules; on a Mac: the check below |
-| WebRTC with an HTTP CONNECT proxy, a proxy without UDP, a default proxy whose UDP leaves from another address than its TCP — the guard ready | present, connecting nowhere: no ICE server, nothing gathered; the guard holds the process | shim tests, unit tests, self-test (one address: no candidate) |
+| WebRTC with an HTTP CONNECT proxy, a proxy without UDP, a VPN whose UDP leaves from another address than its TCP — the guard ready | present, connecting nowhere: no ICE server, nothing gathered; the guard holds the process | shim tests, unit tests, self-test (one address: no candidate) |
 | The same, the guard not ready | off, said why | self-test (the controls: off, not direct) |
 
 A page cannot send other UDP: WebRTC is the only UDP a web page can start.
@@ -193,13 +193,9 @@ it cannot carry UDP.
 
 **WebRTC egress policy.** The manager checks the TCP exit through the proxy using Cloudflare's
 IPv4 trace at `1.1.1.1`, `www.cloudflare.com` or `1.0.0.1`, even when the profile lists a
-site that bypasses the proxy. It checks UDP with STUN through a SOCKS5 association. By default the addresses
-must match. The launch and TURN allocation can each try up to three associations to find a
-match. Each successful TURN allocation advertises the IP and port measured on its own association.
-
-For a mobile SOCKS5 service, enable **Mobile proxy with IP rotation** in the proxy editor.
-This permits a verified public UDP IPv4 that differs from the TCP exit, including a different
-mapping on the next allocation. Sites can see both addresses. The relay still needs a known TCP
+site that bypasses the proxy. It checks UDP with STUN through a SOCKS5 association. A SOCKS5 profile automatically uses the public IPv4 and port
+measured on each verified UDP association, even when its TCP connection exits elsewhere
+or the provider rotates its IP. Sites can see both addresses. The relay still needs a known TCP
 exit, a working UDP association and a held profile process. A provider closing an association
 ends that allocation. The next allocation probes again.
 
@@ -463,8 +459,8 @@ the guard drops each of those flows, because they are counted for the held profi
 | Installed, not checked on this Mac / check failed | off | "being checked" / "the check failed", Check Again |
 | Ready, HTTP proxy | present, connecting nowhere, the process held | "an HTTP proxy cannot carry UDP" (not with Automatic) |
 | Ready, SOCKS5 without UDP / UDP unknown | present, connecting nowhere, the process held | "the proxy does not pass UDP" / "could not find out" |
-| Ready, default settings, UDP leaves from another address than TCP | present, connecting nowhere, the process held | "its proxy sends UDP out from another address than its TCP" |
-| Ready, mobile IP rotation enabled, different verified public UDP IPv4 | relay at the measured UDP IP and port | nothing |
+| Ready, VPN or share link, UDP leaves from another address than TCP | present, connecting nowhere, the process held | "its proxy sends UDP out from another address than its TCP" |
+| Ready, ordinary SOCKS5, different verified public UDP IPv4 | relay at the measured UDP IP and port | nothing |
 | Ready, the proxy's TCP exit could not be found out | present, connecting nowhere, the process held | "the address its proxy leaves from could not be found out" |
 | Ready, WebRTC Disabled | present, connecting nowhere, the process held | nothing (the person's choice) |
 | Ready, a proxy with sites that bypass it | off (holding the process would cut those sites off) | the editor says so |
@@ -488,8 +484,7 @@ the guard drops each of those flows, because they are counted for the held profi
   on a real Mac with a signed build (the checklist below).
 - **The proxy must relay UDP.** SOCKS5 without TLS, with UDP ASSOCIATE; many SOCKS5 services, and
   `ssh -D`, do not. TURN over TCP and TLS are not carried (UDP only).
-- **TCP and UDP exits** must match unless the person enables mobile IP rotation for that SOCKS5
-  proxy. A proxy that cannot reach any trace endpoint still gives no TCP exit, so WebRTC stays
+- **TCP and UDP exits** may differ for an ordinary SOCKS5 proxy. A proxy that cannot reach any trace endpoint still gives no TCP exit, so WebRTC stays
   off. The launch currently verifies IPv4.
 - **What the filter sees.** The start of every new flow of the Mac passes through it (it lets all
   but a held profile's through at once). If the extension were not running at all, macOS would let
@@ -566,8 +561,7 @@ the guard drops each of those flows, because they are counted for the held profi
   carries their names; the control: the same profile without the guard has no RTCPeerConnection
   at all (not direct WebRTC), and says why. One address: the gate's comparison against the proxy's
   UDP with its trace saying the same exit (relay, held to it), another one, none (no relay); and a
-  default launch with different exits gathers no candidates. A mobile launch with the same exits
-  carries a video call over the verified UDP address. A profile
+  SOCKS5 launch with different exits carries a video call over the verified UDP address. A profile
   without a proxy sends a STUN request on purpose, which the capture must see (the capture's own
   control).
 - `scripts/guard_probe_check.py`: the probe's request is counted for the probe (and the check

@@ -20,7 +20,6 @@ import SwiftUI
 /// profile's). Until then the type is not known, and nothing acts on a guess.
 struct ProxyLine: Equatable {
     var text: String
-    var rotatingWebRTCExit = false
     /// The last check run from the field, and the proxy it checked: it speaks for the field only
     /// while the field still names that proxy, reached the same way (`currentCheck`).
     var check: Check?
@@ -70,7 +69,6 @@ struct ProxyLine: Equatable {
     /// `proxy` as the field shows it (`ProxyListImport.line(for:)`), its type known from before.
     init(proxy: ProxySettings, kindKnown: Bool = true) {
         text = ProxyListImport.line(for: proxy, kindKnown: kindKnown)
-        rotatingWebRTCExit = proxy.allowsRotatingWebRTCExit
         if kindKnown {
             knownKind = KnownKind(identity: ProxyList.identity(of: proxy), kind: proxy.kind, tlsToProxy: proxy.tlsToProxy)
         }
@@ -97,14 +95,6 @@ struct ProxyLine: Equatable {
     }
 
     var reading: Reading {
-        let resolved = protocolReading
-        guard rotatingWebRTCExit, case .proxy(var proxy, let source) = resolved,
-              proxy.kind == .socks5, proxy.localRelay == nil else { return resolved }
-        proxy.rotatingWebRTCExit = true
-        return .proxy(proxy, source)
-    }
-
-    private var protocolReading: Reading {
         switch field {
         case .empty:
             return .empty
@@ -222,13 +212,6 @@ struct ProxyLineField: View {
                 #endif
             }
             ProxyLineReadingView(reading: line.reading)
-            if let proxy = line.proxy, proxy.kind == .socks5, proxy.localRelay == nil {
-                EditorToggle(L("proxyLine.rotatingWebRTC"), detail: L("proxyLine.rotatingWebRTC.detail"), isOn: $line.rotatingWebRTCExit)
-                    .disabled(checking)
-                    #if DEBUG
-                    .background(SettingsFlowCheck.mark(.proxyDraftRotatingExit(line.rotatingWebRTCExit)))
-                    #endif
-            }
             if checking {
                 ProxyLineCheckView(proxy: line.checkable, result: nil, checking: true)
                     #if DEBUG

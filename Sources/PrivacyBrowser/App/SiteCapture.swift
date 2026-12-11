@@ -42,7 +42,7 @@ final class SiteCapture {
             /// own trace, which answers in place of the Internet. Unset: Cloudflare's, as a launch.
             var exitTrace: String?
         }
-        struct Proxy: Decodable { var kind: String; var host: String; var port: Int; var rotatingWebRTCExit: Bool? }
+        struct Proxy: Decodable { var kind: String; var host: String; var port: Int }
         struct Page: Decodable {
             var name: String
             var url: String
@@ -114,7 +114,6 @@ final class SiteCapture {
         }
         if let proxy = profile.proxy, let kind = ProxySettings.Kind(rawValue: proxy.kind) {
             configuration.proxy = ProxySettings(kind: kind, host: proxy.host, port: proxy.port)
-            configuration.proxy?.rotatingWebRTCExit = proxy.rotatingWebRTCExit
         }
         return configuration
     }
@@ -146,7 +145,8 @@ final class SiteCapture {
                 // The page runs in this process: its sockets are counted for it. No guard reads the
                 // table for this harness, so a socket this process is not shown is let in.
                 configuration.webRTCRelay = try WebRTCRelays.shared.start(profile: summary.id, proxy: proxy, exit: exit,
-                                                                          clientPID: getpid(), factory: factory, admitsUnread: true)
+                                                                          clientPID: getpid(), factory: factory,
+                                                                          allowsSeparateExit: proxy.allowsSeparateUDPExit, admitsUnread: true)
                 print("INFO relay for \(profileSpec.name) at \(configuration.webRTCRelay?.urls.first ?? "?")")
             } else {
                 relayRefused = support.rawValue

@@ -608,10 +608,6 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     /// port — and `username`/`password` its auth-user-pass. Nil for every other proxy, and not
     /// written then: a version without it reads the settings as before.
     public var openVPN: OpenVPNSettings?
-    /// An explicit choice for a SOCKS5 service that rotates its public IP between connections.
-    public var rotatingWebRTCExit: Bool?
-    public var allowsRotatingWebRTCExit: Bool { kind == .socks5 && localRelay == nil && rotatingWebRTCExit == true }
-
     /// Set only when the user explicitly permits a PPTP connection without MPPE.
     public var pptpAllowsUnencrypted: Bool?
     /// `.xray` only: the share link as it was pasted (`ShareLink`). It holds the server's secret — a
@@ -654,6 +650,9 @@ public struct ProxySettings: Codable, Equatable, Sendable {
 
     /// Whether the protocol or its local relay can carry UDP. The launch still tests the connection.
     public var carriesUDP: Bool { kind.carriesUDP }
+
+    /// An ordinary SOCKS5 service can use separate TCP and UDP gateways or rotate them per connection.
+    public var allowsSeparateUDPExit: Bool { kind == .socks5 && localRelay == nil }
 
     /// What may be shown and logged of the proxy: "VLESS host:port" for a link — never its secret —
     /// and "host:port" for the others.
