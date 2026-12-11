@@ -136,13 +136,15 @@ final class SiteCapture {
             // leaves from the address its TCP does, held to that address.
             let endpoints = ProxyExitLookup.endpoints
             if let trace = profileSpec.exitTrace.flatMap(URL.init(string:)) { ProxyExitLookup.endpoints = [trace] }
-            let (support, exit) = await ProfileManager.proxyUDP(proxy, userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version))
+            let factory = WebRTCRelays.shared.makeFactory()
+            let (support, exit) = await ProfileManager.proxyUDP(proxy, userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version),
+                                                               preservingFor: factory)
             ProxyExitLookup.endpoints = endpoints
             if support == .supported, let exit {
                 // The page runs in this process: its sockets are counted for it. No guard reads the
                 // table for this harness, so a socket this process is not shown is let in.
                 configuration.webRTCRelay = try WebRTCRelays.shared.start(profile: summary.id, proxy: proxy, exit: exit,
-                                                                          clientPID: getpid(), admitsUnread: true)
+                                                                          clientPID: getpid(), factory: factory, admitsUnread: true)
                 print("INFO relay for \(profileSpec.name) at \(configuration.webRTCRelay?.urls.first ?? "?")")
             } else {
                 relayRefused = support.rawValue

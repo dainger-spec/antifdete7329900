@@ -4016,6 +4016,26 @@ final class SelfTest {
             let namedIP = if case let .supported(egress) = named { egress.ip.description } else { "" }
             check("proxy checker, UDP: a STUN reply carrying a SOCKS5 domain reports the mapped IP",
                   namedIP == "203.0.113.77", String(describing: named))
+            let relayQueue = DispatchQueue(label: "selftest.verified-association")
+            let factory = SOCKS5RelayFactory(queue: relayQueue)
+            let verified = await ProxyUDPCheck.run(proxy: relay, preservingFor: factory)
+            if case let .supported(egress) = verified {
+                let route = TunnelRoute(id: "verified", relayIPv4: IPAddr("127.0.0.1")!, relayIPv6: IPAddr("::1")!,
+                                        username: "", password: "", proxy: relay, exit: egress.ip)
+                let (answers, reply) = AsyncStream<SocketAddress>.makeStream()
+                let allocation = relayQueue.sync {
+                    factory.openRelay(for: route, family: .v4, onReady: { result in
+                        if case let .success(address) = result { reply.yield(address) }
+                        reply.finish()
+                    }, onReceive: { _, _ in }, onClosed: { reply.finish() })
+                }
+                var iterator = answers.makeAsyncIterator()
+                let allocated = await iterator.next()
+                relayQueue.sync { allocation.close() }
+                check("proxy checker, UDP: the first allocation uses the exact socket verified at launch", allocated == egress)
+            } else {
+                check("proxy checker, UDP: the association to reserve was established", false, String(describing: verified))
+            }
             let silent = await ProxyUDPCheck.run(proxy: relay, timeout: 1, stunServers: ["silent-stun.selftest.invalid:3478"])
             let inconclusive = if case .inconclusive = silent { true } else { false }
             check("proxy checker, UDP: a silent association leaves UDP unconfirmed", inconclusive, String(describing: silent))
@@ -4034,6 +4054,10 @@ final class SelfTest {
             check("proxy checker, UDP: the next trace restores WebRTC when the first cannot give a TCP exit",
                   recovered.support == .supported && recovered.exit?.description == "203.0.113.77")
             ProxyExitLookup.endpoints = [trace]
+            let retriedControl = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test",
+                                                              stunServers: ["close-first-stun.selftest.invalid:3478"])
+            check("proxy checker, UDP: a dropped first control connection is retried on a fresh association",
+                  retriedControl.support == .supported && retriedControl.exit?.description == "203.0.113.77")
             let rotated = await ProfileManager.proxyUDP(withUDP, userAgent: "Lumen self-test",
                                                        stunServers: ["rotating-stun.selftest.invalid:3478"])
             check("proxy checker, UDP: a third association can match the original TCP exit",

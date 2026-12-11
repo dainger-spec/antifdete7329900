@@ -4,21 +4,48 @@ import TunnelCore
 
 /// Opens one SOCKS5 UDP association per TURN allocation, on the profile's proxy.
 /// All callbacks run on `queue`, the queue the TURN server and packet router run on.
-public final class SOCKS5RelayFactory: PeerRelayFactory {
-    private let queue: DispatchQueue
+public final class SOCKS5RelayFactory: PeerRelayFactory, @unchecked Sendable {
+    let queue: DispatchQueue
     private let log: (String) -> Void
+    private var reserved: (relay: SOCKS5UDPRelay, egress: SocketAddress)?
     /// How long the proxy handshake plus the STUN probe may take before the allocation fails.
-    public var setupTimeout: TimeInterval = 12
+    private let setupTimeout: TimeInterval = 12
 
     public init(queue: DispatchQueue, log: @escaping (String) -> Void = { _ in }) {
         self.queue = queue
         self.log = log
     }
 
+    // Only this profile launch owns the factory. The queue serializes handoff,
+    // expiry and delivery, including a proxy closing the connection while idle.
+    func reserve(_ relay: SOCKS5UDPRelay, egress: SocketAddress) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        reserved?.relay.close()
+        reserved = (relay, egress)
+        queue.asyncAfter(deadline: .now() + 30) { [weak self, weak relay] in
+            guard let self, let relay, self.reserved?.relay === relay else { return }
+            self.reserved = nil
+            relay.close()
+        }
+    }
+
+    deinit {
+        if let relay = reserved?.relay { queue.async { relay.close() } }
+    }
+
     public func openRelay(for route: TunnelRoute, family: IPAddr.Family,
                           onReady: @escaping (Result<SocketAddress, Error>) -> Void,
                           onReceive: @escaping (SocketAddress, [UInt8]) -> Void,
                           onClosed: @escaping () -> Void) -> PeerRelay {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if let verified = reserved, verified.egress.family == family,
+           verified.egress.ip == route.exit, verified.relay.proxy == route.proxy {
+            reserved = nil
+            if verified.relay.takeIfReady(onReceive: onReceive, onClosed: onClosed) {
+                onReady(.success(verified.egress))
+                return verified.relay
+            }
+        }
         let relay = SOCKS5UDPRelay(proxy: route.proxy, family: family,
                                    stunServers: family == .v4 ? route.stunServers : route.stunServersIPv6,
                                    queue: queue, timeout: setupTimeout, log: log,
@@ -35,12 +62,15 @@ public final class SOCKS5RelayFactory: PeerRelayFactory {
 final class SOCKS5UDPRelay: PeerRelay {
     enum RelayError: Error, CustomStringConvertible {
         case proxy(String)
+        case invalidRelayAddress, associationClosed
         case noEgress
         case timedOut
 
         var description: String {
             switch self {
             case let .proxy(text): return "proxy: \(text)"
+            case .invalidRelayAddress: return "invalid UDP relay address or port"
+            case .associationClosed: return "the proxy closed the association"
             case .noEgress: return "no STUN answer through the proxy for this address family"
             case .timedOut: return "the proxy did not set up the association in time"
             }
@@ -49,14 +79,14 @@ final class SOCKS5UDPRelay: PeerRelay {
 
     private enum State { case connecting, probing, ready, closed }
 
-    private let proxy: SOCKSProxy
+    let proxy: SOCKSProxy
     private let family: IPAddr.Family
     private let stunServers: [String]
     private let queue: DispatchQueue
     private let timeout: TimeInterval
     private let log: (String) -> Void
     private var onReady: ((Result<SocketAddress, Error>) -> Void)?
-    private let onReceive: (SocketAddress, [UInt8]) -> Void
+    private var onReceive: (SocketAddress, [UInt8]) -> Void
     private var onClosed: (() -> Void)?
     private var state = State.connecting
     private var control: NWConnection?
@@ -105,6 +135,14 @@ final class SOCKS5UDPRelay: PeerRelay {
         }
     }
 
+    func takeIfReady(onReceive: @escaping (SocketAddress, [UInt8]) -> Void,
+                     onClosed: @escaping () -> Void) -> Bool {
+        guard state == .ready else { return false }
+        self.onReceive = onReceive
+        self.onClosed = onClosed
+        return true
+    }
+
     // MARK: PeerRelay
 
     func send(_ payload: [UInt8], to peer: SocketAddress) {
@@ -136,7 +174,7 @@ final class SOCKS5UDPRelay: PeerRelay {
                         self.associate()
                     }
                 } catch {
-                    self.fail(RelayError.proxy("\(error)"))
+                    self.fail(error)
                 }
             }
         }
@@ -145,7 +183,7 @@ final class SOCKS5UDPRelay: PeerRelay {
     private func authenticate(_ credentials: SOCKS5.Credentials) {
         let request: [UInt8]
         do { request = try SOCKS5.authenticationRequest(credentials) } catch {
-            fail(RelayError.proxy("\(error)"))
+            fail(error)
             return
         }
         writeControl(request) { [weak self] in
@@ -155,7 +193,7 @@ final class SOCKS5UDPRelay: PeerRelay {
                     try SOCKS5.parseAuthenticationReply(bytes)
                     self.associate()
                 } catch {
-                    self.fail(RelayError.proxy("\(error)"))
+                    self.fail(error)
                 }
             }
         }
@@ -184,7 +222,7 @@ final class SOCKS5UDPRelay: PeerRelay {
     private func bound(atyp: UInt8, _ rest: [UInt8]) {
         let destination: ProxyDestination
         do { destination = try SOCKS5.parseBoundAddress(atyp: atyp, rest) } catch {
-            fail(RelayError.proxy("\(error)"))
+            fail(error)
             return
         }
         let host: NWEndpoint.Host
@@ -195,7 +233,7 @@ final class SOCKS5UDPRelay: PeerRelay {
             if address.ip.isUnspecified {
                 // 0.0.0.0 / ::: "my own address" — the one the control connection reached.
                 guard case let .hostPort(proxyHost, _)? = control?.currentPath?.remoteEndpoint else {
-                    fail(RelayError.proxy("unspecified relay address and no proxy address"))
+                    fail(RelayError.invalidRelayAddress)
                     return
                 }
                 host = proxyHost
@@ -207,7 +245,7 @@ final class SOCKS5UDPRelay: PeerRelay {
             port = namePort
         }
         guard let nwPort = NWEndpoint.Port(rawValue: port), port != 0 else {
-            fail(RelayError.proxy("relay port 0"))
+            fail(RelayError.invalidRelayAddress)
             return
         }
         let udp = NWConnection(host: host, port: nwPort, using: .udp)
@@ -315,7 +353,8 @@ final class SOCKS5UDPRelay: PeerRelay {
         control?.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] data, _, isComplete, error in
             guard let self, self.state != .closed else { return }
             guard let data, data.count == count else {
-                self.fail(RelayError.proxy(error.map { "read: \($0)" } ?? (isComplete ? "closed by the proxy" : "short read")))
+                if isComplete && error == nil { self.fail(RelayError.associationClosed) }
+                else { self.fail(RelayError.proxy(error.map { "read: \($0)" } ?? "short read")) }
                 return
             }
             next([UInt8](data))
@@ -346,7 +385,7 @@ final class SOCKS5UDPRelay: PeerRelay {
     /// The control connection ended: the proxy has dropped the association.
     private func died() {
         guard state != .closed else { return }
-        fail(RelayError.proxy("control connection closed"))
+        fail(RelayError.associationClosed)
     }
 
     private static func host(_ ip: IPAddr) -> NWEndpoint.Host {

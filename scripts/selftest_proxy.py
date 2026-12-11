@@ -1376,6 +1376,7 @@ def parse_socks_udp(datagram: bytes):
 
 
 ROTATING_STUN_MISMATCHED_ASSOCIATIONS = set()
+CLOSE_FIRST_STUN_ASSOCIATION = threading.Event()
 
 
 def run_udp_association(relay: socket.socket, public_port: int, control: socket.socket) -> None:
@@ -1425,7 +1426,12 @@ def run_udp_association(relay: socket.socket, public_port: int, control: socket.
         if answer is not None:
             if host == "silent-stun.selftest.invalid":
                 continue
-            if host == "closed-stun.selftest.invalid":
+            close_first = False
+            if host == "close-first-stun.selftest.invalid":
+                with UDP_LOCK:
+                    close_first = not CLOSE_FIRST_STUN_ASSOCIATION.is_set()
+                    CLOSE_FIRST_STUN_ASSOCIATION.set()
+            if close_first or host == "closed-stun.selftest.invalid":
                 try:
                     control.shutdown(socket.SHUT_RDWR)
                 except OSError:

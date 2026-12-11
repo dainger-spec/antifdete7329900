@@ -36,6 +36,11 @@ final class WebRTCRelays {
     private let log = Logger(subsystem: "PrivacyBrowser", category: "WebRTCRelay")
     private static let loopback = IPAddr("127.0.0.1")!
 
+    func makeFactory() -> SOCKS5RelayFactory {
+        let log = self.log
+        return SOCKS5RelayFactory(queue: queue, log: { log.info("relay: \($0, privacy: .private)") })
+    }
+
     /// Starts the relay for one launch of a profile; what its pages are given as their only ICE
     /// server. One relay per profile: a second start replaces the first. `exit` is the address the
     /// proxy's TCP leaves from, found by this launch: an allocation whose association leaves from any
@@ -44,7 +49,7 @@ final class WebRTCRelays {
     /// client whose socket neither this process nor a guard can read is let in (the self-test's
     /// stand-in for the guard, the capture harness); never for a launch the person makes.
     func start(profile id: UUID, proxy: ProxySettings, exit: IPAddr, clientPID: pid_t,
-               admitsUnread: Bool = false) throws -> WebRTCRelay {
+               factory: SOCKS5RelayFactory? = nil, admitsUnread: Bool = false) throws -> WebRTCRelay {
         stop(profile: id)
         guard proxy.kind == .socks5, let port = UInt16(exactly: proxy.port) else { throw RelayError.notSOCKS5 }
         let route = TunnelRoute(id: UUID().uuidString, relayIPv4: Self.loopback, relayIPv6: IPAddr("::1")!,
@@ -54,7 +59,7 @@ final class WebRTCRelays {
         let log = self.log
         let queue = self.queue
         let host = try TURNUDPHost(route: route, bindTo: Self.loopback, queue: queue,
-                                   relays: SOCKS5RelayFactory(queue: queue, log: { log.info("relay: \($0, privacy: .private)") }),
+                                   relays: factory ?? makeFactory(),
                                    log: { log.info("turn: \($0, privacy: .private)") },
                                    admit: { client, server, answer in
                                        Self.admits(client, of: server, pid: clientPID, admitsUnread: admitsUnread) { admitted in

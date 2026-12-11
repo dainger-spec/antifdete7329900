@@ -1036,10 +1036,11 @@ final class ProfileManager: ObservableObject {
         }
         let proxy = reach
         // The proxy is asked about UDP only when nothing else rules the relay out.
+        let factory = WebRTCRelays.shared.makeFactory()
         var udp = ProxyUDPSupport.unknown
         var exit: IPAddr?
         if guardState == .ready, WebRTCGate.wantsRelay(policy: policy, proxy: proxy) {
-            (udp, exit) = await Self.proxyUDP(proxy, userAgent: userAgent)
+            (udp, exit) = await Self.proxyUDP(proxy, userAgent: userAgent, preservingFor: factory)
         }
         child.support.record(.webRTCProbe(guardState: guardState, udp: udp), pid: child.processIdentifier)
         var decision = WebRTCGate.decide(policy: policy, proxy: proxy, ownProcess: true, guardState: guardState, udp: udp)
@@ -1053,7 +1054,7 @@ final class ProfileManager: ObservableObject {
                 do {
                     // Its allocations only from this process's sockets; where the kernel's table
                     // cannot be read, only the self-test's stand-in for the guard lets them in.
-                    relay = try WebRTCRelays.shared.start(profile: id, proxy: proxy, exit: exit, clientPID: pid,
+                    relay = try WebRTCRelays.shared.start(profile: id, proxy: proxy, exit: exit, clientPID: pid, factory: factory,
                                                           admitsUnread: NetworkGuard.shared.selfTestStandIn)
                 } catch {
                     log.error("The WebRTC relay of \(id.uuidString, privacy: .public) did not start: \(error.logKind, privacy: .public)")
@@ -1116,37 +1117,31 @@ final class ProfileManager: ObservableObject {
     /// alone, for the relay to hold every allocation to it (`TunnelRoute.exit`). Internal for the
     /// self-test.
     static func proxyUDP(_ proxy: ProxySettings, userAgent: String,
-                         stunServers: [String] = TunnelAddressing.defaultSTUNServers) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
+                         stunServers: [String] = TunnelAddressing.defaultSTUNServers,
+                         preservingFor factory: SOCKS5RelayFactory? = nil) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
         guard proxy.kind == .socks5 else { return (.unsupported, nil) }
         guard let port = UInt16(exactly: proxy.port), port != 0 else { return (.unknown, nil) }
         let socks = SOCKSProxy(host: proxy.host, port: port, username: proxy.username, password: proxy.password)
-        async let outcome = ProxyUDPCheck.run(proxy: socks, stunServers: stunServers)
-        async let tcpExit = ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent)
-        let egress: SocketAddress
-        switch await outcome {
-        case .unsupported: return (.unsupported, nil)
-        case .inconclusive: return (.unknown, nil)
-        case .supported(let address): egress = address
-        }
-        guard let exit = await tcpExit else {
-            webRTCLog.notice("WebRTC: where the proxy's TCP leaves from could not be found out, so its UDP cannot be compared with it")
-            return (.exitUnknown, nil)
-        }
-        if egress.ip == exit { return (.supported, exit) }
-
-        // A proxy pool can give different exits to consecutive associations.
-        // Keep the same measured TCP exit and allow up to two bounded retries.
-        for attempt in 2...3 {
-            guard !Task.isCancelled else { break }
-            guard case let .supported(retry) = await ProxyUDPCheck.run(proxy: socks, timeout: 5, stunServers: stunServers)
-            else { break }
-            if retry.ip == exit {
-                webRTCLog.notice("WebRTC: UDP association \(attempt, privacy: .public) matched the proxy's TCP exit")
-                return (.supported, exit)
+        async let tcpLookup = ProxyExitLookup.lookUp(proxy: proxy, userAgent: userAgent)
+        var mismatch = false
+        for attempt in 1...3 {
+            guard !Task.isCancelled else { return (.unknown, nil) }
+            let outcome = await ProxyUDPCheck.run(proxy: socks, timeout: attempt == 1 ? 9 : 5,
+                                                  stunServers: stunServers, preservingFor: factory)
+            switch outcome {
+            case .unsupported:
+                return (.unsupported, nil)
+            case let .inconclusive(reason):
+                webRTCLog.notice("WebRTC: UDP check inconclusive on attempt \(attempt, privacy: .public): \(reason.rawValue, privacy: .public)")
+                // Retrying the datagram cannot recover a closed SOCKS control connection.
+                if attempt >= 2 && !mismatch { return (.unknown, nil) }
+            case let .supported(address):
+                guard let exit = await tcpLookup else { return (.exitUnknown, nil) }
+                if address.ip == exit { return (.supported, exit) }
+                mismatch = true
             }
         }
-        webRTCLog.notice("WebRTC: no UDP association matched the proxy's TCP exit (first UDP exit \(egress.ip.description, privacy: .private), TCP exit \(exit.description, privacy: .private))")
-        return (.elsewhere, nil)
+        return (mismatch ? .elsewhere : .unknown, nil)
     }
 
     // MARK: The relay of a link or an OpenVPN connection
