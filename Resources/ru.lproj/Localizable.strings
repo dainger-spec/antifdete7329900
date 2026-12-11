@@ -593,7 +593,7 @@
 "launch.webrtcOff.guardNotAnswering" = "WebRTC выключен: защита сети не отвечает. Запустите профиль снова через минуту.";
 "launch.webrtcOff.guardUnproven" = "WebRTC выключен: защита сети ещё проверяется на этом Mac. Итог — в «Настройки → WebRTC через прокси».";
 "launch.webrtcOff.proxyWithoutUDP" = "WebRTC выключен: прокси не пропускает UDP. Нужен SOCKS5-прокси с UDP.";
-"launch.webrtcOff.proxyUDPElsewhere" = "WebRTC выключен: UDP прокси выходит с другого адреса, и сайт увидел бы два адреса.";
+"launch.webrtcOff.proxyUDPElsewhere" = "WebRTC выключен, потому что у прокси разные IP для страниц и WebRTC. Если это мобильный SOCKS5, включите «Мобильный прокси с ротацией IP» в настройках прокси.";
 "launch.webrtcOff.proxyExitUnknown" = "WebRTC выключен: не удалось узнать адрес выхода прокси. Запустите профиль снова.";
 "launch.webrtcOff.proxyUDPUnknown" = "WebRTC выключен: не удалось проверить UDP прокси. Проверьте прокси в разделе «Прокси».";
 "launch.webrtcOff.notOwnProcess" = "WebRTC выключен: эта сборка запускает профили внутри приложения.";
@@ -1108,7 +1108,7 @@
 "proxies.udp.exitUnknown.help" = "Ответ по UDP получен. Проверить выходной IP для TCP не удалось.";
 "proxies.udp.supported.help" = "Ответ по UDP получен. Выходной IP совпадает с TCP.";
 "proxies.udp.unsupported.help" = "Прокси не передаёт UDP — WebRTC с ним работать не будет.";
-"proxies.udp.elsewhere.help" = "UDP выходит с другого адреса — WebRTC с этим прокси работать не будет.";
+"proxies.udp.elsewhere.help" = "У прокси разные IP для страниц и UDP. WebRTC может использовать этот UDP-адрес, если включён режим «Мобильный прокси с ротацией IP».";
 "proxies.udp.unchecked.help" = "Проверить UDP не удалось. Проверьте прокси ещё раз.";
 "proxies.origin.service.since" = "Выдан сервисом Lumen %@";
 "proxies.origin.user" = "Добавлен вами";
@@ -1913,6 +1913,8 @@
 
 /* One proxy, one line (the profile editor, the list's Add and Edit) */
 "proxyLine.field" = "Прокси";
+"proxyLine.rotatingWebRTC" = "Мобильный прокси с ротацией IP";
+"proxyLine.rotatingWebRTC.detail" = "Разрешить WebRTC через этот SOCKS5, даже если провайдер меняет IP между соединениями. Сайт может увидеть разные IP у страницы и WebRTC.";
 "proxyLine.example" = "IP:порт:логин:пароль или ссылка";
 "proxyLine.check" = "Проверить";
 "proxyLine.check.help" = "Спрашивает сам прокси по шагам — имя, соединение, рукопожатия SOCKS5 и HTTP, вход, туннель, — а затем делает запрос через него, чтобы узнать, где он выходит в сеть. Ничего не идёт в обход прокси.";

@@ -43,8 +43,8 @@ final class WebRTCRelays {
 
     /// Starts the relay for one launch of a profile; what its pages are given as their only ICE
     /// server. One relay per profile: a second start replaces the first. `exit` is the address the
-    /// proxy's TCP leaves from, found by this launch: an allocation whose association leaves from any
-    /// other gets no relayed address (`TunnelRoute.exit`). `clientPID`: the process whose pages these
+    /// proxy's TCP leaves from, found by this launch. Each allocation verifies its UDP address
+    /// against the configured proxy policy (`TunnelRoute.acceptsVerifiedEgress`). `clientPID`: the process whose pages these
     /// are — the profile's own process, the only one whose sockets may allocate. `admitsUnread`: a
     /// client whose socket neither this process nor a guard can read is let in (the self-test's
     /// stand-in for the guard, the capture harness); never for a launch the person makes.
@@ -55,7 +55,7 @@ final class WebRTCRelays {
         let route = TunnelRoute(id: UUID().uuidString, relayIPv4: Self.loopback, relayIPv6: IPAddr("::1")!,
                                 username: Self.randomToken(8), password: Self.randomToken(16),
                                 proxy: SOCKSProxy(host: proxy.host, port: port, username: proxy.username, password: proxy.password),
-                                exit: exit)
+                                exit: exit, rotatingWebRTCExit: proxy.allowsRotatingWebRTCExit ? true : nil)
         let log = self.log
         let queue = self.queue
         let host = try TURNUDPHost(route: route, bindTo: Self.loopback, queue: queue,

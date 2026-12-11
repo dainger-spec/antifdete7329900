@@ -100,8 +100,6 @@ extension SettingsFlowCheck {
                         saved.lastCheck?.exitIP == "203.0.113.21" && saved.lastCheck?.countryCode == "NL",
                         "Saved name, address or check differs")
         }
-        if reopening { return try verifySaved("Revised", port: other) }
-        try require(proxies.entries.isEmpty, "Expected a fresh list")
         NSApp.setActivationPolicy(.accessory)
         NSApp.activate(ignoringOtherApps: true)
         let original = ProxyGeoLookup.services
@@ -137,6 +135,29 @@ extension SettingsFlowCheck {
             guard let sheet = window.attachedSheet else { throw Failure(reason: "Missing proxy sheet") }
             return (window, sheet)
         }
+        if reopening {
+            try verifySaved("Revised", port: other)
+            let (adding, sheet) = try await form(nil)
+            defer { adding.close() }
+            try await type("socks5://127.0.0.1:\(good)", into: .proxyDraftAddress, in: sheet)
+            try await wait("SOCKS5 rotation setting") { find(.proxyDraftRotatingExit(false), in: sheet.contentView) != nil }
+            try click(sheet, .proxyDraftRotatingExit(false), fraction: 0.97)
+            try await wait("enable rotation") { find(.proxyDraftRotatingExit(true), in: sheet.contentView) != nil }
+            try click(sheet, .proxyDraftSave)
+            try await wait("save mobile proxy") { adding.attachedSheet == nil }
+            guard let mobile = proxies.entries.first(where: { $0.proxy.allowsRotatingWebRTCExit }) else {
+                throw Failure(reason: "The saved mobile proxy lost its rotation setting")
+            }
+            let (editing, edit) = try await form(mobile)
+            defer { editing.close() }
+            try click(edit, .proxyDraftRotatingExit(true), fraction: 0.97)
+            try await wait("disable rotation") { find(.proxyDraftRotatingExit(false), in: edit.contentView) != nil }
+            try click(edit, .proxyDraftSave)
+            try await wait("save fixed exit") { editing.attachedSheet == nil }
+            try require(proxies.list.entry(mobile.id)?.proxy.allowsRotatingWebRTCExit == false, "Fixed exit setting was lost")
+            return
+        }
+        try require(proxies.entries.isEmpty, "Expected a fresh list")
         let working = "http://127.0.0.1:\(good)"
         let refused = "http://127.0.0.1:\(bad)"
         service()

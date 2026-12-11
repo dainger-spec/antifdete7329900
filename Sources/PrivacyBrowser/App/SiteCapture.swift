@@ -34,7 +34,7 @@ final class SiteCapture {
             var proxy: Proxy?
             /// "harness": WebRTC through the app's own relay for this profile (`WebRTCRelays`: a TURN
             /// server on 127.0.0.1 that sends through the profile's SOCKS5 proxy), as a launch gives
-            /// it — only for a proxy whose UDP leaves from its TCP exit, as the gate wants; refused,
+            /// it after verifying the proxy's UDP egress under its configured policy. When refused,
             /// the profile runs without WebRTC, as a launch's would, and its results say why
             /// (`_relayRefused`). The page runs in this process, so no network guard holds it here.
             var relay: String?
@@ -42,7 +42,7 @@ final class SiteCapture {
             /// own trace, which answers in place of the Internet. Unset: Cloudflare's, as a launch.
             var exitTrace: String?
         }
-        struct Proxy: Decodable { var kind: String; var host: String; var port: Int }
+        struct Proxy: Decodable { var kind: String; var host: String; var port: Int; var rotatingWebRTCExit: Bool? }
         struct Page: Decodable {
             var name: String
             var url: String
@@ -114,6 +114,7 @@ final class SiteCapture {
         }
         if let proxy = profile.proxy, let kind = ProxySettings.Kind(rawValue: proxy.kind) {
             configuration.proxy = ProxySettings(kind: kind, host: proxy.host, port: proxy.port)
+            configuration.proxy?.rotatingWebRTCExit = proxy.rotatingWebRTCExit
         }
         return configuration
     }
@@ -132,15 +133,16 @@ final class SiteCapture {
         var relayRefused: String?
         if profileSpec.relay == "harness" {
             guard let proxy = configuration.proxy, proxy.kind == .socks5 else { throw Failure("the relay needs a SOCKS5 proxy") }
-            // As a launch decides (ProfileManager.decideWebRTC): the relay only for a proxy whose UDP
-            // leaves from the address its TCP does, held to that address.
+            // Apply the same proxy address policy as a profile launch.
             let endpoints = ProxyExitLookup.endpoints
             if let trace = profileSpec.exitTrace.flatMap(URL.init(string:)) { ProxyExitLookup.endpoints = [trace] }
             let factory = WebRTCRelays.shared.makeFactory()
             let (support, exit) = await ProfileManager.proxyUDP(proxy, userAgent: configuration.userAgent(hostSafariVersion: HostSafari.version),
                                                                preservingFor: factory)
             ProxyExitLookup.endpoints = endpoints
-            if support == .supported, let exit {
+            let decision = WebRTCGate.decide(policy: configuration.webRTCLaunchPolicy, proxy: proxy, ownProcess: true,
+                                             guardState: .ready, udp: support)
+            if decision == .relay, let exit {
                 // The page runs in this process: its sockets are counted for it. No guard reads the
                 // table for this harness, so a socket this process is not shown is let in.
                 configuration.webRTCRelay = try WebRTCRelays.shared.start(profile: summary.id, proxy: proxy, exit: exit,

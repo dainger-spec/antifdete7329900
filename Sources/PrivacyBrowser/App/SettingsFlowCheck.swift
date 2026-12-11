@@ -376,7 +376,7 @@ enum SettingsFlowCheck {
         case editorTags, saveEditor, keepCurrentTags, keepDraftTags
         case settingsSearch, clearSettingsSearch, settingMatch(String)
         case proxyDraftName, proxyDraftAddress, proxyDraftCheck, proxyDraftSave, proxyDraftCancel
-        case proxyDraftPending, proxyDraftResult(Bool), proxyDraftError
+        case proxyDraftPending, proxyDraftResult(Bool), proxyDraftError, proxyDraftRotatingExit(Bool)
         case machineProxy, proxySearch, resetProxyFilter, removeSelectedProxies
         case machineMenu, machineSave, machineStart(UUID)
         case machineTemplateName, machineTemplateSave, machineTemplateUse, machineTemplateRemove

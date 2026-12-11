@@ -21,16 +21,25 @@ public struct TunnelRoute: Codable, Equatable, Sendable {
     /// The same for an IPv6 relayed address: IPv6 literals, so the probe can only succeed when the
     /// proxy itself reaches the IPv6 Internet.
     public var stunServersIPv6: [String]
-    /// The address the proxy's TCP leaves from, as the launch found it (`ProxyExitLookup`): the one
-    /// sites see the profile's pages come from. An allocation gets a relayed address only when its
-    /// association leaves from this very address: a site shown two addresses has learned the profile
-    /// goes through a proxy (`TURNServer`). Nil, no allocation gets one.
+    /// Public TCP address found through the proxy at launch.
     public var exit: IPAddr?
+    /// Mobile SOCKS5 proxies may assign a different IPv4 address to each association.
+    public var rotatingWebRTCExit: Bool?
+
+    /// Called only with a mapping obtained from STUN over this proxy's UDP association.
+    public func acceptsVerifiedEgress(_ address: SocketAddress) -> Bool {
+        guard let exit, address.port != 0 else { return false }
+        if rotatingWebRTCExit == true {
+            return address.family == .v4 && address.ip.isGlobalUnicast
+        }
+        return address.ip == exit
+    }
 
     public init(id: String, relayIPv4: IPAddr, relayIPv6: IPAddr, port: UInt16 = TunnelAddressing.turnPort,
                 realm: String = TunnelAddressing.realm, username: String, password: String, proxy: SOCKSProxy,
                 stunServers: [String] = TunnelAddressing.defaultSTUNServers,
-                stunServersIPv6: [String] = TunnelAddressing.defaultSTUNServersIPv6, exit: IPAddr? = nil) {
+                stunServersIPv6: [String] = TunnelAddressing.defaultSTUNServersIPv6, exit: IPAddr? = nil,
+                rotatingWebRTCExit: Bool? = nil) {
         self.id = id
         self.relayIPv4 = relayIPv4
         self.relayIPv6 = relayIPv6
@@ -42,6 +51,7 @@ public struct TunnelRoute: Codable, Equatable, Sendable {
         self.stunServers = stunServers
         self.stunServersIPv6 = stunServersIPv6
         self.exit = exit
+        self.rotatingWebRTCExit = rotatingWebRTCExit
     }
 
     /// The TURN URLs a page of this profile is given (UDP only, IPv4 and IPv6).

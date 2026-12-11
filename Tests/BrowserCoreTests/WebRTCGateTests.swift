@@ -7,15 +7,17 @@ final class WebRTCGateTests: XCTestCase {
 
     /// Every combination: the relay only when each condition holds, and never otherwise.
     func testRelayOnlyWhenEveryConditionHolds() {
+        var mobile = socks
+        mobile.rotatingWebRTCExit = true
         for policy in WebRTCPolicy.allCases {
-            for proxy in [nil, socks, http] {
+            for proxy in [nil, socks, http, mobile] {
                 for ownProcess in [false, true] {
                     for guardState in NetworkGuardState.allCases {
                         for udp in ProxyUDPSupport.allCases {
                             let decision = WebRTCGate.decide(policy: policy, proxy: proxy, ownProcess: ownProcess,
                                                              guardState: guardState, udp: udp)
                             let all = policy != .disabled && proxy?.kind == .socks5 && ownProcess
-                                && guardState == .ready && udp == .supported
+                                && guardState == .ready && (udp == .supported || (proxy == mobile && udp == .elsewhere))
                             let label = "\(policy) \(proxy?.kind.rawValue ?? "none") own \(ownProcess) \(guardState) \(udp)"
                             XCTAssertEqual(decision == .relay, all, label)
                             if proxy == nil {

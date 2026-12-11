@@ -39,7 +39,7 @@ public final class SOCKS5RelayFactory: PeerRelayFactory, @unchecked Sendable {
                           onClosed: @escaping () -> Void) -> PeerRelay {
         dispatchPrecondition(condition: .onQueue(queue))
         if let verified = reserved, verified.egress.family == family,
-           verified.egress.ip == route.exit, verified.relay.proxy == route.proxy {
+           route.acceptsVerifiedEgress(verified.egress), verified.relay.proxy == route.proxy {
             reserved = nil
             if verified.relay.takeIfReady(onReceive: onReceive, onClosed: onClosed) {
                 onReady(.success(verified.egress))

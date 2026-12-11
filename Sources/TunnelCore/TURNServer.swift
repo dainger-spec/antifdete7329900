@@ -353,11 +353,7 @@ public final class TURNServer {
         case let .success(relayed) where relayed.family != allocation.family:
             log("allocation \(tuple.client): the proxy has no \(allocation.family) egress")
             fail(allocation, message: message, code: 440, reason: "Address Family not Supported")
-        case let .success(relayed) where relayed.ip != route.exit:
-            // The profile's pages come from the proxy's TCP exit: a relayed address elsewhere would
-            // show a site a second address, which tells it the profile goes through a proxy — worse
-            // than no WebRTC. A proxy that sends its UDP elsewhere, or moved since the launch's
-            // check, gets no relayed address; nor does a route whose exit is not known.
+        case let .success(relayed) where !route.acceptsVerifiedEgress(relayed):
             log("allocation \(tuple.client): the proxy's UDP leaves from \(relayed.ip), its TCP from \(route.exit.map { "\($0)" } ?? "an unknown address")")
             // Retry only while enough time remains for a fresh association.
             if route.exit != nil, allocation.relayAttempt < 3,

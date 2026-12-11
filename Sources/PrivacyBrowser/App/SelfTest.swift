@@ -2411,11 +2411,13 @@ final class SelfTest {
         // Whether the last launch kept WebRTC in the pages, connecting nowhere (`WebRTCGate.silence`).
         var lastSilenced = false
         // One launch of the proxied profile in its own process, on the WebRTC page in `mode`.
-        func launch(mode: String) async throws -> (report: [String: Any], refusals: [WebRTCRefusal], messages: [String], started: Bool) {
+        func launch(mode: String, rotatingExit: Bool = false) async throws -> (report: [String: Any], refusals: [WebRTCRefusal], messages: [String], started: Bool) {
             let run = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
+            var proxy = socks
+            proxy.rotatingWebRTCExit = rotatingExit ? true : nil
             let profile = try repository.create(name: "WebRTC \(mode)", configuration: ProfileConfiguration(
                 startURL: URL(string: "http://127.0.0.1:\(httpPort)/pb-rtc?run=\(run)&mode=\(mode)"),
-                proxy: socks, webRTCPolicy: .unrestricted, matchProxyLocation: false))
+                proxy: proxy, webRTCPolicy: .unrestricted, matchProxyLocation: false))
             defer { try? repository.delete(profile.id) }
             let manager = ProfileManager(repository: repository)
             var messages: [String] = []
@@ -2558,6 +2560,25 @@ final class SelfTest {
         check("WebRTC through the proxy, one address: the profile is told why, in words",
               apart.refusals == [.proxyUDPElsewhere] && apart.messages.contains(ProfileManager.webRTCOffText(.proxyUDPElsewhere)),
               "refusals \(apart.refusals), messages \(apart.messages)")
+
+        // Exercise a fresh mobile profile against different web and UDP exits. Use Safari's actual
+        // WebRTC stack so that gathering a candidate alone cannot pass for a working call.
+        ProxyExitLookup.endpoints = [URL(string: exitTrace + "?ip=203.0.113.78")!]
+        do {
+            NetworkGuard.shared.selfTestStandIn = true
+            defer {
+                NetworkGuard.shared.selfTestStandIn = false
+                ProxyExitLookup.endpoints = [URL(string: exitTrace)!]
+            }
+            let mobile = try await launch(mode: "call", rotatingExit: true)
+            let inbound = mobile.report["inbound"] as? [String: Any]
+            let frames = (inbound?["framesDecoded"] as? NSNumber)?.intValue ?? 0
+            check("WebRTC through the mobile proxy: a call with different TCP and UDP exits uses only the verified UDP address",
+                  mobile.started && mobile.refusals.isEmpty && mobile.report["candidateTypes"] as? [String] == ["relay"]
+                    && mobile.report["candidateAddresses"] as? [String] == ["203.0.113.77"]
+                    && mobile.report["connected"] as? Bool == true && frames >= 30,
+                  "frames \(frames), refusals \(mobile.refusals), report \(mobile.report)")
+        }
 
         // The capture's control for WebRTC's UDP: a STUN request from a profile without a proxy, on
         // purpose, outside every window, to a public STUN server (Google's, by address: no DNS).

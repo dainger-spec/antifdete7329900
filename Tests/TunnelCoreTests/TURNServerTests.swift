@@ -479,6 +479,43 @@ final class TURNServerTests: XCTestCase {
                                                    transactionID: answer.transactionID), egress)
     }
 
+    func testMobileRouteMeasuresEveryNewAssociation() throws {
+        var mobile = route()
+        mobile.rotatingWebRTCExit = true
+        server = TURNServer(route: mobile, relays: relays, now: { [unowned self] in self.clock },
+                            send: { [unowned self] payload, _, _ in self.sent.append(payload) })
+        let mappings = [SocketAddress(ip: IPAddr("203.0.113.10")!, port: 40_001),
+                        SocketAddress(ip: IPAddr("203.0.113.11")!, port: 40_002)]
+        for mapping in mappings {
+            relays.egress[mobile.id] = mapping
+            let answer = try allocate()
+            XCTAssertEqual(answer.messageClass, .success)
+            for type in [STUNMessage.Attribute.xorRelayedAddress, STUNMessage.Attribute.xorMappedAddress] {
+                XCTAssertEqual(STUNMessage.decodeXorAddress(try XCTUnwrap(answer.attribute(type)),
+                                                           transactionID: answer.transactionID), mapping)
+            }
+            let close = try exchange(turn.request(.refresh, [(STUNMessage.Attribute.lifetime, STUNMessage.uint32(0))]))
+            XCTAssertEqual(close.messageClass, .success)
+            XCTAssertEqual(server.allocationCount, 0)
+        }
+        XCTAssertEqual(relays.relays.count, 2)
+    }
+
+    func testMobileRouteStillRequiresAPublicMappingAndKnownTCPExit() throws {
+        var mobile = route()
+        mobile.rotatingWebRTCExit = true
+        for address in [SocketAddress(ip: IPAddr("192.168.1.3")!, port: 40_001),
+                        SocketAddress(ip: IPAddr("100.64.1.2")!, port: 40_001),
+                        SocketAddress(ip: egress.ip, port: 0)] {
+            let (answer, server) = try allocate(on: mobile, egress: address)
+            XCTAssertEqual(answer.messageClass, .error)
+            XCTAssertNil(answer.attribute(STUNMessage.Attribute.xorRelayedAddress))
+            XCTAssertEqual(server.allocationCount, 0)
+        }
+        mobile.exit = nil
+        XCTAssertFalse(mobile.acceptsVerifiedEgress(egress))
+    }
+
     func testLateMismatchDoesNotStartAnotherAssociation() throws {
         relays.egress = [:]
         let attributes: [(UInt16, [UInt8])] = [(STUNMessage.Attribute.requestedTransport, [17, 0, 0, 0])]

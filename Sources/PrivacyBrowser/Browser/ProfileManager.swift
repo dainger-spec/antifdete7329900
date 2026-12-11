@@ -1019,7 +1019,7 @@ final class ProfileManager: ObservableObject {
 
     /// Decides a launch's WebRTC for a profile in its own process (`WebRTCGate`), and says the
     /// decision to the process. The relay only when the network guard holds that process to its
-    /// proxy and the proxy relays UDP from the address its TCP leaves from. Anything else is WebRTC
+    /// proxy and its verified UDP egress meets that proxy's address policy. Anything else is WebRTC
     /// that must not connect: kept in the pages, connecting nowhere, once the guard holds the process
     /// to its proxy (`WebRTCGate.silence`), and otherwise off in the engine — said once, where there
     /// is something to say (`WebRTCGate.tells`).
@@ -1111,11 +1111,8 @@ final class ProfileManager: ObservableObject {
         }
     }
 
-    /// Whether `proxy` relays UDP, asked the way the relay will use it (`ProxyUDPCheck`), and from
-    /// where: its UDP must leave from the address its TCP leaves from (`ProxyExitLookup`, asked at the
-    /// same time), the one sites see the pages come from. That address comes back with `.supported`
-    /// alone, for the relay to hold every allocation to it (`TunnelRoute.exit`). Internal for the
-    /// self-test.
+    /// Checks UDP over a SOCKS5 association and looks up TCP egress through the same proxy.
+    /// A mobile proxy may use a separate public IPv4 for UDP. The relay checks each association.
     static func proxyUDP(_ proxy: ProxySettings, userAgent: String,
                          stunServers: [String] = TunnelAddressing.defaultSTUNServers,
                          preservingFor factory: SOCKS5RelayFactory? = nil) async -> (support: ProxyUDPSupport, exit: IPAddr?) {
@@ -1137,6 +1134,11 @@ final class ProfileManager: ObservableObject {
                 if attempt >= 2 && !mismatch { return (.unknown, nil) }
             case let .supported(address):
                 guard let exit = await tcpLookup else { return (.exitUnknown, nil) }
+                guard address.port != 0 else { return (.unknown, nil) }
+                if proxy.allowsRotatingWebRTCExit {
+                    guard address.family == .v4, address.ip.isGlobalUnicast else { return (.unknown, nil) }
+                    return (address.ip == exit ? .supported : .elsewhere, exit)
+                }
                 if address.ip == exit { return (.supported, exit) }
                 mismatch = true
             }
