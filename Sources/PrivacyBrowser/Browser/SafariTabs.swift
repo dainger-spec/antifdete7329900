@@ -419,14 +419,21 @@ enum SafariTabs {
                 // replace a vanished tab when the controller itself stays empty.
                 // The only submitted request we can recreate is our built-in
                 // search home, including a single saved tab at exactly that URL.
-                if requestedReplacement && display.interacted && !acceptedRequest { return }
-                if selected == nil, !sawCommit, !requestedReplacement, !display.interacted,
+                // A click prevents automatic reconstruction, but is also how a
+                // person focuses a window. Offer a choice if the strip stays
+                // empty. Editing the address cancels this opening entirely.
+                if selected == nil, !sawCommit,
                    let strip = repairableEmptyStrip(in: window),
-                   !acceptedRequest || (submittedHome?.detached(from: strip) == true
-                       && !display.transportRetryPending && !display.didRetryTransport) {
+                   (display.interacted && !display.cancelled) || (!display.interacted && !requestedReplacement && (!acceptedRequest ||
+                       (submittedHome?.detached(from: strip) == true
+                        && !display.transportRetryPending && !display.didRetryTransport))) {
                     let now = ContinuousClock.now
                     if let emptySince, emptySince.strip == ObjectIdentifier(strip) {
                         if now - emptySince.time >= .seconds(1) {
+                            if display.interacted {
+                                SafariPageRetry.offer(address, in: window)
+                                return
+                            }
                             requestedReplacement = true
                             if acceptedRequest {
                                 SupportSample.record(.defaultHomeLost(window: number))
@@ -462,6 +469,13 @@ enum SafariTabs {
                     continue
                 }
                 emptySince = nil
+                if requestedReplacement && display.interacted && !acceptedRequest {
+                    if let selected, let page = openingPage(in: window, tab: selected),
+                       page.window === window, !page.isLoading, page.backForwardList.currentItem == nil {
+                        SafariPageRetry.offer(address, in: window)
+                    }
+                    return
+                }
                 if requestedReplacement && selected == nil {
                     try? await Task.sleep(for: .milliseconds(200))
                     continue
@@ -553,6 +567,11 @@ enum SafariTabs {
             }
             guard let window, openings.object(forKey: window) === display,
                   !Task.isCancelled, !isLeaving else { return }
+            if !sawCommit, !display.cancelled, selectedItem(in: window) == nil,
+               repairableEmptyStrip(in: window) != nil {
+                SafariPageRetry.offer(address, in: window)
+                return
+            }
             if acceptedRequest {
                 guard !display.cancelled, !sawCommit,
                       selectedItem(in: window).map(ObjectIdentifier.init) == target else { return }
@@ -767,8 +786,8 @@ enum SafariTabs {
                 }
                 return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
                     resolve(document.body ? location.href : null))));
-                """, arguments: [:], in: nil, in: .defaultClient) { [weak window, weak page, weak tab, weak item] result in
-                guard ContinuousClock.now < until, !SafariTabs.isLeaving, let window, let page, let tab, let item,
+                """, arguments: [:], in: nil, in: .defaultClient) { [weak window, weak page, weak tab] result in
+                guard ContinuousClock.now < until, !SafariTabs.isLeaving, let window, let page, let tab,
                       SafariTabs.openingAddress(in: window) == nil, SafariTabs.selectedItem(in: window) === tab,
                       SafariChromeHost.frontPage(in: window) === page, page.backForwardList.currentItem === item,
                       let address = try? result.get() as? String,

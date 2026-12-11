@@ -94,6 +94,8 @@ def exercise(app, mode):
         require(proc.returncode == 0 and proc.stdout.count("PASS Google rendered automatically") == 2,
                 f"{mode} failed to render twice")
         require(proc.stdout.count("LOSS removed count=0 selected=0 exception=0") == 2, "loss was not exercised twice")
+        if mode == "focus":
+            require(proc.stdout.count("LOSS explicit retry in empty window") == 2, "missing retry after focus")
         runs = {inspect(root / f"startup-{n}.zip", mode) for n in (1, 2)}
         require(len(runs) == 2, "missing relaunch")
         print(f"PASS {mode}, two launches with one rendered profile tab in the original Safari window", flush=True)
@@ -105,5 +107,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pb-empty-source-") as source:
         app = args.built_fixture.resolve() if args.built_fixture else build(Path(source))
-        for case in ("submitted", "custom", "before", "observed", "typed"):
+        for case in ("submitted", "custom", "before", "observed", "typed", "focus"):
             exercise(app, case)

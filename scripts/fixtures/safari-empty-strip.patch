@@ -26,7 +26,7 @@
          if vaultRoot.lastPathComponent.hasPrefix("pb-address-bar-") || parent["LUMEN_WATCH_FIRST_TABS"] == "1" {
 --- a/Sources/PrivacyBrowser/Browser/SafariTabs.swift
 +++ b/Sources/PrivacyBrowser/Browser/SafariTabs.swift
-@@ -316,8 +316,27 @@
+@@ -316,8 +316,43 @@
      }
 
 +    // This patch is applied only to a temporary test build. Drop the
@@ -34,14 +34,30 @@
 +    private static var removedOnce = false
 +    private static func removeForTest(_ point: String, _ window: NSWindow) {
 +        let mode = ProcessInfo.processInfo.environment["LUMEN_TEST_LOSS"]
-+        guard !removedOnce, (mode == "typed" ? "observed" : mode == "custom" ? "submitted" : mode) == point,
++        guard !removedOnce, (mode == "typed" || mode == "focus" ? "observed" : mode == "custom" ? "submitted" : mode) == point,
 +              let controller = window.windowController,
 +              let strip = object(controller, "tabViewController") as? NSTabViewController,
 +              strip.tabViewItems.count == 1 else { return }
 +        removedOnce = true
 +        // Model interaction before the automatic repair. The actual typing
 +        // and Return follow through the normal address field in this window.
-+        if mode == "typed" { noteWindowInteraction(in: window) }
++        if mode == "typed" || mode == "focus" { noteWindowInteraction(in: window) }
++        if mode == "focus" {
++            Task { @MainActor in
++                func retry(_ view: NSView) -> NSButton? {
++                    if let button = view as? NSButton, button.identifier?.rawValue == "LumenRetryPage" { return button }
++                    return view.subviews.lazy.compactMap { retry($0) }.first
++                }
++                for _ in 0..<150 {
++                    try? await Task.sleep(for: .milliseconds(100))
++                    guard let button = window.contentView.flatMap(retry), button.window === window,
++                          strip.tabViewItems.isEmpty, button.isEnabled, !button.isHiddenOrHasHiddenAncestor else { continue }
++                    NSLog("LOSS explicit retry in empty window")
++                    button.performClick(nil)
++                    return
++                }
++            }
++        }
 +        let error = PBCatchException { strip.tabViewItems = [] }
 +        NSLog("LOSS removed count=%d selected=%d exception=%d", strip.tabViewItems.count,
 +              selectedItem(in: window) == nil ? 0 : 1, error == nil ? 0 : 1)
