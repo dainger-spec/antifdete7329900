@@ -1764,6 +1764,9 @@
 "profile.inspector.help" = "Добавляет меню «Разработка» для открытых вкладок до закрытия профиля.";
 "profile.inspector.menu" = "Разработка";
 "profile.inspector.open" = "Открыть веб-инспектор вкладки";
+"safari.page.failed" = "Не удалось загрузить страницу.";
+"safari.page.retry" = "Повторить";
+"safari.page.stillUnavailable" = "Вкладка пока недоступна. Повторите попытку или откройте профиль заново.";
 "safari.unavailable.title" = "Не удалось выполнить действие в Safari";
 "safari.unavailable.item" = "Не удалось выполнить команду «%@». Вы можете продолжить работу в профиле.";
 "safari.unavailable.action" = "Вы можете продолжить работу в профиле.";

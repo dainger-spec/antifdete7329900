@@ -1764,6 +1764,9 @@
 "profile.inspector.help" = "Adds a Develop menu for open tabs until this profile closes.";
 "profile.inspector.menu" = "Develop";
 "profile.inspector.open" = "Open Web Inspector for Tab";
+"safari.page.failed" = "The page couldn’t load.";
+"safari.page.retry" = "Try Again";
+"safari.page.stillUnavailable" = "This tab isn’t ready. Try again or reopen the profile.";
 "safari.unavailable.title" = "Safari could not complete this action";
 "safari.unavailable.item" = "The “%@” command could not finish. You can continue using this profile.";
 "safari.unavailable.action" = "You can continue using this profile.";

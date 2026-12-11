@@ -125,7 +125,7 @@ expected = {"lumen-cold-address": 2, "lumen-restore-window": 2, "lumen-restore-t
             "lumen-pending-image": 2, "lumen-delayed-start": 2, "lumen-replaced-empty-tab": 2,
             "lumen-replaced-startup-tab": 2, "lumen-replaced-busy-strip": 2,
             "lumen-recovery-window": 2, "lumen-refused-window": 2,
-            "lumen-missing-navigation": 2,
+            "lumen-missing-navigation": 2, "lumen-retry-start": 2,
             "lumen-edited-start": 0, "lumen-abandoned-address": 0}
 for path, count in expected.items():
     if counts["/" + path] != count:
