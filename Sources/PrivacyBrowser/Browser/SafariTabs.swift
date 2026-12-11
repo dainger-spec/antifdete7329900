@@ -299,9 +299,9 @@ enum SafariTabs {
             }
             if Thread.isMainThread, let window = page.window, let opening = openings.object(forKey: window) {
                 log.notice("Startup navigation failure code=\(error.code) matched=\(opening.matches(navigation, on: page))")
-                if let navigation { opening.recordFailure(of: navigation, on: page, error: error) }
+                opening.recordFailure(of: navigation, on: page, error: error)
             }
-            if Thread.isMainThread, let navigation {
+            if Thread.isMainThread {
                 SafariPageRetry.failed(navigation, on: page, error: error)
             }
             original?(delegate, selector, page, navigation, error)
@@ -676,8 +676,16 @@ enum SafariTabs {
             page === requestPage && navigation != nil && candidate === navigation
         }
 
-        func recordFailure(of failed: WKNavigation, on page: WKWebView, error: NSError) {
-            guard matches(failed, on: page), retryAfter == nil, error.domain == NSURLErrorDomain else { return }
+        func recordFailure(of failed: WKNavigation?, on page: WKWebView, error: NSError) {
+            guard requestPage === page, retryAfter == nil, error.domain == NSURLErrorDomain else { return }
+            // A WebKit process swap can replace the navigation object. An
+            // exact failing URL can justify a manual action, never a replay.
+            guard matches(failed, on: page) else {
+                if didRetryTransport && !interacted && SafariPageRetry.isFailure(error, of: address) {
+                    exhausted = true
+                }
+                return
+            }
             switch error.code {
             case NSURLErrorCancelled:
                 cancelled = true

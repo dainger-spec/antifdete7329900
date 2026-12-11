@@ -14,6 +14,7 @@ final class SafariPageRetry: NSVisualEffectView {
     /// Manual retries and slow requests can finish after the startup cover is
     /// gone. Keep no web view, tab, or navigation alive on their behalf.
     private final class Pending {
+        let started = ContinuousClock.now
         weak var navigation: WKNavigation?
         weak var page: WKWebView?
         weak var tab: NSObject?
@@ -34,13 +35,29 @@ final class SafariPageRetry: NSVisualEffectView {
         pending.setObject(Pending(navigation, page, tab, address), forKey: window)
     }
 
-    static func failed(_ navigation: WKNavigation, on page: WKWebView, error: NSError) {
+    static func isFailure(_ error: NSError, of address: URL) -> Bool {
+        guard isNetworkFailure(error) else { return false }
+        if let failed = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL {
+            return failed == address
+        }
+        return error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String == address.absoluteString
+    }
+
+    private static func isNetworkFailure(_ error: NSError) -> Bool {
+        error.domain == NSURLErrorDomain &&
+            [NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost, NSURLErrorTimedOut,
+             NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(error.code)
+    }
+
+    static func failed(_ navigation: WKNavigation?, on page: WKWebView, error: NSError) {
         guard let window = page.window, let request = pending.object(forKey: window),
-              request.navigation === navigation, request.page === page else { return }
-        guard error.domain == NSURLErrorDomain,
-              [NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost, NSURLErrorTimedOut,
-               NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(error.code)
-        else { pending.removeObject(forKey: window); return }
+              request.page === page else { return }
+        let swapped = ContinuousClock.now - request.started < .seconds(65) && isFailure(error, of: request.address)
+        guard (navigation != nil && request.navigation === navigation) || swapped else { return }
+        guard isNetworkFailure(error) else {
+            pending.removeObject(forKey: window)
+            return
+        }
         // Let Safari finish processing the failure before inspecting the page.
         Task { @MainActor [weak window] in
             for _ in 0..<50 {

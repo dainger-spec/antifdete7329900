@@ -136,7 +136,9 @@ enum AddressBarTyping {
             return nil
         }
         guard let outageRecovery = await waitForRetry() else {
-            return (false, "continued outage left no recovery action")
+            let active = SafariTabs.openingAddress(in: offlineWindow) != nil
+            let loading = SafariChromeHost.frontPage(in: offlineWindow)?.isLoading == true
+            return (false, "continued outage left no recovery action (opening=\(active), loading=\(loading))")
         }
         try? await Task.sleep(for: .seconds(2))
         guard SafariTabs.startupTransportRetries == retriesBeforeOutage + 1 else {
