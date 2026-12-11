@@ -268,6 +268,11 @@ APP_VERSION="$VERSION" APP_BUILD="$BUILD" SANDBOX="$SANDBOX" APP_DIR="$OUT/app" 
   ACCOUNT_SERVER_URL="$ACCOUNT_SERVER_URL" ACCOUNT_SITE_URL="$ACCOUNT_SITE_URL" ENTITLEMENT_PUBLIC_KEYS="$ENTITLEMENT_PUBLIC_KEYS" \
   scripts/build-app.sh
 APP="$OUT/app/Lumen.app"
+# macOS installs system extensions under root ownership. A release built with
+# umask 077 would leave their metadata unreadable to System Settings.
+# Normalize only the distributable bundle, leaving the signing workspace private.
+find "$APP" -type d -exec chmod go=rx {} +
+find "$APP" -type f ! -name embedded.provisionprofile -exec chmod go=rX {} +
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]] \
   || { echo "error: the app's CFBundleVersion is not $BUILD" >&2; exit 1; }
 # The signature a release needs, read back from the app: the hardened runtime (notarization requires
@@ -483,6 +488,22 @@ rm -rf "$CHECK_DIR"
 # 3. The zip the app downloads, and its release, signed.
 ZIP_NAME="Lumen-$VERSION.zip"
 ditto -c -k --keepParent "$APP" "$OUT/$ZIP_NAME"
+python3 - "$OUT/$ZIP_NAME" <<'CHECK_ARCHIVE_MODES'
+import sys
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as archive:
+    for entry in archive.infolist():
+        if not entry.filename.startswith("Lumen.app/"):
+            continue
+        name = entry.filename.rsplit("/", 1)[-1]
+        if name == "embedded.provisionprofile" or name.startswith("._"):
+            continue
+        mode = entry.external_attr >> 16
+        required = 0o005 if entry.is_dir() or mode & 0o100 else 0o004
+        if mode & required != required:
+            sys.exit(f"error: {entry.filename} is inaccessible to other users after install ({mode:o})")
+CHECK_ARCHIVE_MODES
 NOTES="$OUT/notes.txt"
 if [[ -n "${NOTES_FILE:-}" ]]; then cp "$NOTES_FILE" "$NOTES"; else : > "$NOTES"; fi
 MINIMUM_SYSTEM="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
