@@ -20,7 +20,9 @@ every visit, and the files that came, went or changed from one step to the next.
   visits as were made (the data is gone, or older than its last visit), or a profile did not start or
   the site did not report;
 - a profile's saved logins or bookmarks are not as made, its history has fewer visits than at the
-  step before (or than made), or lacks a visit of the site made in it, its synced cookies fewer than at the step before, its settings changed;
+  step before (or than made), or lacks a visit of the site made in it, the cookie set by
+  the fixture disappears from the saved jar, or its settings changed;
+- a closed profile's saved cookie jar changes during account transitions or idle restarts;
 - a file holding the data (history.bin, passwords.bin, bookmarks.bin, and cookies.bin and the
   sealed archives once made) is gone, or the site's data, once in WebKit's sealed store, is no longer there;
 - the list of profiles changed;
@@ -131,7 +133,7 @@ def main():
                "webdata-site", "safarihome-bytes", "safarihome-site", "webkit-store-outside-the-vault")
     report.append("| step | profile | " + " | ".join(columns) + " |")
     report.append("|---|---|" + "---|" * len(columns))
-    first_settings, before, site_sealed, first_listed = {}, {}, {}, None
+    first_settings, previous_history, site_sealed, first_listed = {}, {}, {}, None
     for step, counts, _, listed in steps:
         if listed is not None:
             first_listed = first_listed or listed
@@ -146,17 +148,22 @@ def main():
             for key, wanted in (("logins", LOGINS), ("bookmarks", BOOKMARKS)):
                 if c.get(key) != str(wanted):
                     failures.append(f"step «{step}», {profile}: {key} {c.get(key, 'not read')}, made {wanted}")
-            for key, floor in (("history", VISITS), ("cookies", 0)):
-                value = int(c[key]) if c.get(key, "").isdigit() else None
-                earlier = before.get((profile, key), floor)
-                if value is None:
-                    failures.append(f"step «{step}», {profile}: {key} not read")
-                elif value < earlier:
-                    failures.append(f"step «{step}», {profile}: {key} {value}, {earlier} at the step before")
-                else:
-                    before[(profile, key)] = value
+            history = int(c["history"]) if c.get("history", "").isdigit() else None
+            earlier = previous_history.get(profile, VISITS)
+            if history is None:
+                failures.append(f"step «{step}», {profile}: history not read")
+            elif history < earlier:
+                failures.append(f"step «{step}», {profile}: history {history}, {earlier} at the step before")
+            else:
+                previous_history[profile] = history
+            if not c.get("cookies", "").isdigit():
+                failures.append(f"step «{step}», {profile}: cookies not read")
             # Every visit of the site is in the profile's history (one address per visit).
             made = int(c.get("visits-made", "0")) if c.get("visits-made", "0").isdigit() else 0
+            # Third-party cookies can expire while a profile is browsing.
+            # The fixture keeps its own persistent and session cookies across visits.
+            if made and c.get("cookies-site") != "yes":
+                failures.append(f"step «{step}», {profile}: the fixture cookie is missing from the saved jar")
             site_history = int(c["history-site"]) if c.get("history-site", "").isdigit() else None
             if site_history is None:
                 failures.append(f"step «{step}», {profile}: the site's visits in its history not read")
@@ -196,8 +203,8 @@ def main():
 
     report.append("")
     report.append("Files, step by step (what came, went or changed since the step before):")
-    previous, sealed_seen = {}, {}
-    for step, _, files, _ in steps:
+    previous, previous_visits, sealed_seen = {}, {}, {}
+    for step, counts, files, _ in steps:
         report.append(f"- {step}:")
         for profile in profiles:
             now = files.get(profile, {})
@@ -215,6 +222,11 @@ def main():
                 if changed: said.append("changed " + ", ".join(f"{p} {earlier[p][0]}→{now[p][0]} B" if earlier[p][0] != now[p][0]
                                                        else f"{p} {now[p][0]} B, its hash {earlier[p][1]}→{now[p][1]}" for p in changed))
                 report.append(f"  - {profile}: " + ("; ".join(said) if said else "the same files, byte for byte"))
+            made = counts.get(profile, {}).get("visits-made")
+            if (made is not None and made == previous_visits.get(profile)
+                    and earlier is not None and now.get("cookies.bin") != earlier.get("cookies.bin")):
+                failures.append(f"step «{step}», {profile}: the saved cookie jar changed without a site visit")
+            previous_visits[profile] = made
             names = {path.split("/")[-1] for path in now}
             for name in KEPT:
                 if name not in names:
