@@ -483,7 +483,9 @@ enum SafariTabs {
                         // Do not treat that as a successful render of the request.
                         if !page.isLoading {
                             SupportSample.record(.loadStopped(window: number))
-                            if !display.interacted { SafariPageRetry.offer(address, in: window) }
+                            // A focus click is not a request to abandon the page.
+                            // Edits cancel this opening; a different commit supersedes it.
+                            if display.canOfferRetry(on: page) { SafariPageRetry.offer(address, in: window) }
                             return
                         }
                     } else if display.transportRetryPending {
@@ -535,7 +537,7 @@ enum SafariTabs {
                         acceptedRequest = true
                     } else if acceptedRequest, ContinuousClock.now >= attachmentDeadline {
                         SupportSample.record(.loadStopped(window: number))
-                        if !display.interacted && !display.cancelled {
+                        if display.canOfferRetry(on: page) {
                             SafariPageRetry.offer(address, in: window)
                         }
                         return
@@ -552,11 +554,15 @@ enum SafariTabs {
             guard let window, openings.object(forKey: window) === display,
                   !Task.isCancelled, !isLeaving else { return }
             if acceptedRequest {
-                guard !display.interacted, !display.cancelled, !sawCommit,
+                guard !display.cancelled, !sawCommit,
                       selectedItem(in: window).map(ObjectIdentifier.init) == target else { return }
-                if let page = SafariChromeHost.frontPage(in: window), page.isLoading {
-                    display.watchLateFailure(in: window, page: page)
-                } else {
+                if let page = SafariChromeHost.frontPage(in: window) {
+                    if page.isLoading {
+                        display.watchLateFailure(in: window, page: page)
+                    } else if display.canOfferRetry(on: page) {
+                        SafariPageRetry.offer(address, in: window)
+                    }
+                } else if !display.interacted {
                     SafariPageRetry.offer(address, in: window)
                 }
                 return
@@ -642,6 +648,13 @@ enum SafariTabs {
         private(set) var didRetryTransport = false
         private(set) var cancelled = false
         private var exhausted = false
+        private var previousItem: WKBackForwardListItem?
+
+        func canOfferRetry(on page: WKWebView) -> Bool {
+            guard !cancelled else { return false }
+            if requestPage !== page { return !interacted && page.backForwardList.currentItem == nil }
+            return SafariPageRetry.stillRelevant(address, on: page, previous: previousItem)
+        }
 
         func transportFailed(on page: WKWebView) -> Bool {
             exhausted && requestPage === page
@@ -664,6 +677,7 @@ enum SafariTabs {
             exhausted = false
             self.navigation = navigation
             requestPage = page
+            previousItem = page.backForwardList.currentItem
         }
 
         func forgetDetachedLoad() {
@@ -681,7 +695,7 @@ enum SafariTabs {
             // A WebKit process swap can replace the navigation object. An
             // exact failing URL can justify a manual action, never a replay.
             guard matches(failed, on: page) else {
-                if didRetryTransport && !interacted && SafariPageRetry.isFailure(error, of: address) {
+                if navigation != nil && !cancelled && SafariPageRetry.isFailure(error, of: address) {
                     exhausted = true
                 }
                 return

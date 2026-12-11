@@ -123,6 +123,8 @@ enum AddressBarTyping {
             return (false, "no Safari window for the continued startup outage")
         }
         stayingOffline.showWindow(nil)
+        // Focusing the window must not suppress a manual recovery action.
+        SafariTabs.noteWindowInteraction(in: offlineWindow)
         for _ in 0..<40 {
             if SafariTabs.startupTransportRetries > retriesBeforeOutage { break }
             try? await Task.sleep(for: .milliseconds(100))
@@ -148,6 +150,23 @@ enum AddressBarTyping {
         guard let nextRetry = await waitForRetry(), nextRetry !== outageRecovery,
               SafariTabs.startupTransportRetries == retriesBeforeOutage + 1 else {
             return (false, "a second outage lost the retry button or repeated the automatic request")
+        }
+        // A late failure cannot attach a stale action to a different page
+        // opened via e.g. a bookmark, bypassing address-bar handling.
+        let successor = base.appendingPathComponent("lumen-retry-successor")
+        guard let offlinePage = SafariChromeHost.frontPage(in: offlineWindow) else {
+            return (false, "no page for the superseded failure")
+        }
+        nextRetry.performClick(nil)
+        let lost = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost,
+                           userInfo: [NSURLErrorFailingURLErrorKey: unavailable])
+        SafariPageRetry.failed(nil, on: offlinePage, error: lost)
+        guard offlinePage.load(URLRequest(url: successor)) != nil, await rendered(successor, in: offlineWindow) else {
+            return (false, "a new page did not supersede the failed request")
+        }
+        try? await Task.sleep(for: .milliseconds(600))
+        guard retryButton(in: offlineWindow) == nil else {
+            return (false, "obsolete retry offered on a different document")
         }
         offlineWindow.close()
 

@@ -19,12 +19,14 @@ final class SafariPageRetry: NSVisualEffectView {
         weak var page: WKWebView?
         weak var tab: NSObject?
         let address: URL
+        let previousItem: WKBackForwardListItem?
 
         init(_ navigation: WKNavigation, _ page: WKWebView, _ tab: NSObject, _ address: URL) {
             self.navigation = navigation
             self.page = page
             self.tab = tab
             self.address = address
+            previousItem = page.backForwardList.currentItem
         }
     }
 
@@ -41,6 +43,13 @@ final class SafariPageRetry: NSVisualEffectView {
             return failed == address
         }
         return error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String == address.absoluteString
+    }
+
+    // Safari can keep the previous document or commit its own error page.
+    // A different commit (e.g. Back or a bookmark) supersedes the action.
+    static func stillRelevant(_ address: URL, on page: WKWebView, previous: WKBackForwardListItem?) -> Bool {
+        guard let current = page.backForwardList.currentItem else { return previous == nil }
+        return current === previous || current.url == address || current.initialURL == address
     }
 
     private static func isNetworkFailure(_ error: NSError) -> Bool {
@@ -66,6 +75,10 @@ final class SafariPageRetry: NSVisualEffectView {
                       SafariTabs.selectedItem(in: window) === tab, let page = request.page,
                       page.window === window, !SafariTabs.isLeaving else { return }
                 if !page.isLoading {
+                    guard stillRelevant(request.address, on: page, previous: request.previousItem) else {
+                        pending.removeObject(forKey: window)
+                        return
+                    }
                     offer(request.address, in: window)
                     return
                 }
