@@ -1,0 +1,4 @@
+• Improved OpenVPN reliability in virtual machines. UDP connections now recover more reliably after network interruptions, and an unreachable IPv6 server no longer blocks other available servers.
+• Fixed PPTP connection checks. Changing the server or sign-in details now cancels the previous check so you only see results for the current settings.
+• Fixed bugs affecting IPv6 DNS and Safari profile startup.
+• Strengthened VPN security by rejecting UDP packets from unexpected local ports, even before the first connection is established.
