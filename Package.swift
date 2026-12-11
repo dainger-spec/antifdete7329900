@@ -121,7 +121,7 @@ var targets: [Target] = [
     ),
     .testTarget(
         name: "OpenVPNStackTests",
-        dependencies: ["OpenVPNStack", "OpenVPNLink"],
+        dependencies: ["OpenVPNStack", "OpenVPNLink", "BrowserCore"],
         path: "Tests/OpenVPNStackTests"
     ),
     // The program OpenVPN starts as its tun device (`--dev-node unix:`): OpenVPNStack on the socket

@@ -66,7 +66,7 @@ final class PPTPTunnels {
                 if sessions[owner] == nil { callIDs[owner] = nil }
             }
         }
-        let remote = await Task.detached { OpenVPNTunnels.lookUp(proxy.host) }.value
+        let remote = await Task.detached { TunnelAddress.resolveServer(proxy.host, family: .v4) }.value
         guard launches[owner] == launch else { throw CancellationError() }
         try Task.checkCancellation()
         guard let remote, remote.family == .v4, remote.bytes[0] > 0, remote.bytes[0] < 224 else {

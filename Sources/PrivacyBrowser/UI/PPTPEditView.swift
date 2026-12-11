@@ -85,7 +85,14 @@ struct PPTPEditView: View {
         .editorSurface()
         .onAppear(perform: refreshService)
         .onChange(of: scenePhase) { _, _ in refreshService() }
-        .onChange(of: connection) { _, _ in message = nil }
+        .onChange(of: connection) { _, _ in
+            if let check {
+                check.cancel()
+                PPTPTunnels.shared.stop(testOwner)
+            }
+            message = nil
+            error = nil
+        }
         .onDisappear {
             check?.cancel()
             PPTPTunnels.shared.stop(testOwner)
@@ -127,18 +134,21 @@ struct PPTPEditView: View {
     }
 
     private func testConnection() {
-        guard let proxy = connection else { return }
+        guard check == nil, let proxy = connection else { return }
         message = L("pptp.testing")
         error = nil
         check = Task { @MainActor in
             defer { check = nil; PPTPTunnels.shared.stop(testOwner) }
             do {
+                try Task.checkCancellation()
                 _ = try await PPTPTunnels.shared.start(owner: testOwner, proxy: proxy) { _ in }
                 try Task.checkCancellation()
+                guard connection == proxy else { return }
                 message = L("pptp.test.passed")
             } catch is CancellationError {
                 message = nil
             } catch {
+                guard !Task.isCancelled, connection == proxy else { return }
                 message = nil
                 self.error = (error as? PPTPTunnels.Failure)?.text ?? L("pptp.failure.closed")
             }

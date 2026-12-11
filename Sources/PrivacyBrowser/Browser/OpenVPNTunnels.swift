@@ -172,13 +172,13 @@ final class OpenVPNTunnels {
     /// The tunnel's OpenVPN log, last lines (for the diagnosis; never written anywhere by itself).
     func recentLog(of id: UUID) -> [String] { tunnels[id]?.recentLog ?? [] }
 
-    /// The servers' addresses: for each, its first IPv4 address, else its first IPv6 one, with its
-    /// transport. Servers whose name does not resolve are left out.
+    /// Respect explicit server families. Otherwise prefer IPv4 when both exist.
     nonisolated static func resolve(_ remotes: [OpenVPNConfiguration.Remote]) async -> [Int: LoopbackForwarders.Target] {
         await withTaskGroup(of: (Int, LoopbackForwarders.Target?).self) { group in
             for (index, remote) in remotes.enumerated() {
                 group.addTask {
-                    let address = await Task.detached { lookUp(remote.host) }.value
+                    let family: TunnelAddress.Family? = remote.addressFamily.map { $0 == .ipv4 ? .v4 : .v6 }
+                    let address = await Task.detached { TunnelAddress.resolveServer(remote.host, family: family) }.value
                     guard let address, let port = UInt16(exactly: remote.port) else { return (index, nil) }
                     return (index, LoopbackForwarders.Target(address: address, port: port, transport: remote.transport == .udp ? .udp : .tcp))
                 }
@@ -187,34 +187,6 @@ final class OpenVPNTunnels {
             for await (index, target) in group { if let target { found[index] = target } }
             return found
         }
-    }
-
-    nonisolated static func lookUp(_ host: String) -> TunnelAddress? {
-        if let literal = TunnelAddress(host) { return literal }
-        var hints = addrinfo()
-        hints.ai_socktype = SOCK_STREAM
-        hints.ai_family = AF_UNSPEC
-        var result: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return nil }
-        defer { freeaddrinfo(first) }
-        var four: TunnelAddress?
-        var six: TunnelAddress?
-        var entry: UnsafeMutablePointer<addrinfo>? = first
-        while let current = entry {
-            if let socketAddress = current.pointee.ai_addr {
-                var storage = sockaddr_storage()
-                memcpy(&storage, socketAddress, Int(current.pointee.ai_addrlen))
-                if let endpoint = TunnelSystem.endpoint(of: storage) {
-                    // An answer that is this Mac itself would make the forwarder a way back in.
-                    if !TunnelSystem.isLoopback(endpoint.address) && !endpoint.address.isAny {
-                        if endpoint.address.family == .v4, four == nil { four = endpoint.address }
-                        if endpoint.address.family == .v6, six == nil { six = endpoint.address }
-                    }
-                }
-            }
-            entry = current.pointee.ai_next
-        }
-        return four ?? six
     }
 
     /// OpenVPN processes of this app that an earlier run left (it crashed): ended at the start.
@@ -275,13 +247,23 @@ final class OpenVPNTunnel {
         self.profileID = profileID
         // The servers, each behind its forwarder; the configuration names their loopback ports only.
         let order = targets.keys.sorted()
+        // Reserve a unique loopback port for this client while allocating all the other
+        // sockets. OpenVPN must bind it itself, including on every UDP reconnect.
+        var reservation: (descriptor: Int32, port: UInt16)?
+        if targets.values.contains(where: { $0.transport == .udp }) {
+            guard let socket = TunnelSystem.loopbackDatagramSocket() else {
+                throw OpenVPNTunnels.Failure.ended("UDP reservation")
+            }
+            reservation = socket
+        }
+        defer { if let reservation { close(reservation.descriptor) } }
         do {
-            forwarders = try LoopbackForwarders(targets: order.map { targets[$0]! })
+            forwarders = try LoopbackForwarders(targets: order.map { targets[$0]! }, udpClientPort: reservation?.port)
         } catch {
             throw OpenVPNTunnels.Failure.ended("forwarders: \(error)")
         }
         var ports: [Int: UInt16] = [:]
-        for (position, index) in order.enumerated() { ports[index] = forwarders.ports[position] }
+        for binding in forwarders.bindings { ports[order[binding.targetIndex]] = binding.port }
         // The profile's port, and this launch's credentials. The tunnel's program gets only their SHA-256.
         guard let (listening, port) = TunnelSystem.loopbackListener(backlog: 128) else {
             forwarders.stop()
@@ -297,12 +279,17 @@ final class OpenVPNTunnel {
         do {
             text = try configuration.runtime(forwarders: ports, tunnelProgram: programs.tunnel.path,
                                              username: proxy.username, password: proxy.password,
-                                             listeningDescriptor: 3, statusDescriptor: 4, verifierHex: CredentialCheck.hex(verifier))
+                                             listeningDescriptor: 3, statusDescriptor: 4, verifierHex: CredentialCheck.hex(verifier),
+                                             udpClientPort: reservation?.port)
                 + "setenv LUMEN_LIFELINE_FD 5\n"
         } catch {
             close(listening)
             if let problem = error as? OpenVPNConfigProblem { throw OpenVPNTunnels.Failure.configuration(problem) }
             throw error
+        }
+        if let socket = reservation {
+            close(socket.descriptor)
+            reservation = nil
         }
         try launch(openvpn: programs.openvpn, configuration: text)
     }
@@ -501,6 +488,7 @@ final class OpenVPNTunnel {
     /// profile is stopped.
     private func wentDown() {
         guard state == .up else { return }
+        forwarders.restartUDP()
         state = .down(since: Date())
         Self.log.notice("The tunnel of \(self.profileID.uuidString, privacy: .public) is down; OpenVPN reconnects")
         graceTask?.cancel()

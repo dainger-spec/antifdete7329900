@@ -99,17 +99,25 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
         case udp, tcp
     }
 
+    public enum AddressFamily: String, Sendable {
+        case ipv4 = "4", ipv6 = "6"
+    }
+
     public struct Remote: Equatable, Sendable {
         public var host: String
         public var port: Int
         public var transport: Transport
+        /// Family of the VPN server, independent of the local IPv4 forwarder and tunnel addresses.
+        public var addressFamily: AddressFamily?
         /// Directives that belong to this connection entry (`<connection>` blocks).
         public var directives: [[String]]
 
-        public init(host: String, port: Int, transport: Transport, directives: [[String]] = []) {
+        public init(host: String, port: Int, transport: Transport, addressFamily: AddressFamily? = nil,
+                    directives: [[String]] = []) {
             self.host = host
             self.port = port
             self.transport = transport
+            self.addressFamily = addressFamily
             self.directives = directives
         }
     }
@@ -329,10 +337,11 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
 
     /// What reading has gathered so far.
     private struct Reading {
-        var remotes: [(host: String, port: Int?, transport: Transport?)] = []
-        var defaultProto: Transport = .udp
+        typealias ServerProtocol = (transport: Transport, family: AddressFamily?)
+        typealias Entry = (host: String, port: Int?, proto: ServerProtocol?)
+        var remotes: [Entry] = []
+        var defaultProto: ServerProtocol = (.udp, nil)
         var defaultPort = 1194
-        var protoGiven = false
         var remoteRandom = false
         var needsCredentials = false
         var directives: [[String]] = []
@@ -367,7 +376,6 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
                     throw OpenVPNConfigProblem.invalidRemote(words.joined(separator: " "))
                 }
                 defaultProto = transport
-                protoGiven = true
                 return
             case "port", "rport":
                 guard words.count > 1, let port = Int(words[1]), (1...65_535).contains(port) else {
@@ -476,12 +484,13 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
             // The servers: `remote` lines (each with the proto and port given at the top level
             // unless it names its own), or the `<connection>` entries.
             var entries: [Remote] = remotes.map {
-                Remote(host: $0.host, port: $0.port ?? defaultPort, transport: $0.transport ?? defaultProto)
+                let proto = $0.proto ?? defaultProto
+                return Remote(host: $0.host, port: $0.port ?? defaultPort, transport: proto.transport, addressFamily: proto.family)
             }
             for connection in connections {
                 var proto = defaultProto
                 var port = defaultPort
-                var found: [(host: String, port: Int?, transport: Transport?)] = []
+                var found: [Entry] = []
                 var extra: [[String]] = []
                 for words in connection {
                     let name = words[0]
@@ -512,8 +521,9 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
                     }
                 }
                 for remote in found {
-                    entries.append(Remote(host: remote.host, port: remote.port ?? port, transport: remote.transport ?? proto,
-                                          directives: extra))
+                    let selected = remote.proto ?? proto
+                    entries.append(Remote(host: remote.host, port: remote.port ?? port, transport: selected.transport,
+                                          addressFamily: selected.family, directives: extra))
                 }
             }
             guard !entries.isEmpty else { throw OpenVPNConfigProblem.noRemote }
@@ -540,16 +550,20 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
             return configuration.withNormalForm()
         }
 
-        static func transport(_ text: String) -> Transport? {
+        static func transport(_ text: String) -> ServerProtocol? {
             switch text.lowercased() {
-            case "udp", "udp4", "udp6": return .udp
-            case "tcp", "tcp4", "tcp6", "tcp-client", "tcp4-client", "tcp6-client": return .tcp
+            case "udp": return (.udp, nil)
+            case "udp4": return (.udp, .ipv4)
+            case "udp6": return (.udp, .ipv6)
+            case "tcp", "tcp-client": return (.tcp, nil)
+            case "tcp4", "tcp4-client": return (.tcp, .ipv4)
+            case "tcp6", "tcp6-client": return (.tcp, .ipv6)
             default: return nil
             }
         }
 
         /// `remote host [port] [proto]`: what it gives; nil where the defaults apply.
-        static func remote(_ words: [String]) throws -> (host: String, port: Int?, transport: Transport?) {
+        static func remote(_ words: [String]) throws -> Entry {
             guard words.count >= 2, words.count <= 4 else { throw OpenVPNConfigProblem.invalidRemote(words.joined(separator: " ")) }
             let host = words[1]
             guard ProxySettings.isValidHost(host) else { throw OpenVPNConfigProblem.invalidRemote(host) }
@@ -558,7 +572,7 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
                 guard let value = Int(words[2]), (1...65_535).contains(value) else { throw OpenVPNConfigProblem.invalidRemote(words.joined(separator: " ")) }
                 port = value
             }
-            var transport: Transport?
+            var transport: ServerProtocol?
             if words.count == 4 {
                 guard let value = Self.transport(words[3]) else { throw OpenVPNConfigProblem.invalidRemote(words.joined(separator: " ")) }
                 transport = value
@@ -603,7 +617,11 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
         if needsCredentials { text.append("auth-user-pass") }
         for remote in remotes {
             text.append("<connection>")
-            text.append(Self.line(["remote", remote.host, String(remote.port), remote.transport.rawValue]))
+            var proto = remote.transport.rawValue
+            if let family = remote.addressFamily {
+                proto += family.rawValue + (remote.transport == .tcp ? "-client" : "")
+            }
+            text.append(Self.line(["remote", remote.host, String(remote.port), proto]))
             for words in remote.directives { text.append(Self.line(words)) }
             text.append("</connection>")
         }
@@ -622,8 +640,14 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
     /// no other way out; the tun device is `tunnelProgram`; nothing of this Mac's network is
     /// touched; the credentials inline; the local port's descriptor and verifier for LumenTunnel.
     public func runtime(forwarders: [Int: UInt16], tunnelProgram: String, username: String?, password: String?,
-                        listeningDescriptor: Int32, statusDescriptor: Int32, verifierHex: String) throws -> String {
-        var text = ["# Lumen: one launch's configuration, given on standard input", "client", "dev tun", "nobind"]
+                        listeningDescriptor: Int32, statusDescriptor: Int32, verifierHex: String,
+                        udpClientPort: UInt16? = nil) throws -> String {
+        // OpenVPN recreates its socket on soft restart. Bind to the same endpoint the
+        // UDP forwarders expect. A global local address also constrains mixed TCP entries.
+        let bindPort = remotes.indices.contains { forwarders[$0] != nil && remotes[$0].transport == .udp } ? udpClientPort : nil
+        if bindPort == 0 { throw OpenVPNConfigProblem.invalidRemote("lport") }
+        var text = ["# Lumen: one launch's configuration, given on standard input", "client", "dev tun",
+                    bindPort == nil ? "nobind" : "local 127.0.0.1"]
         text.append(Self.line(["dev-node", "unix:" + tunnelProgram]))
         text += ["script-security 2", "route-noexec", "ifconfig-noexec", "auth-retry none", "verb 3", "mute-replay-warnings",
                  // Answers a server pushes that would ask for more than a tun's addresses are not
@@ -655,7 +679,10 @@ public struct OpenVPNConfiguration: Equatable, Sendable {
             anyRemote = true
             text.append("<connection>")
             text.append(Self.line(["remote", "127.0.0.1", String(port), remote.transport == .udp ? "udp4" : "tcp4-client"]))
-            for words in remote.directives { text.append(Self.line(words)) }
+            if let bindPort {
+                text += ["bind", "lport \(remote.transport == .udp ? bindPort : 0)"]
+            }
+            for words in remote.directives where words[0] != "nobind" { text.append(Self.line(words)) }
             text.append("</connection>")
         }
         guard anyRemote else { throw OpenVPNConfigProblem.noRemote }

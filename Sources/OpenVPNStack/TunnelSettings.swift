@@ -37,6 +37,10 @@ public struct TunnelSettings: Equatable, Sendable {
         DNSServer(address: TunnelAddress("1.1.1.1")!, port: 53),
         DNSServer(address: TunnelAddress("8.8.8.8")!, port: 53),
     ]
+    private static let fallbackDNS6: [DNSServer] = [
+        DNSServer(address: TunnelAddress("2606:4700:4700::1111")!, port: 53),
+        DNSServer(address: TunnelAddress("2001:4860:4860::8888")!, port: 53),
+    ]
 
     public enum Problem: Error, Equatable, CustomStringConvertible {
         case missing(String)
@@ -76,9 +80,10 @@ public struct TunnelSettings: Equatable, Sendable {
         let ipv6 = environment["ifconfig_ipv6_local"].flatMap(TunnelAddress.init).flatMap { $0.family == .v6 && !$0.isAny ? $0 : nil }
         guard ipv4 != nil || ipv6 != nil else { throw Problem.noAddress }
         let pushed = dnsServers(environment)
+        let fallback = ipv4 == nil ? fallbackDNS6 : fallbackDNS
         return TunnelSettings(packetSocket: packets, listeningSocket: listening, statusSocket: status, lifeline: lifeline, verifier: verifier,
                               mtu: mtu, ipv4: ipv4, ipv6: ipv6,
-                              dnsServers: pushed.isEmpty ? fallbackDNS : pushed, dnsPushed: !pushed.isEmpty)
+                              dnsServers: pushed.isEmpty ? fallback : pushed, dnsPushed: !pushed.isEmpty)
     }
 
     /// The pushed DNS servers: `dns_server_N_address_M` first (OpenVPN 2.7's form, in N then M

@@ -60,6 +60,54 @@ final class OpenVPNConfigurationTests: XCTestCase {
         XCTAssertTrue(second.needsCredentials)
     }
 
+    func testServerFamilySurvivesImportAndRoundTrip() throws {
+        let text = Self.typical("""
+            proto udp6
+            remote b.example.net 443 tcp4-client
+            <connection>
+            remote c.example.net
+            proto tcp6-client
+            </connection>
+            <connection>
+            proto udp6
+            remote d.example.net 53 udp4
+            </connection>
+            """, remote: "remote a.example.net")
+        let parsed = try OpenVPNConfiguration.parse(text)
+        XCTAssertEqual(parsed.remotes.map(\.addressFamily), [.ipv6, .ipv4, .ipv6, .ipv4])
+        XCTAssertEqual(parsed.normalized.split(separator: "\n").filter { $0.hasPrefix("remote ") }, [
+            "remote a.example.net 1194 udp6", "remote b.example.net 443 tcp4-client",
+            "remote c.example.net 1194 tcp6-client", "remote d.example.net 53 udp4"
+        ])
+        let stored = try OpenVPNSettings(configuration: parsed.normalized).parsed()
+        XCTAssertEqual(stored.remotes, parsed.remotes)
+        XCTAssertEqual(stored.normalized, parsed.normalized)
+        XCTAssertNotEqual(try OpenVPNConfiguration.parse(text.replacingOccurrences(of: "udp6", with: "udp4")).normalized,
+                          stored.normalized)
+    }
+
+    func testMixedRuntimeBindsUDPAndKeepsTCPEphemeral() throws {
+        let parsed = try OpenVPNConfiguration.parse(Self.typical("""
+            <connection>
+            remote other.example.net 443 tcp6-client
+            nobind
+            </connection>
+            """))
+        func runtime(_ ports: [Int: UInt16], source: UInt16) throws -> String {
+            try parsed.runtime(forwarders: ports, tunnelProgram: "/x", username: "a", password: "b",
+                               listeningDescriptor: 3, statusDescriptor: 4, verifierHex: "00", udpClientPort: source)
+        }
+        let text = try runtime([0: 50001, 1: 50002], source: 55000)
+        XCTAssertTrue(text.components(separatedBy: "<connection>")[0].contains("\nlocal 127.0.0.1\n"))
+        XCTAssertTrue(text.contains("remote 127.0.0.1 50001 udp4\nbind\nlport 55000\n"))
+        XCTAssertTrue(text.contains("remote 127.0.0.1 50002 tcp4-client\nbind\nlport 0\n"))
+        XCTAssertFalse(text.contains("nobind"))
+        let tcpOnly = try runtime([1: 50002], source: 55000)
+        XCTAssertTrue(tcpOnly.contains("\nnobind\n"))
+        XCTAssertFalse(tcpOnly.contains("lport"))
+        XCTAssertThrowsError(try runtime([0: 50001], source: 0))
+    }
+
     func testProtoAndPortApplyToRemotesThatDoNotNameTheirOwn() throws {
         let text = Self.typical("proto tcp\nport 443\nremote b.example.net\nremote c.example.net 8443 udp\nremote-random",
                                 remote: "remote a.example.net")

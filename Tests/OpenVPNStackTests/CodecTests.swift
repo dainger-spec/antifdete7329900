@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import XCTest
 @testable import OpenVPNStack
 import OpenVPNLink
@@ -187,6 +192,55 @@ final class TunnelSettingsTests: XCTestCase {
                                                 "LUMEN_SOCKS_VERIFIER": verifierHex])
         XCTAssertFalse(settings.dnsPushed)
         XCTAssertEqual(settings.dnsServers, TunnelSettings.fallbackDNS)
+    }
+
+    func testIPv6OnlyUsesReachableDNSWithoutReplacingProviderDNS() throws {
+        var env = ["TUNTAP_SOCKET_FD": "7", "ifconfig_ipv6_local": "fd00::6", "LUMEN_SOCKS_FD": "3",
+                   "LUMEN_SOCKS_VERIFIER": verifierHex]
+        let settings = try TunnelSettings.read(env)
+        let resolver = TunnelResolver(servers: settings.dnsServers, families: [.v6], later: { $0() })
+        XCTAssertFalse(settings.dnsPushed)
+        XCTAssertEqual(resolver.servers.map { $0.address.description }, ["2606:4700:4700::1111", "2001:4860:4860::8888"])
+        env["foreign_option_1"] = "dhcp-option DNS6 fd00::53"
+        let privateVPN = try TunnelSettings.read(env)
+        XCTAssertTrue(privateVPN.dnsPushed)
+        XCTAssertEqual(privateVPN.dnsServers.map { $0.address.description }, ["fd00::53"])
+        env["foreign_option_1"] = "dhcp-option DNS 10.8.0.1"
+        XCTAssertEqual(try TunnelSettings.read(env).dnsServers.map { $0.address.description }, ["10.8.0.1"],
+                       "An unreachable private resolver must not trigger a public fallback")
+    }
+
+    func testIPv6OnlySendsAAAAInsidePacketTunnel() throws {
+        let (stack, peer) = TestSockets.packetPair()
+        let (listener, port) = TestSockets.listener()
+        defer { close(listener); close(stack); close(peer) }
+        let settings = try TunnelSettings.read([
+            "TUNTAP_SOCKET_FD": String(stack), "ifconfig_ipv6_local": "fd00::6",
+            "LUMEN_SOCKS_FD": String(listener), "LUMEN_SOCKS_VERIFIER": CredentialCheck.hex(TestSockets.verifier)
+        ])
+        let server = ServerThread(TunnelServer(settings: settings, watchParent: false))
+        defer { server.stop() }
+        let client = TestSockets.connect(to: "127.0.0.1", port: port)
+        defer { close(client) }
+        TestSockets.setTimeout(client, seconds: 3)
+        TestSockets.setTimeout(peer, seconds: 3)
+        TestSockets.sendAll(client, [5, 1, 2])
+        guard TestSockets.receive(client, count: 2) == [5, 2] else { return XCTFail("SOCKS method") }
+        let user = Array(TestSockets.username.utf8), pass = Array(TestSockets.password.utf8)
+        TestSockets.sendAll(client, [1, UInt8(user.count)] + user + [UInt8(pass.count)] + pass)
+        guard TestSockets.receive(client, count: 2) == [1, 0] else { return XCTFail("SOCKS credentials") }
+        TestSockets.sendAll(client, TestSockets.connectRequest(name: "known.test", port: 443))
+        var packet = [UInt8](repeating: 0, count: 1500)
+        let count = recv(peer, &packet, packet.count, 0)
+        guard count > 60 else { return XCTFail("no DNS question in the IPv6 packet tunnel") }
+        XCTAssertEqual(packet[0] >> 4, 6)
+        XCTAssertEqual(packet[6], 17)
+        XCTAssertEqual(Array(packet[8..<24]), settings.ipv6?.bytes)
+        XCTAssertEqual(Array(packet[24..<40]), settings.dnsServers.first?.address.bytes)
+        XCTAssertEqual(Array(packet[42..<44]), [0, 53])
+        let question = Array(packet[48..<count])
+        XCTAssertEqual(FakeDNS.name(question), "known.test")
+        XCTAssertEqual(FakeDNS.questionEnd(question)?.1, 28)
     }
 
     func testWhatIsRefused() {

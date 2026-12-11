@@ -38,6 +38,42 @@ public struct TunnelAddress: Hashable, Sendable, CustomStringConvertible {
         return nil
     }
 
+    /// Resolve the outer VPN server only, before starting the tunnel. Names requested
+    /// by the guest are resolved separately, through the tunnel.
+    public static func resolveServer(_ host: String, family: Family? = nil) -> TunnelAddress? {
+        if let literal = TunnelAddress(host) {
+            return family == nil || family == literal.family ? literal : nil
+        }
+        var hints = addrinfo()
+        hints.ai_socktype = TunnelSystem.streamType
+        switch family {
+        case .v4: hints.ai_family = AF_INET
+        case .v6: hints.ai_family = AF_INET6
+        case nil: hints.ai_family = AF_UNSPEC
+        }
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return nil }
+        defer { freeaddrinfo(first) }
+        var four: TunnelAddress?
+        var six: TunnelAddress?
+        var entry: UnsafeMutablePointer<addrinfo>? = first
+        while let current = entry {
+            if let socketAddress = current.pointee.ai_addr, Int(current.pointee.ai_addrlen) <= MemoryLayout<sockaddr_storage>.size {
+                var storage = sockaddr_storage()
+                memcpy(&storage, socketAddress, Int(current.pointee.ai_addrlen))
+                if let endpoint = TunnelSystem.endpoint(of: storage) {
+                    // An answer that is this Mac itself would make the forwarder a way back in.
+                    if !TunnelSystem.isLoopback(endpoint.address) && !endpoint.address.isAny {
+                        if endpoint.address.family == .v4, four == nil { four = endpoint.address }
+                        if endpoint.address.family == .v6, six == nil { six = endpoint.address }
+                    }
+                }
+            }
+            entry = current.pointee.ai_next
+        }
+        return four ?? six
+    }
+
     public var isAny: Bool { bytes.allSatisfy { $0 == 0 } }
 
     public var description: String {

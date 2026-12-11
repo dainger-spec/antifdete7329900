@@ -99,7 +99,11 @@ a tunnel gone for good stops the profile.
   looked up at the DNS servers the VPN pushed, through the tunnel.
 - **The forwarders** (`Sources/OpenVPNLink/LoopbackForwarders.swift`, in the app's process): each
   server of the configuration is a loopback port that carries what it is sent to that server's one
-  address, and nowhere else.
+  address, and nowhere else. For UDP the app reserves one local client port per launch. OpenVPN
+  reuses it on soft restart. Before the first packet and after reconnects the forwarders accept
+  only 127.0.0.1 and that source port. When a tunnel goes down the next authorized datagram uses
+  a new server-facing socket, so the server can distinguish the new session from the old one.
+  TCP entries use a fresh port on each connection.
 
 ## Leaks: what holds each part, and how it is known
 
@@ -108,7 +112,7 @@ a tunnel gone for good stops the profile.
 | The profile's process reaches only the local port | everything that connects through the profile's proxy is given the port (`ProxyRoutes`): ProfileNetworkGuard's three locks hold the process to it, and its sandbox closes UDP and closes TCP but to that port ("tcp-relay-only", as a link's profile); the network guard, where installed, holds it to 127.0.0.1 | macOS e2e (pktap capture: no packet of the profile's process or made for it leaves loopback) |
 | OpenVPN reaches only the VPN server | `sandbox-exec` with `(deny network*)` but loopback; its configuration names no server but the forwarders' loopback ports; each forwarder's target is one address resolved before OpenVPN starts | macOS e2e (no openvpn or LumenTunnel packet outside loopback); `LoopbackForwardersTests` (only the first local sender, only the one target) |
 | LumenTunnel reaches nothing but the tunnel | it runs inside OpenVPN's sandbox (it is OpenVPN's child); it opens no socket of its own but on 127.0.0.1, and refuses to start on a listener that is not on 127.0.0.1 | macOS e2e capture; `TunnelListener.check` |
-| DNS inside the tunnel | the profile's names reach LumenTunnel as SOCKS5 host names (WebKit does not resolve with a proxy); LumenTunnel asks the pushed servers (`dns_server_*`, `dhcp-option DNS`) over lwIP's UDP — through the tunnel; when none is pushed, 1.1.1.1 and 8.8.8.8, still through the tunnel. This Mac's resolver is never asked: OpenVPN's sandbox refuses mDNSResponder, and nothing in LumenTunnel calls it | Linux e2e (the name known only to the tunnel's DNS server loads; the DNS server sees the question from the tunnel's address; tcpdump on every interface sees it nowhere else); macOS e2e (capture: no question for the name outside the tunnel); `ScriptedPeerTests`, `KernelInteropTests` |
+| DNS inside the tunnel | the profile's names reach LumenTunnel as SOCKS5 host names (WebKit does not resolve with a proxy); LumenTunnel asks the pushed servers (`dns_server_*`, `dhcp-option DNS`) over lwIP's UDP — through the tunnel; when none is pushed, 1.1.1.1 and 8.8.8.8 (2606:4700:4700::1111 and 2001:4860:4860::8888 for IPv6-only tunnels), still through the tunnel. This Mac's resolver is never asked: OpenVPN's sandbox refuses mDNSResponder, and nothing in LumenTunnel calls it | Linux e2e (the name known only to the tunnel's DNS server loads; the DNS server sees the question from the tunnel's address; tcpdump on every interface sees it nowhere else); macOS e2e (capture: no question for the name outside the tunnel); `ScriptedPeerTests`, `KernelInteropTests` |
 | Pushed routes, redirect-gateway, DNS changes | irrelevant: nothing system-wide changes. The configuration given to OpenVPN has `route-noexec`, `ifconfig-noexec` and `pull-filter ignore "route"`/`"redirect-gateway"`; the AF_UNIX tun has no interface to configure; OpenVPN 2.7 runs no dns-updown script with it; no script directive is accepted from a `.ovpn` | the e2e servers push `redirect-gateway def1` and a route; the Mac's routes are untouched |
 | The port needs the launch's credentials | a user name and 128-bit password made at each launch; LumenTunnel gets only their SHA-256 (`LUMEN_SOCKS_VERIFIER`) — no process's environment or OpenVPN's configuration holds what opens the port; no method but user name and password is offered | both e2e (no credentials and wrong credentials refused); `ScriptedPeerTests` |
 | The profile's own process learns the port | after its grant on standard input, in the routes' record a link's relay is handed over with (`ProxyRoutes`, `LocalRelays.routes`), never from its environment or arguments; a profile whose proxy is an OpenVPN connection does not start without it | `LocalRelayTests` (the record, the key, nothing reached without a route) |
@@ -168,6 +172,12 @@ beside the `.ovpn` at import (`inlining`), or refused.
   (`static-challenge`); PKCS#12, PKCS#11, the system's store, an external key; the static-key mode
   (`secret`); a device named (`dev-node`, `lladdr`); an encrypted private key; a file not inline;
   an unknown directive; no server; no CA.
+
+The normalized configuration preserves explicit IPv4 or IPv6 choices on each server. These
+constrain the app's lookup of the VPN server. The local forwarders always use IPv4 loopback.
+If the host has no route to one UDP server, the remaining entries keep their order and settings.
+Launch fails if no usable entry remains.
+Reimport the original file to recover a family choice lost during an older import.
 
 At a launch OpenVPN is given, on its standard input: `client`, `dev tun`,
 `dev-node unix:<LumenTunnel>`, `script-security 2` (for that program alone), `route-noexec`,
@@ -229,7 +239,8 @@ either (profiles there are not in their own process).
   block refused).
 - `OpenVPNStackTests` (Linux, macOS): the SOCKS5 and DNS codecs; the tunnel's settings from
   OpenVPN's environment; `ScriptedPeerTests` — the server against a scripted far side, without root;
-  `LoopbackForwardersTests`; `KernelInteropTests` (root, a TUN device: Linux's own TCP plays the far
+  `LoopbackForwardersTests` (on macOS set `LUMEN_TEST_OPENVPN=build/openvpn/openvpn` to exercise
+  a real client soft restart and UDP to TCP failover with local test peers). `KernelInteropTests` (root, a TUN device: Linux's own TCP plays the far
   side — 8 MB down and 4 MB up intact, the name asked from the tunnel's address, a reset refused).
 - `scripts/openvpn_linux_e2e.sh` (Linux, root, OpenVPN 2.7): a real server and the real client
   unprivileged with LumenTunnel — the page known only to the tunnel's DNS, DNS only through the
