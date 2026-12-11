@@ -127,6 +127,7 @@ enum AddressBarCommit {
     private static let openingEdits = NSMapTable<NSWindow, OpeningEdit>.weakToStrongObjects()
 
     private static func editedDuringOpening(_ editor: NSTextView, in window: NSWindow) {
+        SafariPageRetry.dismiss(in: window)
         guard let address = SafariTabs.openingAddress(in: window) else { return }
         if canProtectOpeningEdit, let tab = SafariTabs.selectedItem(in: window) {
             openingEdits.setObject(OpeningEdit(editor, tab, address), forKey: window)
@@ -597,6 +598,7 @@ enum AddressBarCommit {
     }
 
     private static func begin(typed: String, in window: NSWindow) -> Intent {
+        SafariPageRetry.dismiss(in: window)
         openingEdits.removeObject(forKey: window)
         SafariTabs.cancelOpeningAddress(in: window)
         let visible = SafariChromeHost.frontPage(in: window)
@@ -848,8 +850,7 @@ enum AddressBarCommit {
                 case .started, .cancelled: return
                 case .unconfirmed:
                     log.notice("Safari accepted the replacement request without confirming its destination. Avoiding replay")
-                    failedToLoad(place)
-                    return
+                    break
                 case .refused: break
                 }
             }
@@ -861,12 +862,12 @@ enum AddressBarCommit {
             } else {
                 guard !started(intent), SafariTabs.selectedItem(in: window) === selected else { return }
             }
-            failedToLoad(place)
+            failedToLoad(place, address: url, in: window)
         }
     }
 
     private static func startProfilePage(_ url: URL, in window: NSWindow, tab: NSObject?, diagnose: Bool = false) -> Bool {
-        guard let page = SafariTabs.openingPage(in: window, tab: tab) else {
+        guard let page = SafariTabs.openingPage(in: window, tab: tab), page.window === window else {
             if diagnose { log.notice("Address recovery: no web view belonging to this profile was available") }
             return false
         }
@@ -874,10 +875,9 @@ enum AddressBarCommit {
     }
 
     /// Nothing could load what was asked: the window says so, never silence.
-    private static func failedToLoad(_ place: String) {
+    private static func failedToLoad(_ place: String, address: URL, in window: NSWindow) {
         SupportSample.record(.addressRefused)
         log.error("Address-bar recovery could not start a load in the selected tab (\(place, privacy: .public))")
-        SupportSample.record(.unavailableRequested(origin: .addressNavigation))
-        SafariChrome.presentNotice(L("safari.unavailable.title"), L("safari.unavailable.action"))
+        SafariPageRetry.offer(address, in: window)
     }
 }

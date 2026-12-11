@@ -107,21 +107,68 @@ enum AddressBarTyping {
         }
         if waitForTimeout { return (true, "a startup request that never got response headers recovered after its deadline") }
         let unavailable = disconnected.appending(queryItems: [URLQueryItem(name: "stay", value: "1")])
+        func retryButton(in window: NSWindow) -> NSButton? {
+            func find(_ view: NSView) -> NSButton? {
+                if let button = view as? NSButton, button.identifier?.rawValue == "LumenRetryPage" { return button }
+                for child in view.subviews {
+                    if let button = find(child) { return button }
+                }
+                return nil
+            }
+            return window.contentView.flatMap(find)
+        }
         let retriesBeforeOutage = SafariTabs.startupTransportRetries
         guard let stayingOffline = SafariChrome.openWindow(address: unavailable),
               let offlineWindow = stayingOffline.window else {
             return (false, "no Safari window for the continued startup outage")
         }
         stayingOffline.showWindow(nil)
+        // Focusing the window must not suppress a manual recovery action.
+        SafariTabs.noteWindowInteraction(in: offlineWindow)
         for _ in 0..<40 {
             if SafariTabs.startupTransportRetries > retriesBeforeOutage { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
+        defer { if offlineWindow.isVisible { offlineWindow.close() } }
+        func waitForRetry() async -> NSButton? {
+            for _ in 0..<120 {
+                if let button = retryButton(in: offlineWindow), button.window === offlineWindow { return button }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return nil
+        }
+        guard let outageRecovery = await waitForRetry() else {
+            let active = SafariTabs.openingAddress(in: offlineWindow) != nil
+            let loading = SafariChromeHost.frontPage(in: offlineWindow)?.isLoading == true
+            return (false, "continued outage left no recovery action (opening=\(active), loading=\(loading))")
+        }
         try? await Task.sleep(for: .seconds(2))
-        offlineWindow.close()
         guard SafariTabs.startupTransportRetries == retriesBeforeOutage + 1 else {
             return (false, "continued startup outage did not stop after one retry")
         }
+        outageRecovery.performClick(nil)
+        guard let nextRetry = await waitForRetry(), nextRetry !== outageRecovery,
+              SafariTabs.startupTransportRetries == retriesBeforeOutage + 1 else {
+            return (false, "a second outage lost the retry button or repeated the automatic request")
+        }
+        // A late failure cannot attach a stale action to a different page
+        // opened via e.g. a bookmark, bypassing address-bar handling.
+        let successor = base.appendingPathComponent("lumen-retry-successor")
+        guard let offlinePage = SafariChromeHost.frontPage(in: offlineWindow) else {
+            return (false, "no page for the superseded failure")
+        }
+        nextRetry.performClick(nil)
+        let lost = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost,
+                           userInfo: [NSURLErrorFailingURLErrorKey: unavailable])
+        SafariPageRetry.failed(nil, on: offlinePage, error: lost)
+        guard offlinePage.load(URLRequest(url: successor)) != nil, await rendered(successor, in: offlineWindow) else {
+            return (false, "a new page did not supersede the failed request")
+        }
+        try? await Task.sleep(for: .milliseconds(600))
+        guard retryButton(in: offlineWindow) == nil else {
+            return (false, "obsolete retry offered on a different document")
+        }
+        offlineWindow.close()
 
         // Reproduce both conditions from the report. Hiding the page alone is insufficient:
         // a healthy native loadURL: can still start the request and mask a broken fallback.
@@ -137,9 +184,13 @@ enum AddressBarTyping {
         let original = method_getImplementation(method)
         let native = unsafeBitCast(original, to: Load.self)
         let missingNavigation = base.appendingPathComponent("lumen-missing-navigation")
+        let blocked = base.appendingPathComponent("lumen-retry-start")
+        var allowRetry = false
+        var blockedNativeLoads = 0
         var nativeReplays = 0
         weak var refusingNativeTab: NSObject?
         let ignoreFixture: @convention(block) (NSObject, NSURL) -> Void = { item, url in
+            if url as URL == blocked && !allowRetry { blockedNativeLoads += 1; return }
             if item === refusingNativeTab, url.path == "/lumen-recovery-window" { return }
             if url as URL == missingNavigation { nativeReplays += 1; return }
             if url.host == base.host,
@@ -261,6 +312,7 @@ enum AddressBarTyping {
         var refusedWhileBusy = false
         var deferred = 0
         let delay: @convention(block) (WKWebView, NSURLRequest) -> Unmanaged<WKNavigation>? = { view, request in
+            if request.url == blocked && !allowRetry { return nil }
             if request.url == recovered || request.url == multi, view === refusingView {
                 refused += 1
                 if request.url == multi, view.isLoading { refusedWhileBusy = true }
@@ -439,6 +491,28 @@ enum AddressBarTyping {
               !NSApp.windows.contains(where: { !beforeRetry.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }),
               SafariChrome.noticesPresented == notices else {
             return (false, "startup recovery did not render in the same window")
+        }
+        guard let retryController = SafariChrome.openWindow(address: blocked), let retryWindow = retryController.window else {
+            return (false, "missing recovery window")
+        }
+        defer { retryWindow.close() }
+        retryController.showWindow(nil)
+        let originalWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        for _ in 0..<200 {
+            if retryButton(in: retryWindow) != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard let button = retryButton(in: retryWindow), !button.isHiddenOrHasHiddenAncestor,
+              button.window === retryWindow, button.isEnabled, blockedNativeLoads == 1,
+              let retryTab = SafariTabs.selectedItem(in: retryWindow), retryWindow.attachedSheet == nil else {
+            return (false, "native acceptance without navigation left no usable retry")
+        }
+        allowRetry = true
+        button.performClick(nil)
+        guard await rendered(blocked, in: retryWindow), SafariTabs.selectedItem(in: retryWindow) === retryTab,
+              retryButton(in: retryWindow) == nil, SafariChrome.noticesPresented == notices,
+              !NSApp.windows.contains(where: { !originalWindows.contains(ObjectIdentifier($0)) && SafariChromeHost.isBrowserWindow($0) }) else {
+            return (false, "manual retry failed to render in the same profile tab")
         }
         return (true, "startup and address recovery stayed in the same window. New edits and existing pages survived")
     }

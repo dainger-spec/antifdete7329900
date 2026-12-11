@@ -299,7 +299,10 @@ enum SafariTabs {
             }
             if Thread.isMainThread, let window = page.window, let opening = openings.object(forKey: window) {
                 log.notice("Startup navigation failure code=\(error.code) matched=\(opening.matches(navigation, on: page))")
-                if let navigation { opening.recordFailure(of: navigation, on: page, error: error) }
+                opening.recordFailure(of: navigation, on: page, error: error)
+            }
+            if Thread.isMainThread {
+                SafariPageRetry.failed(navigation, on: page, error: error)
             }
             original?(delegate, selector, page, navigation, error)
         }
@@ -341,12 +344,32 @@ enum SafariTabs {
         openings.removeObject(forKey: window)
     }
 
+    /// A user explicitly requested another attempt. Stay in the selected tab,
+    /// and never replay a download or send a request to a detached web view.
+    static func retryPage(_ address: URL, in window: NSWindow) -> Bool {
+        guard !isLeaving, openingAddress(in: window) == nil, window.isVisible,
+              !HostedDownloads.shared.addresses.contains(address) else { return false }
+        guard let tab = selectedItem(in: window) as? NSTabViewItem else {
+            guard repairableEmptyStrip(in: window) != nil else { return false }
+            startWebPage(address, in: window)
+            return true
+        }
+        guard let page = openingPage(in: window, tab: tab), page.window === window,
+              selectedItem(in: window) === tab, !page.isLoading else { return false }
+        guard let navigation = startLoad(address, in: page) else { return false }
+        if selectedItem(in: window) === tab, page.window === window {
+            SafariPageRetry.watch(navigation, on: page, in: window, address: address)
+        }
+        return true
+    }
+
     static func startWebPage(_ address: URL, in window: NSWindow, defaultHome: Bool = false,
                              restored: (item: NSTabViewItem, page: WKWebView, navigation: WKNavigation)? = nil) {
         // Some windows are still being constructed. Their first temporary
         // item is replaced before AppKit attaches the selected tab.
         let firstTab = restored.map { ObjectIdentifier($0.item) }
             ?? (window.isVisible ? selectedItem(in: window).map(ObjectIdentifier.init) : nil)
+        SafariPageRetry.dismiss(in: window)
         let number = window.windowNumber
         SupportSample.record(.opening(window: number, restored: restored != nil))
         let display = FirstPageDisplay(address: address)
@@ -396,14 +419,21 @@ enum SafariTabs {
                 // replace a vanished tab when the controller itself stays empty.
                 // The only submitted request we can recreate is our built-in
                 // search home, including a single saved tab at exactly that URL.
-                if requestedReplacement && display.interacted && !acceptedRequest { return }
-                if selected == nil, !sawCommit, !requestedReplacement, !display.interacted,
+                // A click prevents automatic reconstruction, but is also how a
+                // person focuses a window. Offer a choice if the strip stays
+                // empty. Editing the address cancels this opening entirely.
+                if selected == nil, !sawCommit,
                    let strip = repairableEmptyStrip(in: window),
-                   !acceptedRequest || (submittedHome?.detached(from: strip) == true
-                       && !display.transportRetryPending && !display.didRetryTransport) {
+                   (display.interacted && !display.cancelled) || (!display.interacted && !requestedReplacement && (!acceptedRequest ||
+                       (submittedHome?.detached(from: strip) == true
+                        && !display.transportRetryPending && !display.didRetryTransport))) {
                     let now = ContinuousClock.now
                     if let emptySince, emptySince.strip == ObjectIdentifier(strip) {
                         if now - emptySince.time >= .seconds(1) {
+                            if display.interacted {
+                                SafariPageRetry.offer(address, in: window)
+                                return
+                            }
                             requestedReplacement = true
                             if acceptedRequest {
                                 SupportSample.record(.defaultHomeLost(window: number))
@@ -422,6 +452,7 @@ enum SafariTabs {
                             target = nil
                             guard send(["newTabAtEndFromFileMenu:", "newTabFromFileMenu:"], to: window) else {
                                 SupportSample.record(.recoveryRefused(window: number))
+                                SafariPageRetry.offer(address, in: window)
                                 return
                             }
                             // The normal startup loop checks the profile store,
@@ -438,6 +469,13 @@ enum SafariTabs {
                     continue
                 }
                 emptySince = nil
+                if requestedReplacement && display.interacted && !acceptedRequest {
+                    if let selected, let page = openingPage(in: window, tab: selected),
+                       page.window === window, !page.isLoading, page.backForwardList.currentItem == nil {
+                        SafariPageRetry.offer(address, in: window)
+                    }
+                    return
+                }
                 if requestedReplacement && selected == nil {
                     try? await Task.sleep(for: .milliseconds(200))
                     continue
@@ -454,7 +492,17 @@ enum SafariTabs {
                 }
                 if let page = candidate, page.window === window {
                     display.attach(to: page)
-                    if display.transportRetryPending {
+                    if display.transportFailed(on: page) {
+                        // Safari may commit an error document at the same address.
+                        // Do not treat that as a successful render of the request.
+                        if !page.isLoading {
+                            SupportSample.record(.loadStopped(window: number))
+                            // A focus click is not a request to abandon the page.
+                            // Edits cancel this opening; a different commit supersedes it.
+                            if display.canOfferRetry(on: page) { SafariPageRetry.offer(address, in: window) }
+                            return
+                        }
+                    } else if display.transportRetryPending {
                         // Safari may put its error document at the failed URL.
                         // Its history entry is not a success for the tracked load.
                         if let committed = page.backForwardList.currentItem,
@@ -466,7 +514,12 @@ enum SafariTabs {
                             startupTransportRetries += 1
                             SupportSample.record(.retry(window: number))
                             log.notice("Startup navigation: retrying once after a provisional connection failure")
-                            display.track(startLoad(address, in: page), on: page)
+                            guard let retry = startLoad(address, in: page) else {
+                                SupportSample.record(.recoveryRefused(window: number))
+                                SafariPageRetry.offer(address, in: window)
+                                return
+                            }
+                            display.track(retry, on: page)
                             requested.add(page)
                         }
                     } else if let committed = page.backForwardList.currentItem?.url, OpenTabs.isRestorable(committed) {
@@ -498,7 +551,9 @@ enum SafariTabs {
                         acceptedRequest = true
                     } else if acceptedRequest, ContinuousClock.now >= attachmentDeadline {
                         SupportSample.record(.loadStopped(window: number))
-                        // A request that is no longer active stays with Safari's error UI.
+                        if display.canOfferRetry(on: page) {
+                            SafariPageRetry.offer(address, in: window)
+                        }
                         return
                     }
                 }
@@ -510,9 +565,30 @@ enum SafariTabs {
                 display.observeLateFrame(in: window, page: page)
                 return
             }
-            guard !acceptedRequest, let window else { return }
+            guard let window, openings.object(forKey: window) === display,
+                  !Task.isCancelled, !isLeaving else { return }
+            if !sawCommit, !display.cancelled, selectedItem(in: window) == nil,
+               repairableEmptyStrip(in: window) != nil {
+                SafariPageRetry.offer(address, in: window)
+                return
+            }
+            if acceptedRequest {
+                guard !display.cancelled, !sawCommit,
+                      selectedItem(in: window).map(ObjectIdentifier.init) == target else { return }
+                if let page = SafariChromeHost.frontPage(in: window) {
+                    if page.isLoading {
+                        display.watchLateFailure(in: window, page: page)
+                    } else if display.canOfferRetry(on: page) {
+                        SafariPageRetry.offer(address, in: window)
+                    }
+                } else if !display.interacted {
+                    SafariPageRetry.offer(address, in: window)
+                }
+                return
+            }
             if requestedReplacement {
                 SupportSample.record(.recoveryRefused(window: number))
+                if !display.interacted { SafariPageRetry.offer(address, in: window) }
                 return
             }
             @MainActor func active() -> Bool {
@@ -521,7 +597,10 @@ enum SafariTabs {
             }
             guard active() else { return }
             let original = selectedItem(in: window)
-            if original == nil, emptyStrip(in: window) != nil { return }
+            if original == nil, emptyStrip(in: window) != nil {
+                if !display.interacted { SafariPageRetry.offer(address, in: window) }
+                return
+            }
             guard target == nil || original.map(ObjectIdentifier.init) == target,
                   ((original as? NSTabViewItem)?.tabView?.numberOfTabViewItems ?? 0) <= 1 else { return }
             let oldPage = openingPage(in: window, tab: original)
@@ -536,9 +615,13 @@ enum SafariTabs {
                 if let tab { expected = tab }
                 return active() && stillEmpty() && (tab == nil || selectedItem(in: window) === tab)
             })
-            guard result == .refused, active(), stillEmpty(), selectedItem(in: window) === expected else { return }
+            guard result == .refused || result == .unconfirmed, active(), stillEmpty(),
+                  selectedItem(in: window) === expected else { return }
+            if let page = SafariChromeHost.frontPage(in: window),
+               page.isLoading || page.backForwardList.currentItem.map({ OpenTabs.isRestorable($0.url) }) == true { return }
             SupportSample.record(.recoveryRefused(window: number))
-            log.error("Startup navigation: no profile web view accepted the opening address before the deadline")
+            SafariPageRetry.offer(address, in: window)
+            log.error("Startup navigation: could not confirm the opening address after recovery")
         }
     }
 
@@ -582,6 +665,25 @@ enum SafariTabs {
         private var navigation: WKNavigation?
         private var retryAfter: ContinuousClock.Instant?
         private(set) var didRetryTransport = false
+        private(set) var cancelled = false
+        private var exhausted = false
+        private var previousItem: WKBackForwardListItem?
+
+        func canOfferRetry(on page: WKWebView) -> Bool {
+            guard !cancelled else { return false }
+            if requestPage !== page { return !interacted && page.backForwardList.currentItem == nil }
+            return SafariPageRetry.stillRelevant(address, on: page, previous: previousItem)
+        }
+
+        func transportFailed(on page: WKWebView) -> Bool {
+            exhausted && requestPage === page
+        }
+
+        func watchLateFailure(in window: NSWindow, page: WKWebView) {
+            if let navigation, page === requestPage {
+                SafariPageRetry.watch(navigation, on: page, in: window, address: address)
+            }
+        }
 
         var transportRetryPending: Bool { retryAfter != nil }
 
@@ -590,8 +692,11 @@ enum SafariTabs {
         }
 
         func track(_ navigation: WKNavigation?, on page: WKWebView) {
+            cancelled = false
+            exhausted = false
             self.navigation = navigation
             requestPage = page
+            previousItem = page.backForwardList.currentItem
         }
 
         func forgetDetachedLoad() {
@@ -604,12 +709,27 @@ enum SafariTabs {
             page === requestPage && navigation != nil && candidate === navigation
         }
 
-        func recordFailure(of failed: WKNavigation, on page: WKWebView, error: NSError) {
-            guard matches(failed, on: page),
-                  retryAfter == nil, !didRetryTransport, error.domain == NSURLErrorDomain else { return }
+        func recordFailure(of failed: WKNavigation?, on page: WKWebView, error: NSError) {
+            guard requestPage === page, retryAfter == nil, error.domain == NSURLErrorDomain else { return }
+            // A WebKit process swap can replace the navigation object. An
+            // exact failing URL can justify a manual action, never a replay.
+            guard matches(failed, on: page) else {
+                if navigation != nil && !cancelled && SafariPageRetry.isFailure(error, of: address) {
+                    exhausted = true
+                }
+                return
+            }
             switch error.code {
+            case NSURLErrorCancelled:
+                cancelled = true
+            case NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                exhausted = true
             case NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost, NSURLErrorTimedOut:
-                retryAfter = ContinuousClock.now.advanced(by: .milliseconds(750))
+                if didRetryTransport {
+                    exhausted = true
+                } else {
+                    retryAfter = ContinuousClock.now.advanced(by: .milliseconds(750))
+                }
             default:
                 break
             }
@@ -666,8 +786,8 @@ enum SafariTabs {
                 }
                 return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
                     resolve(document.body ? location.href : null))));
-                """, arguments: [:], in: nil, in: .defaultClient) { [weak window, weak page, weak tab, weak item] result in
-                guard ContinuousClock.now < until, !SafariTabs.isLeaving, let window, let page, let tab, let item,
+                """, arguments: [:], in: nil, in: .defaultClient) { [weak window, weak page, weak tab] result in
+                guard ContinuousClock.now < until, !SafariTabs.isLeaving, let window, let page, let tab,
                       SafariTabs.openingAddress(in: window) == nil, SafariTabs.selectedItem(in: window) === tab,
                       SafariChromeHost.frontPage(in: window) === page, page.backForwardList.currentItem === item,
                       let address = try? result.get() as? String,
@@ -1172,7 +1292,7 @@ enum SafariTabs {
         for attempt in 0...8 {
             try? await Task.sleep(for: .milliseconds(attempt == 0 ? 150 : 400))
             guard !Task.isCancelled, shouldContinue() else { return .cancelled }
-            guard let page = openingPage(in: window, tab: tab) else {
+            guard let page = openingPage(in: window, tab: tab), !recovering || page.window === window else {
                 if attempt == 0 { nativeRequested = SafariChrome.load(address, in: tab) }
                 continue
             }

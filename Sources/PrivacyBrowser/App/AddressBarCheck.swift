@@ -343,16 +343,6 @@ enum AddressBarCheck {
                             problems.append("first page did not stay available in one native window")
                         }
                     }
-                    // Leave the initial launch untouched. Exercise the actual toolbar
-                    // on reopen and include its result in the live support archive.
-                    if launch == 2, result?.found == true, ProcessInfo.processInfo.environment["LUMEN_TEST_TOOLBAR"] == "1" {
-                        let click = await ask(.checkNewTabButton, 20)
-                        if click?.found == true {
-                            print("\(tag) PASS New Tab preserved the rendered first page")
-                        } else {
-                            problems.append(click?.detail ?? "no toolbar reply")
-                        }
-                    }
                     // The child reports its first frame asynchronously to the manager.
                     // Wait for this launch only. The ZIP check still requires a real
                     // frame event as well as the independently observed page pixels.
@@ -365,6 +355,16 @@ enum AddressBarCheck {
                                 return false
                             }) { break }
                             try? await Task.sleep(for: .milliseconds(100))
+                        }
+                    }
+                    // Selecting another tab invalidates the late first-frame
+                    // observer, so exercise the toolbar only after waiting above.
+                    if launch == 2, result?.found == true, ProcessInfo.processInfo.environment["LUMEN_TEST_TOOLBAR"] == "1" {
+                        let click = await ask(.checkNewTabButton, 20)
+                        if click?.found == true {
+                            print("\(tag) PASS New Tab preserved the rendered first page")
+                        } else {
+                            problems.append(click?.detail ?? "no toolbar reply")
                         }
                     }
                     do {
