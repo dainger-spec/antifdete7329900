@@ -13,6 +13,7 @@ final class SafariPageRetry: NSVisualEffectView {
 
     /// Manual retries and slow requests can finish after the startup cover is
     /// gone. Keep no web view, tab, or navigation alive on their behalf.
+    @MainActor
     private final class Pending {
         let started = ContinuousClock.now
         weak var navigation: WKNavigation?
